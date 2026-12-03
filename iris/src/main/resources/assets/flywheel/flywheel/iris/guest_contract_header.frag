@@ -1,4 +1,12 @@
 #define ColorModulator iris_transforms.ColorModulator
+// Positional renames: the pack's code precedes this header and keeps these names.
+#define flw_renderOrigin _flw_renderOrigin.xyz
+#define flw_constantAmbientLight _flw_constantAmbientLight
+#define flw_light0Direction Light0_Direction
+#define flw_light1Direction Light1_Direction
+#define diffuse _flw_diffuse
+#define diffuseNether _flw_diffuseNether
+#define diffuseFromLightDirections _flw_diffuseFromLightDirections
 
 #include "flywheel:internal/material.glsl"
 #include "flywheel:internal/packed_material.glsl"

@@ -13,7 +13,6 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.GlSampler;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import dev.engine_room.flywheel.backend.OitConfig;
-import dev.engine_room.flywheel.backend.compile.OitInsertMode;
 import dev.engine_room.flywheel.backend.compile.OitMode;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
@@ -92,20 +91,8 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
     private int oitReadSamplerObj = 0;
     private int noiseSamplerObj = 0;
 
-    public GlTranslucentTerrainRasterizer(GlMeshPipelines pipelines) {
+    GlTranslucentTerrainRasterizer(GlMeshPipelines pipelines) {
         this.pipelines = pipelines;
-    }
-
-    // Insert has no color outputs (the frag writes the mlab sample SSBOs), so no MRT blend/draw-buffer table -- only
-    // the reversed-Z depth discipline mlab's early_fragment_tests relies on.
-    private static void setupInsertOitState() {
-        GlStateManager._enableDepthTest();
-        GlStateManager._depthFunc(GL11C.GL_GEQUAL);
-        GlStateManager._depthMask(false);
-        GlStateManager._enableCull();
-        GlStateManager._colorMask(ColorTargetState.WRITE_ALL);
-        GlStateManager._disableBlend(0);
-        GL20C.glDrawBuffers(DRAW_BUFFERS_ONE);
     }
 
     private static void setupOitState(OitMode mode) {
@@ -136,9 +123,6 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
         if (regionCount <= 0) {
             return;
         }
-        if (!pipelines.ensureTranslucentInfrastructure(TerrainAtlasFilter.linear())) {
-            return;
-        }
 
         ensureCompactSectionsCapacity(regionCount);
         gatheredThisFrame = false;
@@ -147,7 +131,7 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_COMPACT_SECTIONS, compactSectionsBuffer);
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_COMPACT_GEOM, compactGeomBuffer);
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_LIVE_MASK, d.translucentLiveMaskBuffer.handle());
-        GlStateTracker.useProgram(pipelines.translucentBuilderProgram());
+        GlStateTracker.useProgram(pipelines.gather().builder());
         GL43C.glDispatchCompute(regionCount, 1, 1);
         GlStateTracker.useProgram(0);
 
@@ -166,9 +150,7 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
         if (regionCount <= 0) {
             return;
         }
-        if (!pipelines.ensureTranslucentCompiled(TerrainAtlasFilter.linear())) {
-            return;
-        }
+        int program = pipelines.wavelet().program(mode);
 
         ensureSamplers();
         setupOitState(mode);
@@ -206,8 +188,8 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
 
         gatherIfNeeded(d, regionCount);
 
-        GlStateTracker.useProgram(pipelines.translucentProgram(mode));
-        TerrainOverlayDraw.bindGl(pipelines.translucentProgram(mode));
+        GlStateTracker.useProgram(program);
+        TerrainOverlayDraw.bindGl(program);
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_CACHED_VERTS, cachedVertsBuffer);
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_QUAD_FADE, quadFadeBuffer);
         GlBufferType.DRAW_INDIRECT_BUFFER.bind(drawIndirectBuffer);
@@ -254,7 +236,7 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_CACHED_VERTS, cachedVertsBuffer);
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_QUAD_FADE, quadFadeBuffer);
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_DRAW_INDIRECT, drawIndirectBuffer);
-        GlStateTracker.useProgram(pipelines.translucentGatherProgram());
+        GlStateTracker.useProgram(pipelines.gather().gather());
         GL43C.glDispatchCompute(regionCount, 1, 1);
         GlStateTracker.useProgram(0);
         GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT);
@@ -299,58 +281,6 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
         GL15C.glBindBuffer(GL43C.GL_SHADER_STORAGE_BUFFER, 0);
         cachedQuadCapacity = newCap;
         cacheReceiverData = receiverData;
-    }
-
-    @Override
-    public void drawInsert(TerrainDrawDispatcher d, RenderPass _, OitInsertMode mode, boolean fading,
-                           GpuTextureView lightmapView, GpuSampler _) {
-        if (fading) {
-            return;
-        }
-        int regionCount = d.translucentRegionBatch.count;
-        if (regionCount <= 0) {
-            return;
-        }
-        boolean linear = TerrainAtlasFilter.linear();
-        if (!pipelines.ensureTranslucentInfrastructure(linear)) {
-            return;
-        }
-        if (!pipelines.ensureTranslucentMlabCompiled(mode, linear)) {
-            return; // no wavelet fallback at this seam -- the frame is committed to insert (logged on failure)
-        }
-
-        ensureSamplers();
-        setupInsertOitState();
-
-        GpuTextureView atlasView = Minecraft.getInstance().getTextureManager()
-                                            .getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
-        int atlasSamplerObj = ((GlSampler) TerrainAtlasFilter.sampler()).getId();
-        GlMeshUtil.bindTexture(UNIT_ATLAS, atlasView, atlasSamplerObj);
-        GlMeshUtil.bindTexture(UNIT_LIGHTMAP, lightmapView, lightmapSamplerObj);
-
-        GL30C.glBindBufferBase(GL31C.GL_UNIFORM_BUFFER, BINDING_HIZ_UBO, d.translucentHizUniformBuffer.handle());
-        GpuBufferSlice fog = RenderSystem.getShaderFog();
-        if (fog != null) {
-            int fogHandle = GlMeshUtil.gpuBufferHandle(fog.buffer());
-            if (fogHandle > 0) {
-                GL30C.glBindBufferRange(GL31C.GL_UNIFORM_BUFFER, BINDING_FOG, fogHandle, fog.offset(), fog.length());
-            }
-        }
-
-        gatherIfNeeded(d, regionCount);
-
-        GlStateTracker.useProgram(pipelines.translucentMlabProgram(mode));
-        TerrainOverlayDraw.bindGl(pipelines.translucentMlabProgram(mode));
-        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_CACHED_VERTS, cachedVertsBuffer);
-        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_QUAD_FADE, quadFadeBuffer);
-        GlBufferType.DRAW_INDIRECT_BUFFER.bind(drawIndirectBuffer);
-        GlStateManager._glBindVertexArray(ensurePullVao());
-        GL40C.glDrawArraysIndirect(GL11C.GL_TRIANGLES, 0L);
-        GlStateTracker.useProgram(0);
-
-        TerrainOverlayDraw.unbindGl();
-        GL33C.glBindSampler(UNIT_ATLAS, 0);
-        GL33C.glBindSampler(UNIT_LIGHTMAP, 0);
     }
 
     private void unbindSamplers() {
@@ -433,7 +363,8 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
         compactSectionsCapacityRegions = newCap;
     }
 
-    public void destroy() {
+    @Override
+    public void delete() {
         residentAddresses.clear();
         if (compactSectionsBuffer != 0) {
             GL15C.glDeleteBuffers(compactSectionsBuffer);

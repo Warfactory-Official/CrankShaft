@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.mixin;
 
-#if MC >= 26.3
-
 import dev.engine_room.flywheel.impl.compat.VoxyStaticVisuals;
 import me.cortex.voxy.client.core.rendering.building.RenderGenerationService;
 import me.cortex.voxy.common.world.WorldEngine;
@@ -20,5 +18,3 @@ abstract class VoxyStaticRenderGenerationAccessor implements VoxyStaticVisuals.G
         return world;
     }
 }
-
-#endif

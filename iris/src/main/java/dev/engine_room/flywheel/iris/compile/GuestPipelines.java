@@ -31,12 +31,12 @@ import dev.engine_room.flywheel.iris.mixin.ProgramFallbackResolverAccessor;
 #if MC >= 26.3
 import com.mojang.renderpearl.frontend.FrontendRenderPipeline;
 #endif
+import dev.engine_room.flywheel.api.backend.Backend;
 import dev.engine_room.flywheel.api.backend.BackendManager;
 import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.material.DepthTest;
 import dev.engine_room.flywheel.api.material.Material;
 import dev.engine_room.flywheel.api.material.Transparency;
-import dev.engine_room.flywheel.api.material.WriteMask;
 import dev.engine_room.flywheel.backend.BackendConfig;
 import dev.engine_room.flywheel.backend.BackendRecovery;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
@@ -180,6 +180,8 @@ public final class GuestPipelines {
     private static final Map<LinkKey, GlAsyncCompiler.Pending> STATIC_SHADOW_LINKING = new HashMap<>();
     private static @Nullable IrisRenderingPipeline warmed;
     private static boolean warmedIndirect;
+    // Set while a terrain warm-up runs, which may precede the selected backend's engine and its meshActive.
+    private static boolean warmingTerrain;
     private static @Nullable ShaderSources warmedSources;
     private static @Nullable IrisRenderingPipeline glintOwner;
     private static boolean nativeGlint;
@@ -312,6 +314,26 @@ public final class GuestPipelines {
     }
 
     /**
+     * The pack's emissive program fed retained far-layer emissive records ({@link FarLayerMainGuest#drawEmissive})
+     * through {@code pass}.
+     */
+    public static @Nullable RenderPipeline farLayerEmissive(FarLayerMainGuest.EmissivePass pass) {
+        return published(farLayerEmissiveDescriptor(pass));
+    }
+
+    /**
+     * Whether every pass the main view draws {@link #farLayerEmissive} through is published: the colour pass or the
+     * late light capture, and the depth-only redraw where colour-only additive guests take one.
+     */
+    static boolean farLayerEmissiveReady(IrisRenderingPipeline pipeline) {
+        boolean deferredEmissive = deferredEmissive(pipeline);
+        var color = !deferredEmissive && lateLightCapture(pipeline) ? FarLayerMainGuest.EmissivePass.LIGHT_CAPTURE
+                : FarLayerMainGuest.EmissivePass.COLOR;
+        return farLayerEmissive(color) != null && (deferredEmissive || emissiveLight(pipeline)
+                || farLayerEmissive(FarLayerMainGuest.EmissivePass.DEPTH_FILL) != null);
+    }
+
+    /**
      * Draw buffers of the program {@link #farLayer} shades through.
      */
     static int[] farLayerDrawBuffers(IrisRenderingPipeline pipeline) {
@@ -423,6 +445,23 @@ public final class GuestPipelines {
         var key = ProgramKey.of(PackRole.TRANSLUCENT, true, null, FarLayerMainGuest.MATERIAL, false, false, 0)
                             .withFarLayer();
         return pass == null ? key : key.withOit(pass);
+    }
+
+    private static RenderPipeline farLayerEmissiveDescriptor(FarLayerMainGuest.EmissivePass pass) {
+        track(currentPipeline());
+        var material = FarLayerMainGuest.EMISSIVE;
+        var program = ProgramKey.of(PackRole.ADDITIVE, true, null, material, false, false, 0).withFarLayer();
+        return switch (pass) {
+            case COLOR -> PIPELINES.computeIfAbsent(materialKey(program, material),
+                    k -> register(PackRole.ADDITIVE, IndirectPipeline.stateBuilder(k.transparency(), k.depthTest(),
+                            k.depthWrite(), k.colorWrite(), k.cull(), k.polygonOffset(), false), k));
+            case DEPTH_FILL -> PIPELINES.computeIfAbsent(depthFillKey(program, material),
+                    k -> register(PackRole.ADDITIVE, IndirectPipeline.stateBuilder(k.transparency(), k.depthTest(),
+                            true, false, k.cull(), k.polygonOffset(), false), k));
+            case LIGHT_CAPTURE -> LIGHT_PIPELINES.computeIfAbsent(lightCaptureKey(program, material),
+                    k -> register(PackRole.ADDITIVE, IndirectPipeline.stateBuilder(k.transparency(), k.depthTest(),
+                            false, true, k.cull(), k.polygonOffset(), false), k, true));
+        };
     }
 
     private static RenderPipeline farLayerDescriptor(@Nullable OitPass pass) {
@@ -762,7 +801,7 @@ public final class GuestPipelines {
         }
         if (current == null) current = currentPipeline();
         track(current);
-        boolean mesh = terrainKind != null && GuestTerrainGate.meshActive;
+        boolean mesh = terrainKind != null && (warmingTerrain ? meshSelected() : GuestTerrainGate.meshActive);
         Map<RenderPipeline, CompiledRenderPipeline> cache = mesh ? MESH_COMPILED : COMPILED;
         CompiledRenderPipeline compiled = cache.get(pipeline);
         if (compiled == null) {
@@ -976,22 +1015,9 @@ public final class GuestPipelines {
                 .source())) return;
         // Light capture links one program per depth test and depth write class (GuestShaders.capture), and any
         // material of the variant may draw any class; the classes' programs dedupe on LinkKey.
-        for (Material state : depthStates(material)) {
+        for (Material state : GuestShaders.depthStates(material)) {
             warmRoleState(pipeline, batch, pending, requested, indirect, type, state, role);
         }
-    }
-
-    private static List<Material> depthStates(Material material) {
-        List<Material> states = new ArrayList<>(4);
-        for (DepthTest test : new DepthTest[]{DepthTest.LEQUAL, DepthTest.ALWAYS}) {
-            for (boolean depthWrite : new boolean[]{true, false}) {
-                WriteMask mask = material.writeMask().color() ? depthWrite ? WriteMask.COLOR_DEPTH : WriteMask.COLOR
-                        : depthWrite ? WriteMask.DEPTH : null;
-                if (mask != null)
-                    states.add(SimpleMaterial.builder().copyFrom(material).depthTest(test).writeMask(mask));
-            }
-        }
-        return states;
     }
 
     private static void warmRoleState(IrisRenderingPipeline pipeline, GlCompilationBatch batch,
@@ -1083,6 +1109,24 @@ public final class GuestPipelines {
             track(null);
             warmUp(pipeline);
         }
+    }
+
+    /**
+     * Runs a terrain warm-up: the terrain programs it claims compile in the variant the selected backend draws, the
+     * mesh one iff that is {@code flywheel:iris_mesh_shader} with guest terrain enabled. Render thread.
+     */
+    public static void warmTerrain(Runnable warm) {
+        warmingTerrain = true;
+        try {
+            warm.run();
+        } finally {
+            warmingTerrain = false;
+        }
+    }
+
+    private static boolean meshSelected() {
+        return GuestTerrainGate.meshEnabled()
+                && Backends.IRIS_MESH_SHADER_ID.equals(Backend.REGISTRY.getIdOrThrow(BackendManager.currentBackend()));
     }
 
     private static boolean emissive(Material material) {
@@ -1683,7 +1727,8 @@ public final class GuestPipelines {
                 state.grayscale(), link.capture());
 
         String label = "flywheel:iris/" + source.getName() + "/" + key.cacheName()
-                + (link.capture() == GuestShaders.Capture.SNAPSHOT ? "_snapshot" : "");
+                + (link.capture() == GuestShaders.Capture.EARLY ? ""
+                : "_" + link.capture().name().toLowerCase(Locale.ROOT));
         AlphaTest finalAlpha = alpha;
 
         if (oit != null) {
@@ -1694,7 +1739,8 @@ public final class GuestPipelines {
                     _ -> GlStateManager._glBindFramebuffer(GL30C.GL_FRAMEBUFFER,
                             fboIndex == 0 ? targets.depthRangeFbo()
                                     : fboIndex == 1 ? targets.coefficientsFbo() : targets.accumulateFbo()), null,
-                    List.of(), finalAlpha, producerTextures(targets, pass), producerImages(targets, pass)));
+                    List.of(), finalAlpha, producerTextures(targets, pass), producerImages(targets, pass))
+                    .useClipDistances(stages.clipDistances()));
         }
 
         List<BufferBlendInformation> bufferBlendInformation = state.bufferBlends();
@@ -1717,7 +1763,8 @@ public final class GuestPipelines {
                                                                                                      entry.blendMode()))
                                                                                              .toList()
                         : key.sortedBlendPass() == SortedBlendPass.FAST ? List.of()
-                        : bufferBlends(bufferBlendInformation, drawBuffers), finalAlpha, textures));
+                        : bufferBlends(bufferBlendInformation, drawBuffers), finalAlpha, textures)
+                .useClipDistances(stages.clipDistances()));
     }
 
     private static GuestProgram composite(IrisRenderingPipeline pipeline, RenderPipeline renderPipeline,
@@ -1728,7 +1775,7 @@ public final class GuestPipelines {
         int[] drawBuffers = drawBuffers(source, shadow);
         GuestShaders.OitSpec spec = new GuestShaders.OitSpec(null, properties.oit(shadow), drawBuffers, shadow);
         String label = "flywheel:iris/" + source.getName() + "/oit_composite";
-        int programId = linkProgram(label, new GuestShaders.Stages(GuestOitCodegen.COMPOSITE_VERTEX, null, null, null,
+        int programId = linkProgram(label, new GuestShaders.Stages(GuestOitCodegen.compositeVertex(), null, null, null,
                 GuestOitCodegen.compositeFragment(spec)));
 
         GuestOitTargets targets = oitTargets(pipeline, shadow);
@@ -1784,7 +1831,7 @@ public final class GuestPipelines {
     private static GuestProgram forwardWater(IrisRenderingPipeline pipeline, RenderPipeline renderPipeline) {
         var forward = ForwardOit.get(pipeline);
         String label = "flywheel:iris/forward_water";
-        int programId = linkProgram(label, new GuestShaders.Stages(GuestOitCodegen.COMPOSITE_VERTEX, null, null, null,
+        int programId = linkProgram(label, new GuestShaders.Stages(GuestOitCodegen.compositeVertex(), null, null, null,
                 GuestOitCodegen.waterFragment(forward)));
         var targets = oitTargets(pipeline, false);
         var textures = new ArrayList<GuestProgram.RawTexture>();
@@ -1803,7 +1850,7 @@ public final class GuestPipelines {
                                                boolean shadow) {
         ProgramSource source = Objects.requireNonNull(oitSource(pipeline, shadow));
         String label = "flywheel:iris/" + source.getName() + "/oit_depth";
-        int programId = linkProgram(label, new GuestShaders.Stages(GuestOitCodegen.COMPOSITE_VERTEX, null, null, null,
+        int programId = linkProgram(label, new GuestShaders.Stages(GuestOitCodegen.compositeVertex(), null, null, null,
                 GuestOitCodegen.depthFragment(shadow)));
         GuestOitTargets targets = oitTargets(pipeline, shadow);
         var forward = Objects.requireNonNull(oitProperties(pipeline, shadow)).oit(shadow).forward();
@@ -1937,7 +1984,7 @@ public final class GuestPipelines {
     private static int linkMeshProgram(String label, GuestTerrainMeshShaders.Stages stages) {
         if (Compilation.DUMP_SHADER_SOURCE) {
             Path dir = Minecraft.getInstance().gameDirectory.toPath().resolve("flywheel_sources/iris");
-            String stem = label.replaceAll("[^A-Za-z0-9._-]", "_");
+            String stem = dumpStem(label.replaceAll("[^A-Za-z0-9._-]", "_"));
             try {
                 Files.createDirectories(dir);
                 if (stages.task() != null) Files.writeString(dir.resolve(stem + ".task"), stages.task());
@@ -1984,8 +2031,8 @@ public final class GuestPipelines {
     static void dump(String label, GuestShaders.Stages stages) {
         Path dir = Minecraft.getInstance().gameDirectory.toPath()
                                                         .resolve("flywheel_sources/iris");
-        String stem = label.substring(label.indexOf('/') + 1)
-                           .replace('/', '_');
+        String stem = dumpStem(label.substring(label.indexOf('/') + 1)
+                                    .replace('/', '_'));
         try {
             Files.createDirectories(dir);
             Files.writeString(dir.resolve(stem + ".vsh"), stages.vertex());
@@ -1996,6 +2043,11 @@ public final class GuestPipelines {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    // File systems cap a path component at 255 characters: long variant names keep a prefix and a hash of the whole.
+    private static String dumpStem(String stem) {
+        return stem.length() <= 200 ? stem : stem.substring(0, 180) + '_' + Integer.toHexString(stem.hashCode());
     }
 
     private static void attach(int programId, List<Integer> shaders, String label, int glType,

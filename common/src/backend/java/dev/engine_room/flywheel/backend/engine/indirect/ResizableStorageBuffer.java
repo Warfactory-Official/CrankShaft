@@ -2,6 +2,7 @@ package dev.engine_room.flywheel.backend.engine.indirect;
 
 import dev.engine_room.flywheel.backend.gl.GlObject;
 import dev.engine_room.flywheel.backend.gl.GlStateTracker;
+import dev.engine_room.flywheel.backend.gl.buffer.GlDeviceAddressRetirement;
 import dev.engine_room.flywheel.lib.memory.FlwMemoryTracker;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.NVShaderBufferLoad;
@@ -62,10 +63,13 @@ public class ResizableStorageBuffer extends GlObject {
         return addressGeneration;
     }
 
+    // Readers may hold its device address: a grown or deleted buffer outlives the work issued before its release.
     @Override
     protected void deleteInternal(int handle) {
-        glDeleteBuffers(handle);
-        GlStateTracker._onBufferDeleted(handle);
+        GlDeviceAddressRetirement.retire(() -> {
+            glDeleteBuffers(handle);
+            GlStateTracker._onBufferDeleted(handle);
+        });
     }
 
     @Override

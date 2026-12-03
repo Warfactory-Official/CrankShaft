@@ -17,18 +17,17 @@ import net.irisshaders.iris.backend.FramebufferDescription;
 import net.irisshaders.iris.backend.GraphicsPipeline;
 import net.irisshaders.iris.backend.GraphicsShader;
 import net.irisshaders.iris.backend.PipelineState;
-import net.irisshaders.iris.backend.SyncCommand;
 import net.irisshaders.iris.gl.sampler.GlSampler;
 import net.irisshaders.iris.gl.sampler.SamplerHolder.TextureBinding;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.irisshaders.iris.pipeline.transform.PatchShaderType;
 import net.irisshaders.iris.pipeline.transform.TransformPatcher;
 import net.irisshaders.iris.pipeline.transform.vulkan.VulkanShaderPatcher;
-import net.irisshaders.iris.samplers.ProgramResources;
+import net.irisshaders.iris.samplers.ProgramSamplers;
 import net.irisshaders.iris.targets.ColorAttachmentPlan;
 import net.irisshaders.iris.targets.RenderFramebuffer;
 import net.irisshaders.iris.targets.WorldRenderTargets.Phase;
-import net.irisshaders.iris.uniforms.buffer.BufferUniformHolder;
+import net.irisshaders.iris.uniforms.buffer.DrawUniforms;
 import org.joml.Vector2i;
 import org.lwjgl.util.shaderc.Shaderc;
 
@@ -42,7 +41,7 @@ import java.util.Map;
 final class ExperimentalForwardWater implements AutoCloseable {
     private final GraphicsShader shader;
     private final GraphicsPipeline pipeline;
-    private final BufferUniformHolder uniforms;
+    private final DrawUniforms uniforms;
     private final RenderFramebuffer framebuffer;
     private final FramebufferDescription description;
     private final GpuBuffer indices;
@@ -73,8 +72,8 @@ final class ExperimentalForwardWater implements AutoCloseable {
                 NativeShaderPreprocessor.preprocessKind(GuestOitCodegen.waterFragment(forward), name,
                         Shaderc.shaderc_fragment_shader, Map.of()));
         var layout = VulkanShaderPatcher.discover(sources).layout();
-        uniforms = new BufferUniformHolder(layout);
-        var resources = new ProgramResources(parent.getPackSamplers(), layout);
+        uniforms = new DrawUniforms(layout);
+        var resources = new ProgramSamplers(parent.getPackSamplers(), layout);
         var samplers = new ArrayList<String>();
         samplers.add("_flw_depthRange");
         for (int slot = 0; slot < forward.waterBuffers().length; slot++)
@@ -87,8 +86,7 @@ final class ExperimentalForwardWater implements AutoCloseable {
                 TransformPatcher.patchProgram(name, sources, resources, uniforms, outputs), resources, uniforms);
         uniforms.resolveLayout(shader.getSource().layout());
         var colors = framebuffer.getColorViews();
-        description = new FramebufferDescription(colors.stream().map(view -> view.texture().getFormat()).toList(),
-                framebuffer.getDepthView().texture().getFormat());
+        description = new FramebufferDescription(colors, framebuffer.getDepthView().texture().getFormat());
         var state = RenderPipeline.builder().withLocation(ResourceUtil.rl(name))
                                   .withVertexShader(ResourceUtil.rl("iris/forward_water"))
                                   .withFragmentShader(ResourceUtil.rl("iris/forward_water"))
@@ -101,12 +99,9 @@ final class ExperimentalForwardWater implements AutoCloseable {
     }
 
     void draw(GpuTextureView depth, ForwardOit.SnapshotRect rectangle) {
-        uniforms.update(0, 0);
+        uniforms.evaluateLocalValues(0, 0);
         var colors = framebuffer.getColorViews();
         var backend = Iris.getRenderBackend();
-        var sync = backend.createSync().read(pipeline).read(command, SyncCommand.Access.INDIRECT);
-        for (var color : colors) sync.write(color, SyncCommand.Access.COLOR_ATTACHMENT);
-        sync.write(depth, SyncCommand.Access.DEPTH_ATTACHMENT).nextIs(SyncCommand.Stage.GRAPHICS).run();
         try (var pass = backend.createRenderPass("flywheel:iris/native_water", description, colors, depth,
                 viewport.set(depth.getWidth(0), depth.getHeight(0)))) {
             pass.setIndexBuffer(indices, IndexType.SHORT);
@@ -120,5 +115,6 @@ final class ExperimentalForwardWater implements AutoCloseable {
     public void close() {
         Iris.getRenderBackend().retire(pipeline::close);
         Iris.getRenderBackend().retire(shader::close);
+        uniforms.close();
     }
 }

@@ -10,6 +10,6 @@ public interface ExperimentalVkShaderPipelineAccessor {
     @Accessor("pipeline")
     VulkanGraphicsPipeline flywheel$pipeline();
 
-    @Accessor("vanillaPipeline")
-    VulkanGraphicsPipeline flywheel$vanillaPipeline();
+    @Accessor("minecraftPipeline")
+    VulkanGraphicsPipeline flywheel$minecraftPipeline();
 }

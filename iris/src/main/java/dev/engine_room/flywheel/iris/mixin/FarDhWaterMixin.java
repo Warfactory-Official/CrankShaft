@@ -22,7 +22,7 @@ abstract class FarDhWaterMixin {
     private void flywheel$waterGraph(IDhTerrainRenderer renderer, RenderParams params, boolean opaque,
                                      SortedArraySet<LodBufferContainer> buffers, IProfilerWrapper profiler,
                                      Operation<Void> original) {
-        if (!opaque && FarLayerIrisBridge.dhWater(params,
+        if (!opaque && FarLayerIrisBridge.dhWater(params.apiCopy,
                 () -> original.call(renderer, params, false, buffers, profiler))) return;
         original.call(renderer, params, opaque, buffers, profiler);
     }

@@ -2,6 +2,7 @@ package dev.engine_room.flywheel.backend.compile;
 
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainFog;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
 
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainPipelines;
@@ -16,18 +17,19 @@ import dev.engine_room.flywheel.lib.util.ResourceUtil;
 import net.minecraft.resources.Identifier;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.vulkan.VK10;
-import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkDevice;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 
-import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout.*;
 
+/**
+ * The terrain pipelines of one {@link VkPrograms}. Base variants build on a draw-time miss; overlay variants,
+ * receiver-data culls included, come from {@link #warm} alone ({@link WarmupCache#get}).
+ */
 public final class VkTerrainPrograms {
     private static final Identifier CULL = ResourceUtil.rl("internal/indirect/terrain_cull.comp");
     private static final Identifier TRANSLUCENT_OIT_CULL = ResourceUtil.rl(
@@ -46,19 +48,12 @@ public final class VkTerrainPrograms {
     };
 
     private final ShaderSources sources;
-    private final VkGraphicsPipeline[] solid = new VkGraphicsPipeline[2];
-    private final VkGraphicsPipeline[] cutout = new VkGraphicsPipeline[2];
-    private final Map<OverlayKey, VkGraphicsPipeline> overlays = new HashMap<>();
-    private final Map<TranslucentOverlayKey, VkGraphicsPipeline> translucentOverlays = new HashMap<>();
-    private final VkGraphicsPipeline[][] translucentProducer = new VkGraphicsPipeline[2][OitMode.values().length];
-    private final VkGraphicsPipeline[][] translucentProducerFolded = new VkGraphicsPipeline[2][OitMode.values().length];
-    private final VkGraphicsPipeline[][] translucentMlab = new VkGraphicsPipeline[2][OitInsertMode.values().length];
-    private final VkGraphicsPipeline[][] classicTranslucentProducer = new VkGraphicsPipeline[2][OitMode.values().length];
-    private final VkGraphicsPipeline[][] classicTranslucentProducerFolded = new VkGraphicsPipeline[2][OitMode.values().length];
-    private final VkGraphicsPipeline[][] classicTranslucentMlab = new VkGraphicsPipeline[2][OitInsertMode.values().length];
-    private final VkComputePipeline[] cull = new VkComputePipeline[2];
-    private final VkComputePipeline[] translucentOitCull = new VkComputePipeline[2];
     private final int depthFormat;
+    private final WarmupCache<CullKey, VkComputePipeline> culls = new WarmupCache<>(this::buildCull);
+    private final WarmupCache<DrawKey, VkGraphicsPipeline> draws = new WarmupCache<>(this::buildDraw);
+    private final WarmupCache<TranslucentKey, VkGraphicsPipeline> translucents =
+            new WarmupCache<>(this::buildTranslucent);
+
     VkTerrainPrograms(ShaderSources sources, int depthFormat) {
         this.sources = sources;
         this.depthFormat = depthFormat;
@@ -153,40 +148,84 @@ public final class VkTerrainPrograms {
         }
     }
 
-    private static void deleteComputePipelines(VkComputePipeline[] pipelines) {
-        for (var i = 0; i < pipelines.length; i++) {
-            if (pipelines[i] != null) {
-                pipelines[i].delete();
-                pipelines[i] = null;
-            }
+    /**
+     * Loading/configuration warm-up job of {@code programs}, this set's owner: every variant its terrain draws request
+     * under the current pixel filter, fog shape and overlay registrations. A warm-up worker while the render thread
+     * waits.
+     */
+    void warm(VkPrograms programs, int colorFormat, List<OitInsertMode> insertModes) {
+        var variants = TerrainOverlayPipelines.warmVariants();
+        boolean receiverData = variants.size() > 1;
+        boolean linear = TerrainAtlasFilter.linear();
+        boolean spherical = TerrainFog.spherical();
+        if (programs.usesGpuTerrain()) {
+            ProgramAvailability.run(ProgramAvailability.Feature.OPAQUE_TERRAIN, () -> {
+                warmCulls(false, receiverData);
+                for (var sources : variants) {
+                    draws.warm(new DrawKey(false, linear, spherical, colorFormat, sources));
+                    draws.warm(new DrawKey(true, linear, spherical, colorFormat, sources));
+                }
+            });
+        }
+        boolean localRead = programs.localRead();
+        if (programs.usesGpuTranslucentTerrain()) {
+            ProgramAvailability.run(ProgramAvailability.Feature.TERRAIN_OIT, () -> {
+                warmCulls(true, receiverData);
+                warmProducers(false, localRead, insertModes, linear, spherical, variants);
+            });
+        } else {
+            warmProducers(true, localRead, insertModes, linear, spherical, variants);
         }
     }
 
-    public VkComputePipeline cullPipeline() {
-        return cullPipeline(false);
+    private void warmCulls(boolean translucent, boolean receiverData) {
+        culls.warm(new CullKey(translucent, false));
+        if (receiverData) culls.warm(new CullKey(translucent, true));
+    }
+
+    private void warmProducers(boolean classic, boolean localRead, List<OitInsertMode> insertModes, boolean linear,
+                               boolean spherical, List<List<Identifier>> variants) {
+        Runnable wavelet = () -> {
+            for (OitMode mode : OitMode.values()) {
+                if (mode == OitMode.OFF) continue;
+                for (var sources : variants) {
+                    translucents.warm(new TranslucentKey(classic, mode, null, localRead, linear, spherical, sources));
+                }
+            }
+        };
+        if (insertModes.isEmpty()) {
+            if (localRead) ProgramAvailability.run(ProgramAvailability.Feature.LOCAL_READ, wavelet);
+            else wavelet.run();
+        }
+        for (OitInsertMode insert : insertModes) {
+            ProgramAvailability.run(ProgramAvailability.insert(insert), () -> {
+                for (var sources : variants) {
+                    translucents.warm(new TranslucentKey(classic, OitMode.OFF, insert, false, linear, spherical,
+                            sources));
+                }
+            });
+        }
     }
 
     public VkComputePipeline cullPipeline(boolean receiverData) {
-        var index = receiverData ? 1 : 0;
-        if (cull[index] == null) {
-            cull[index] = VkPrograms.optional(ProgramAvailability.Feature.OPAQUE_TERRAIN,
-                    () -> buildCompute("terrain/cull", CULL, cullBindings(), receiverData));
-        }
-        return cull[index];
-    }
-
-    public VkComputePipeline translucentOitCullPipeline() {
-        return translucentOitCullPipeline(false);
+        return cull(new CullKey(false, receiverData));
     }
 
     public VkComputePipeline translucentOitCullPipeline(boolean receiverData) {
-        var index = receiverData ? 1 : 0;
-        if (translucentOitCull[index] == null) {
-            translucentOitCull[index] = VkPrograms.optional(ProgramAvailability.Feature.TERRAIN_OIT,
-                    () -> buildCompute("terrain/translucent_oit_cull", TRANSLUCENT_OIT_CULL,
-                            translucentOitCullBindings(), receiverData));
-        }
-        return translucentOitCull[index];
+        return cull(new CullKey(true, receiverData));
+    }
+
+    private VkComputePipeline cull(CullKey key) {
+        return key.receiverData() ? culls.get(key) : culls.warm(key);
+    }
+
+    private VkComputePipeline buildCull(CullKey key) {
+        return key.translucent()
+                ? VkPrograms.optional(ProgramAvailability.Feature.TERRAIN_OIT,
+                () -> buildCompute("terrain/translucent_oit_cull", TRANSLUCENT_OIT_CULL, translucentOitCullBindings(),
+                        key.receiverData()))
+                : VkPrograms.optional(ProgramAvailability.Feature.OPAQUE_TERRAIN,
+                () -> buildCompute("terrain/cull", CULL, cullBindings(), key.receiverData()));
     }
 
     private VkComputePipeline buildCompute(String name, Identifier source, List<Binding> bindings,
@@ -208,26 +247,23 @@ public final class VkTerrainPrograms {
     }
 
     public VkGraphicsPipeline drawPipeline(boolean cutout, int colorFormat) {
-        int lin = TerrainAtlasFilter.linear() ? 1 : 0;
-        VkGraphicsPipeline[] cache = cutout ? this.cutout : solid;
-        if (cache[lin] == null) {
-            cache[lin] = VkPrograms.optional(ProgramAvailability.Feature.OPAQUE_TERRAIN,
-                    () -> buildDraw(cutout, lin == 1, colorFormat));
-        }
-        return cache[lin];
-    }
-
-    private VkGraphicsPipeline buildDraw(boolean cutout, boolean linear, int colorFormat) {
-        return buildDraw(cutout, linear, colorFormat, List.of());
+        return draws.warm(drawKey(cutout, colorFormat, List.of()));
     }
 
     public VkGraphicsPipeline overlayPipeline(boolean cutout, int colorFormat, List<Identifier> overlay) {
-        boolean linear = TerrainAtlasFilter.linear();
-        return overlays.computeIfAbsent(new OverlayKey(cutout, linear, colorFormat, overlay),
-                _ -> buildDraw(cutout, linear, colorFormat, overlay));
+        return draws.get(drawKey(cutout, colorFormat, overlay));
     }
 
-    private VkGraphicsPipeline buildDraw(boolean cutout, boolean linear, int colorFormat, List<Identifier> overlay) {
+    private static DrawKey drawKey(boolean cutout, int colorFormat, List<Identifier> overlays) {
+        return new DrawKey(cutout, TerrainAtlasFilter.linear(), TerrainFog.spherical(), colorFormat, overlays);
+    }
+
+    private VkGraphicsPipeline buildDraw(DrawKey key) {
+        return VkPrograms.optional(ProgramAvailability.Feature.OPAQUE_TERRAIN,
+                () -> compileDraw(key.cutout(), key.linear(), key.colorFormat(), key.overlays()));
+    }
+
+    private VkGraphicsPipeline compileDraw(boolean cutout, boolean linear, int colorFormat, List<Identifier> overlay) {
         String vsGl = overlay.isEmpty() ? TerrainPipelines.assembleVertex(VkPrograms.VK.andThen(VK_BDA))
                 : TerrainPipelines.assembleOverlayVertex(VkPrograms.VK.andThen(VK_BDA));
         String fsGl = overlay.isEmpty() ? TerrainPipelines.assembleFragment(cutout, linear)
@@ -266,39 +302,41 @@ public final class VkTerrainPrograms {
         return translucent(true, mode, null, folded);
     }
 
+    public VkGraphicsPipeline translucentMlabPipeline(OitInsertMode oitMode) {
+        return translucent(false, OitMode.OFF, oitMode, false);
+    }
+
+    public VkGraphicsPipeline classicTranslucentMlabPipeline(OitInsertMode oitMode) {
+        return translucent(true, OitMode.OFF, oitMode, false);
+    }
+
+    /**
+     * Every variant of a translucent producer the draws can request under the current pixel filter, fog shape and
+     * overlay registrations, built when absent. Render thread, or a warm-up job while it waits.
+     */
+    public List<VkGraphicsPipeline> translucentVariants(boolean classic, OitMode mode, @Nullable OitInsertMode insert,
+                                                        boolean folded) {
+        boolean linear = TerrainAtlasFilter.linear();
+        boolean spherical = TerrainFog.spherical();
+        var pipelines = new ArrayList<VkGraphicsPipeline>();
+        for (var sources : TerrainOverlayPipelines.warmVariants()) {
+            pipelines.add(translucents.warm(new TranslucentKey(classic, mode, insert, folded, linear, spherical,
+                    sources)));
+        }
+        return pipelines;
+    }
+
     private VkGraphicsPipeline translucent(boolean classic, OitMode mode, @Nullable OitInsertMode insert,
                                            boolean folded) {
-        var sources = TerrainOverlayDraw.sources();
-        var linear = TerrainAtlasFilter.linear();
-        if (!sources.isEmpty()) {
-            var key = new TranslucentOverlayKey(classic, mode, insert, folded, linear, sources);
-            return translucentOverlays.computeIfAbsent(key, this::optionalTranslucent);
-        }
-        var cache = translucentCache(classic, insert != null, folded, linear);
-        var index = insert == null ? mode.ordinal() : insert.ordinal();
-        if (cache[index] == null) {
-            cache[index] = optionalTranslucent(
-                    new TranslucentOverlayKey(classic, mode, insert, folded, linear, sources));
-        }
-        return cache[index];
+        var key = new TranslucentKey(classic, mode, insert, folded, TerrainAtlasFilter.linear(),
+                TerrainFog.spherical(), TerrainOverlayDraw.sources());
+        return key.overlays().isEmpty() ? translucents.warm(key) : translucents.get(key);
     }
 
-    private VkGraphicsPipeline[] translucentCache(boolean classic, boolean insert, boolean folded, boolean linear) {
-        VkGraphicsPipeline[][] cache;
-        if (insert) {
-            cache = classic ? classicTranslucentMlab : translucentMlab;
-        } else if (classic) {
-            cache = folded ? classicTranslucentProducerFolded : classicTranslucentProducer;
-        } else {
-            cache = folded ? translucentProducerFolded : translucentProducer;
-        }
-        return cache[linear ? 1 : 0];
-    }
-
-    private VkGraphicsPipeline optionalTranslucent(TranslucentOverlayKey key) {
+    private VkGraphicsPipeline buildTranslucent(TranslucentKey key) {
         Supplier<VkGraphicsPipeline> compile = () -> key.insert() == null
-                ? buildTranslucentProducer(key.mode(), key.folded(), key.linear(), key.classic(), key.sources())
-                : buildTranslucentMlab(key.insert(), key.linear(), key.classic(), key.sources());
+                ? buildTranslucentProducer(key.mode(), key.folded(), key.linear(), key.classic(), key.overlays())
+                : buildTranslucentMlab(key.insert(), key.linear(), key.classic(), key.overlays());
         var available = compile;
         if (key.insert() != null) {
             available = () -> VkPrograms.optional(ProgramAvailability.insert(key.insert()), compile);
@@ -343,14 +381,6 @@ public final class VkTerrainPrograms {
         }
     }
 
-    public VkGraphicsPipeline translucentMlabPipeline(OitInsertMode oitMode) {
-        return translucent(false, OitMode.OFF, oitMode, false);
-    }
-
-    public VkGraphicsPipeline classicTranslucentMlabPipeline(OitInsertMode oitMode) {
-        return translucent(true, OitMode.OFF, oitMode, false);
-    }
-
     private VkGraphicsPipeline buildTranslucentMlab(OitInsertMode oitMode, boolean linear, boolean classic,
                                                     List<Identifier> overlays) {
         var vsGl = RenderPassShaders.assembleSodiumChunkOitVertex(false, false,
@@ -383,56 +413,21 @@ public final class VkTerrainPrograms {
     }
 
     void delete() {
-        translucentOverlays.values().forEach(VkGraphicsPipeline::delete);
-        translucentOverlays.clear();
-        overlays.values().forEach(VkGraphicsPipeline::delete);
-        overlays.clear();
-        deleteComputePipelines(cull);
-        deleteComputePipelines(translucentOitCull);
-        for (int lin = 0; lin < 2; lin++) {
-            if (solid[lin] != null) {
-                solid[lin].delete();
-                solid[lin] = null;
-            }
-            if (cutout[lin] != null) {
-                cutout[lin].delete();
-                cutout[lin] = null;
-            }
-            for (int i = 0; i < translucentProducer[lin].length; i++) {
-                if (translucentProducer[lin][i] != null) {
-                    translucentProducer[lin][i].delete();
-                    translucentProducer[lin][i] = null;
-                }
-                if (translucentProducerFolded[lin][i] != null) {
-                    translucentProducerFolded[lin][i].delete();
-                    translucentProducerFolded[lin][i] = null;
-                }
-                if (classicTranslucentProducer[lin][i] != null) {
-                    classicTranslucentProducer[lin][i].delete();
-                    classicTranslucentProducer[lin][i] = null;
-                }
-                if (classicTranslucentProducerFolded[lin][i] != null) {
-                    classicTranslucentProducerFolded[lin][i].delete();
-                    classicTranslucentProducerFolded[lin][i] = null;
-                }
-            }
-            for (int m = 0; m < translucentMlab[lin].length; m++) {
-                if (translucentMlab[lin][m] != null) {
-                    translucentMlab[lin][m].delete();
-                    translucentMlab[lin][m] = null;
-                }
-                if (classicTranslucentMlab[lin][m] != null) {
-                    classicTranslucentMlab[lin][m].delete();
-                    classicTranslucentMlab[lin][m] = null;
-                }
-            }
-        }
+        culls.delete(VkComputePipeline::delete);
+        draws.delete(VkGraphicsPipeline::delete);
+        translucents.delete(VkGraphicsPipeline::delete);
     }
 
-    private record TranslucentOverlayKey(boolean classic, OitMode mode, @Nullable OitInsertMode insert,
-                                         boolean folded, boolean linear, List<Identifier> sources) {
+    private record CullKey(boolean translucent, boolean receiverData) {
     }
 
-    private record OverlayKey(boolean cutout, boolean linear, int colorFormat, List<Identifier> sources) {
+    // spherical: the fog shape the assembled vertex stage reads from TerrainFog.
+    private record DrawKey(boolean cutout, boolean linear, boolean spherical, int colorFormat,
+                           List<Identifier> overlays) {
+    }
+
+    // mode is OFF for an insert producer; spherical as in DrawKey.
+    private record TranslucentKey(boolean classic, OitMode mode, @Nullable OitInsertMode insert, boolean folded,
+                                  boolean linear, boolean spherical, List<Identifier> overlays) {
     }
 }

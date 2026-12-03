@@ -6,10 +6,13 @@
   "compatibilityLevel": "JAVA_25",
   "client": [
     "ChunkRenderListAccessor",
+    "LegacyShaderChunkRendererWarmupMixin",
+    "LegacyUniformBufferManagerMixin",
     "MixinRenderRegion",
     "MixinRenderRegionManager",
     "MixinRenderSectionManager",
     "MixinSodiumWorldRenderer",
+    "ShaderChunkRendererWarmupMixin",
     "SodiumChunkLayerTimerMixin",
     "NvidiumIrisCheckMixin",
     "ReceiverBuildBuffersMixin",
@@ -29,7 +32,8 @@
     "SodiumTerrainOverlayMixin",
     "SodiumTooltipPreviewMixin",
     "SodiumVideoSettingsMixin",
-    "SodiumWorldRendererAccessor"
+    "SodiumWorldRendererAccessor",
+    "UniformBufferManagerMixin"
   ],
   "injectors": {
     "defaultRequire": 1

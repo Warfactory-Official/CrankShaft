@@ -1,6 +1,6 @@
 package dev.engine_room.flywheel.iris.compile;
 
-import com.seibel.distanthorizons.core.render.RenderParams;
+import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.backend.compile.FlwPrograms;
 import dev.engine_room.flywheel.backend.engine.far.FarGlState;
@@ -103,6 +103,7 @@ public final class FarLayerIrisBridge implements FarVisuals.TranslucentBridge {
             }
         }
         #endif
+        if (store.hasEmissiveLayers()) ready &= FarLayerMainGuest.emissiveReady(current);
         return host && ready;
     }
 
@@ -137,25 +138,45 @@ public final class FarLayerIrisBridge implements FarVisuals.TranslucentBridge {
         var far = currentFar();
         if (bridge == null || bridge.mainGuestHost == null || far == null || far.layeredStore() != bridge.store
                 || bridge.frame == null || bridge.frame != currentFrame()) return null;
-        var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-        var main = bridge.frame;
         var graph = bridge.mainGuestHost.flywheel$hostOit().graph();
-        var raster = graph == null ? new Matrix4f(main.projection()) : graph.rasterProjection(main.projection());
-        boolean hardware = RenderSystem.getDevice().getDeviceInfo().isZZeroToOne();
-        var layers = far.layeredView(raster, main.modelView(), target.width, target.height, true, true, hardware);
-        return new MainGuestView(main, layers, raster, new Matrix4f(raster).invert(),
-                new Matrix4f(main.modelView()).invert(), main.modelView(), main.camera().position(), target.width,
-                target.height);
+        var main = bridge.frame;
+        return view(far, main, graph == null ? new Matrix4f(main.projection())
+                : graph.rasterProjection(main.projection()));
         #else
         return null;
         #endif
     }
 
     /**
-     * At the guest capture seam, within the frame {@link #mainGuestView} described.
+     * This frame's main-view emissive records at every distance for the pack's emissive program
+     * ({@link FarLayerMainGuest#drawEmissive}): LoD translucent programs have no emissive contract.
      */
-    static void drawMainGuest(FarLayerView layers, Consumer<FarLayerCapture.Window> shade) {
-        active.draw(layers, shade);
+    static @Nullable MainGuestView emissiveView() {
+        var bridge = active;
+        var far = currentFar();
+        if (bridge == null || far == null || far.layeredStore() != bridge.store || bridge.frame == null
+                || bridge.frame != currentFrame() || !bridge.store.hasEmissiveLayers()) return null;
+        var forward = ForwardOit.get(bridge.pipeline);
+        var projection = bridge.frame.projection();
+        return view(far, bridge.frame, forward != null && forward.packed() ? FarHostOit.packedRaster(projection)
+                : new Matrix4f(projection));
+    }
+
+    private static MainGuestView view(FarVisuals far, RenderContext main, Matrix4f raster) {
+        var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+        boolean hardware = RenderSystem.getDevice().getDeviceInfo().isZZeroToOne();
+        var layers = far.layeredView(raster, main.modelView(), target.width, target.height, true, true, hardware);
+        return new MainGuestView(main, layers, raster, new Matrix4f(raster).invert(),
+                new Matrix4f(main.modelView()).invert(), main.modelView(), main.camera().position(), target.width,
+                target.height);
+    }
+
+    /**
+     * At a guest seam, within the frame {@link #mainGuestView} or {@link #emissiveView} described; {@code classes}:
+     * the {@link FarStore.LayerClass#bit()}s of the records shaded.
+     */
+    static void drawMainGuest(FarLayerView layers, int classes, Consumer<FarLayerCapture.Window> shade) {
+        active.draw(layers, classes, shade);
     }
 
     record MainGuestView(RenderContext frame, FarLayerView layers, Matrix4fc projection, Matrix4fc inverseProjection,
@@ -172,7 +193,7 @@ public final class FarLayerIrisBridge implements FarVisuals.TranslucentBridge {
     /**
      * Native water and retained surfaces share forward producers or deferred capture/front publication.
      */
-    public static boolean dhWater(RenderParams params, Runnable nativeWater) {
+    public static boolean dhWater(DhApiRenderParam params, Runnable nativeWater) {
         var bridge = active;
         var far = currentFar();
         if (bridge == null || far == null || far.layeredStore() != bridge.store || bridge.frame == null
@@ -185,10 +206,10 @@ public final class FarLayerIrisBridge implements FarVisuals.TranslucentBridge {
         if (graph == null || !graph.ready()) return false;
         // Replay substitutes the shader receiving Iris's later per-pass fill; refresh the original view first.
         program.prepareLod(NativeDepth.active()
-                        ? NativeDhProjection.of(params.apiCopy.nearClipPlane, params.apiCopy.farClipPlane)
-                        : DHCompatAccessor.flywheel$getProjection(params.apiCopy.nearClipPlane, params.apiCopy.farClipPlane),
-                CapturedRenderingState.INSTANCE.getGbufferModelView(), 0, params.apiCopy.partialTicks);
-        bridge.dhPartialTicks = params.apiCopy.partialTicks;
+                        ? NativeDhProjection.of(params.nearClipPlane, params.farClipPlane)
+                        : DHCompatAccessor.flywheel$getProjection(params.nearClipPlane, params.farClipPlane),
+                CapturedRenderingState.INSTANCE.getGbufferModelView(), 0, params.partialTicks);
+        bridge.dhPartialTicks = params.partialTicks;
         var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
         boolean hardware = RenderSystem.getDevice().getDeviceInfo().isZZeroToOne();
         var rawProjection = NativeDepth.active() ? new Matrix4f(program.lodProjection())
@@ -360,10 +381,15 @@ public final class FarLayerIrisBridge implements FarVisuals.TranslucentBridge {
                 inverse, toWorld, projection, modelView, false));
     }
 
+    // Host passes take the source-over records; the main guest's emissive pass takes the rest.
     private void draw(FarLayerView view, Consumer<FarLayerCapture.Window> shade) {
+        draw(view, FarStore.LayerClass.SOURCE_OVER.bit(), shade);
+    }
+
+    private void draw(FarLayerView view, int classes, Consumer<FarLayerCapture.Window> shade) {
         if (!capture.ready()) return;
-        meshes.draw(store, view, capture, shade);
-        capture.draw(store, view, shade);
+        meshes.draw(store, view, capture, classes, shade);
+        capture.draw(store, view, classes, shade);
         GuestSsbos.restore(pipeline);
     }
 

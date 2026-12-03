@@ -10,6 +10,7 @@ import org.joml.Matrix4fc;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.Arrays;
 import java.util.BitSet;
 
 /**
@@ -23,6 +24,8 @@ public final class MeshFaces {
     private final int[] indices;
     private final BitSet degenerate = new BitSet();
     private final Long2ObjectOpenHashMap<int[]> planes = new Long2ObjectOpenHashMap<>();
+    private final long[] planeKeys;
+    private final int[][] planeFaces;
 
     public MeshFaces(float[] positions, int[] indices) {
         this(positions, indices, true);
@@ -53,6 +56,9 @@ public final class MeshFaces {
             groups.computeIfAbsent(normalKey(nx, ny, nz), _ -> new IntArrayList()).add(face);
         }
         groups.forEach((key, value) -> planes.put(key, value.toIntArray()));
+        planeKeys = planes.keySet().toLongArray();
+        planeFaces = new int[planeKeys.length][];
+        for (int i = 0; i < planeKeys.length; i++) planeFaces[i] = planes.get(planeKeys[i]);
     }
 
     public static MeshFaces of(Mesh mesh) {
@@ -144,17 +150,35 @@ public final class MeshFaces {
             long key = normalKey(x, y, z);
             int kx = component(key, 0), ky = component(key, 1), kz = component(key, 2);
             // Buckets choose candidates only; the posed positions below establish exact coverage.
+            if (planeKeys.length <= 27) {
+                // Few planes: place each in its neighbour slot, visited in the probe order below.
+                int[] slots = scratch.slots;
+                Arrays.fill(slots, -1);
+                for (int p = 0; p < planeKeys.length; p++) {
+                    int dx = component(planeKeys[p], 0) - kx, dy = component(planeKeys[p], 1) - ky;
+                    int dz = component(planeKeys[p], 2) - kz;
+                    if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1 && Math.abs(dz) <= 1) slots[(dx + 1) * 9 + (dy + 1) * 3 + dz + 1] = p;
+                }
+                for (int p : slots) {
+                    if (p >= 0) hide(planeFaces[p], axis, pose, originX, originY, originZ, coverage, hidden, scratch);
+                }
+                continue;
+            }
             for (int dx = -1; dx <= 1; dx++)
                 for (int dy = -1; dy <= 1; dy++)
                     for (int dz = -1; dz <= 1; dz++) {
                         int[] faces = planes.get(key(kx + dx, ky + dy, kz + dz));
-                        if (faces == null) continue;
-                        for (int face : faces) {
-                            if (hidden.get(face)) continue;
-                            transform(face, pose, scratch);
-                            if (scratch.hidden(axis, originX, originY, originZ, coverage)) hidden.set(face);
-                        }
+                        if (faces != null) hide(faces, axis, pose, originX, originY, originZ, coverage, hidden, scratch);
                     }
+        }
+    }
+
+    private void hide(int[] faces, int axis, Matrix4fc pose, int originX, int originY, int originZ, FaceOccluder coverage,
+                      BitSet hidden, Scratch scratch) {
+        for (int face : faces) {
+            if (hidden.get(face)) continue;
+            transform(face, pose, scratch);
+            if (scratch.hidden(axis, originX, originY, originZ, coverage)) hidden.set(face);
         }
     }
 
@@ -185,6 +209,7 @@ public final class MeshFaces {
     private static final class Scratch {
         final Vector3f point = new Vector3f();
         final float[] triangle = new float[9];
+        final int[] slots = new int[27];
         final double[] a = new double[16];
         final double[] b = new double[16];
 

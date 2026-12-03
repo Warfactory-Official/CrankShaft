@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.mixin;
 
-#if MC >= 26.3
-
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import dev.engine_room.flywheel.impl.compat.VoxyStaticVisuals;
@@ -90,5 +88,3 @@ abstract class VoxyStaticAsyncNodesMixin implements VoxyStaticVisuals.AsyncAcces
         }
     }
 }
-
-#endif

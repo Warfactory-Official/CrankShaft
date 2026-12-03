@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.mixin;
 
-#if MC >= 26.3
-
 import dev.engine_room.flywheel.impl.compat.VoxyStaticVisuals;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
 import me.cortex.voxy.client.core.NormalRenderPipeline;
@@ -39,8 +37,8 @@ abstract class VoxyStaticRendererMixin {
     // Current commands follow traversal; the preceding opaque draw still consumes the prior frame's commands.
     @Inject(method = "renderTemporal", at = @At("RETURN"))
     private void flywheel$drawNativeStatic(MDICViewport viewport, CallbackInfo _) {
-        if (pipeline instanceof NormalRenderPipeline) VoxyStaticVisuals.draw(pipeline, viewport);
+        if (!(pipeline instanceof NormalRenderPipeline)) return;
+        VoxyStaticVisuals.draw(pipeline, viewport);
+        VoxyStaticVisuals.drawNear(pipeline, viewport);
     }
 }
-
-#endif

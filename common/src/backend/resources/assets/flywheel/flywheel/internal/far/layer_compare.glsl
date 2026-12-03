@@ -39,13 +39,14 @@ void main() {
             different=different||any(notEqual(texelFetch(_flw_layerAlbedo,at,0),halfPrecision(value.color)));
             different=different||any(notEqual(texelFetch(_flw_layerNormals,at,0),halfPrecision(value.normal)));
             different=different||any(notEqual(texelFetch(_flw_layerLight,at,0),halfPrecision(value.light)));
-            different=different||any(notEqual(texelFetch(_flw_layerDepth,at,0).xy,value.depth.xy));
+            different=different||any(notEqual(texelFetch(_flw_layerDepthInterval,at,0).xy,value.depth.xy));
             different=different||any(notEqual(texelFetch(_flw_layerMaterials,at,0),value.material));
             FarLayerSurface expected=rawSurfaces[value.link.y-1u];
             if(id!=0u) {
                 FarLayerSurface stored=_flw_layerSources[tile.source.x+id-1u];
                 different=different||any(notEqual(floatBitsToUint(stored.plane),floatBitsToUint(expected.plane)))
-                        ||any(notEqual(stored.info,expected.info));
+                        ||any(notEqual(stored.info,expected.info))
+                        ||any(notEqual(stored.uvJacobian,expected.uvJacobian));
             }
             if(different) atomicOr(results[resultIndex],1u);
             node=value.link.x;

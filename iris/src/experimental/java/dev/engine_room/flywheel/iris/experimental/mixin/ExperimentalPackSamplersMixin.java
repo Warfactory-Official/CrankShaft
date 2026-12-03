@@ -10,8 +10,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(PackSamplers.class)
 abstract class ExperimentalPackSamplersMixin {
-    // The heap is immutable after discovery; instance types may first appear after the world has loaded.
-    @Inject(method = "<init>", at = @At("RETURN"))
+    // The heap is immutable after discovery; instance types may first appear after the world has loaded. The
+    // no-argument constructor delegates here.
+    @Inject(method = "<init>(Lnet/irisshaders/iris/gl/buffer/ShaderStorageBufferHolder;)V", at = @At("RETURN"))
     private void flywheel$registerGuestSamplers(CallbackInfo _) {
         PackSamplers pack = (PackSamplers) (Object) this;
         for (int unit = 0; unit < 3; unit++) {

@@ -21,4 +21,6 @@ public interface VkTerrainTranslucentMeshDrawStrategy {
     void drawMlab(VkTerrainDrawManager manager, OitInsertMode oitMode,
                   VkCommandBuffer cmd, boolean fading, VkMlabBuffers mlab, GpuTextureView lightmapView,
                   GpuSampler clampLinear);
+
+    void delete();
 }

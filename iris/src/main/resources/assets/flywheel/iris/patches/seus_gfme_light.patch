@@ -1,15 +1,27 @@
 diff --git a/program/composite5.fsh.glsl b/program/composite5.fsh.glsl
 --- a/program/composite5.fsh.glsl
 +++ b/program/composite5.fsh.glsl
-@@ -11,1 +11,7 @@
+@@ -11,1 +11,14 @@
  const bool colortex3MipmapEnabled = false;
-+uniform sampler2D colortex17;
++uniform sampler2D colortex16;
 +/*
-+const int colortex17Format = RGBA16F;
-+const bool colortex17Clear = true;
-+const vec4 colortex17ClearColor = vec4(0.0, 0.0, 0.0, 0.0);
++const int colortex16Format = RGBA16F;
++const bool colortex16Clear = true;
++const vec4 colortex16ClearColor = vec4(0.0, 0.0, 0.0, 0.0);
 +*/
-@@ -70,1 +76,3 @@
++// Guest light (colortex17/18 hold the pack's Voxy translucents) at lit-image coordinate lit, in that image's encoding
++// (/120, gamma). After the deferred resolve's compose stage, which rear layers repeat: added once. Every output here
++// standing for this frame's lit image takes it: composite6 compares the median against history and falls back to the
++// FXAA copy.
++vec3 _flw_guestLight(vec3 color, vec2 lit) {
++	return pow(pow(color, vec3(2.2)) + texture2DLod(colortex16, lit - HalfScreen, 0).rgb / 120.0, vec3(0.454545));
++}
+@@ -54,1 +67,1 @@
+-			auxOut.rgb = MedianFilter(colortex1, coord, ScreenTexel);
++			auxOut.rgb = _flw_guestLight(MedianFilter(colortex1, coord, ScreenTexel), coord);
+@@ -70,1 +83,2 @@
  		col = texture2DLod(colortex1, coord, 0);
-+		// After the deferred resolve's compose stage, which rear layers repeat: added once, in its encoding.
-+		col.rgb = pow(pow(col.rgb, vec3(2.2)) + texture2DLod(colortex17, coord - HalfScreen, 0).rgb / 120.0, vec3(0.454545));
++		col.rgb = _flw_guestLight(col.rgb, coord);
+@@ -79,1 +93,1 @@
+-		col.rgb = DoFXAA(colortex1, coord, ScreenTexel);
++		col.rgb = _flw_guestLight(DoFXAA(colortex1, coord, ScreenTexel), coord);

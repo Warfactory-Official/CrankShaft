@@ -91,7 +91,9 @@ public final class VkNativeOitPipelines {
                 throw new IllegalStateException("Native Vulkan producer selected outside its pass: " + base);
             }
         }
-        PreparedPipeline selected = prepare(base, scope.context);
+        var overlays = TerrainOverlayPipelines.requestedSources();
+        PreparedPipeline selected = overlays.isEmpty() ? prepare(base, scope.context)
+                : scope.context.overlayPipelines.get(new OverlayKey(base, overlays));
         NativeOitScope.selected(selected.additive);
         scope.selected = selected.compiled;
         return selected.compiled.frontend();
@@ -103,13 +105,13 @@ public final class VkNativeOitPipelines {
     public static void precompileWavelet(RenderPipeline base, OitMode mode, boolean emission, boolean localRead,
                                          VkNativePipelineCompiler.Compatibility compatibility) {
         RenderSystem.assertOnRenderThread();
-        prepare(base, context(Variant.wavelet(mode, emission), localRead, compatibility));
+        warm(base, context(Variant.wavelet(mode, emission), localRead, compatibility));
     }
 
-    public static void precompileInsert(RenderPipeline base, OitInsertMode mode,
+    public static void precompileInsert(RenderPipeline base, OitInsertMode mode, boolean emission,
                                         VkNativePipelineCompiler.Compatibility compatibility) {
         RenderSystem.assertOnRenderThread();
-        prepare(base, context(Variant.insert(mode), false, compatibility));
+        warm(base, context(Variant.insert(mode, emission), false, compatibility));
     }
 
     /**
@@ -118,20 +120,30 @@ public final class VkNativeOitPipelines {
     public static void precompileSeparate(RenderPipeline base, OitMode mode, boolean emission,
                                           @Nullable OitInsertMode insert, int depthFormat) {
         RenderSystem.assertOnRenderThread();
-        Variant variant = insert != null ? Variant.insert(insert) : Variant.wavelet(mode, emission);
+        Variant variant = insert != null ? Variant.insert(insert, emission) : Variant.wavelet(mode, emission);
         List<@Nullable GpuFormat> colors = switch (variant) {
             case DEPTH -> List.of(OitFramebuffer.depthBoundsFormat());
             case COEFFICIENTS -> Collections.nCopies(4, OitFramebuffer.COEFFICIENTS_FORMAT);
-            case ACCUMULATE, EMISSION -> List.of(OitFramebuffer.ACCUMULATE_FORMAT);
+            case ACCUMULATE, EMISSION, KBUFFER_EMISSION, MLAB_EMISSION, ABUFFER_EMISSION ->
+                    List.of(OitFramebuffer.ACCUMULATE_FORMAT);
             case KBUFFER, MLAB, ABUFFER, ORIGINAL -> List.of();
         };
-        prepare(base, context(variant, false, separateCompatibility(variant, colors, depthFormat)));
+        warm(base, context(variant, false, separateCompatibility(variant, colors, depthFormat)));
+    }
+
+    // Terrain producers also take each overlay list a draw can request.
+    private static void warm(RenderPipeline base, PreparedContext context) {
+        prepare(base, context);
+        if (!NativeOitPipelines.terrain(base)) return;
+        for (var overlays : TerrainOverlayPipelines.warmSources()) {
+            context.overlayPipelines.warm(new OverlayKey(base, overlays));
+        }
     }
 
     private static VkNativePipelineCompiler.Compatibility separateCompatibility(Variant variant,
                                                                                 List<@Nullable GpuFormat> colors,
                                                                                 int depthFormat) {
-        Optional<BlendFunction> blend = variant.insert != null ? Optional.empty()
+        Optional<BlendFunction> blend = variant.insert != null && !variant.emission ? Optional.empty()
                 : Optional.of(variant == Variant.DEPTH ? BlendFunction.MAX : BlendFunction.ADDITIVE);
         List<@Nullable ColorTargetState> targets = new ArrayList<>(colors.size());
         for (GpuFormat format : colors) {
@@ -146,10 +158,14 @@ public final class VkNativeOitPipelines {
     }
 
     private static PreparedPipeline prepare(RenderPipeline base, PreparedContext context) {
-        var overlays = TerrainOverlayPipelines.requestedSources();
-        var pipelines = context.pipelines(overlays);
-        var cached = pipelines.get(base);
+        var cached = context.pipelines.get(base);
         if (cached != null) return cached;
+        var prepared = compile(base, context, List.of());
+        context.pipelines.put(base, prepared);
+        return prepared;
+    }
+
+    private static PreparedPipeline compile(RenderPipeline base, PreparedContext context, List<Identifier> overlays) {
         boolean producer = NativeOitProducers.isProducer(base.getShaderDefines());
         Variant variant = producer ? context.key.variant : Variant.ORIGINAL;
         if (producer) variant.requireStage(base);
@@ -162,10 +178,8 @@ public final class VkNativeOitPipelines {
             var compiled = compiler.compile(adapted, new NativeSource(variant, context.key.localRead, utility, overlays,
                             base.getShaderDefines().values().getOrDefault("ALPHA_CUTOUT", "0.0")),
                     engineBindings(context.key.localRead), exact);
-            PreparedPipeline selected = new PreparedPipeline(compiled,
+            return new PreparedPipeline(compiled,
                     producer && NativeOitProducers.defined(base.getShaderDefines(), NativeOitProducers.ADDITIVE));
-            pipelines.put(base, selected);
-            return selected;
         }
     }
 
@@ -174,7 +188,7 @@ public final class VkNativeOitPipelines {
         List<ColorTargetState> nativeColors = base.getColorTargetStates();
         List<ColorTargetState> result = new ArrayList<>(targets.size());
         int expected = switch (variant) {
-            case DEPTH, ACCUMULATE, EMISSION -> 1;
+            case DEPTH, ACCUMULATE, EMISSION, KBUFFER_EMISSION, MLAB_EMISSION, ABUFFER_EMISSION -> 1;
             case COEFFICIENTS -> 4;
             case KBUFFER, MLAB, ABUFFER -> 0;
             case ORIGINAL -> nativeColors.size();
@@ -407,24 +421,22 @@ public final class VkNativeOitPipelines {
                               VkNativePipelineCompiler.Compatibility compatibility) {
     }
 
+    private record OverlayKey(RenderPipeline base, List<Identifier> overlays) {
+    }
+
     static final class PreparedContext {
         private final ContextKey key;
         private final Map<RenderPipeline, PreparedPipeline> pipelines = new IdentityHashMap<>();
-        private final Map<List<Identifier>, Map<RenderPipeline, PreparedPipeline>> overlayPipelines = new HashMap<>();
+        private final WarmupCache<OverlayKey, PreparedPipeline> overlayPipelines =
+                new WarmupCache<>(overlay -> compile(overlay.base(), this, overlay.overlays()));
 
         private PreparedContext(ContextKey key) {
             this.key = key;
         }
 
-        private Map<RenderPipeline, PreparedPipeline> pipelines(List<Identifier> overlays) {
-            return overlays.isEmpty() ? pipelines
-                    : overlayPipelines.computeIfAbsent(overlays, _ -> new IdentityHashMap<>());
-        }
-
         private void close() {
             pipelines.values().forEach(pipeline -> pipeline.compiled.close());
-            overlayPipelines.values().forEach(variants ->
-                    variants.values().forEach(pipeline -> pipeline.compiled.close()));
+            overlayPipelines.delete(pipeline -> pipeline.compiled.close());
         }
     }
 

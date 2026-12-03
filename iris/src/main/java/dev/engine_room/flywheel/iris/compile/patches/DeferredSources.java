@@ -1,6 +1,5 @@
 package dev.engine_room.flywheel.iris.compile.patches;
 
-import dev.engine_room.flywheel.backend.FlwBackend;
 import dev.engine_room.flywheel.iris.compile.GuestShaders;
 import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
 import io.github.douira.glsl_transformer.ast.node.Version;
@@ -63,16 +62,13 @@ final class DeferredSources {
     /**
      * A capture is a storage side effect, which late depth tests do not stop: a fragment behind depth written after
      * {@code depthtex1} (a later depth-writing translucent) still records. Early tests would also write depth for
-     * fragments the program discards, so {@code GuestShaders.lateCapture} drops them again per pipeline.
+     * fragments the program discards, so {@code GuestShaders.capture} drops them again per pipeline. Returns whether
+     * the layout was declared: a program writing {@code gl_FragDepth} keeps late tests.
      */
-    static void earlyFragmentTests(TranslationUnit tree, Root root, ASTParser parser) {
-        if (root.identifierIndex.has("gl_FragDepth")) {
-            // TODO: a native contract capture writing gl_FragDepth gets neither early tests nor the snapshot test (only
-            //  guest captures test it in the shader), so its light behind later depth-writing translucents resolves.
-            FlwBackend.LOGGER.debug("Light capture writes gl_FragDepth; late depth tests kept");
-            return;
-        }
+    static boolean earlyFragmentTests(TranslationUnit tree, Root root, ASTParser parser) {
+        if (root.identifierIndex.has("gl_FragDepth")) return false;
         inject(tree, parser, "layout(early_fragment_tests) in;", ASTInjectionPoint.BEFORE_DECLARATIONS);
+        return true;
     }
 
     static int declaration(List<Statement> statements, String name) {

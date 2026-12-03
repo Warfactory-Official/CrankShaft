@@ -106,6 +106,7 @@ public final class VkDeviceNegotiation {
             VK11.vkGetPhysicalDeviceFeatures2(physicalDevice.vkPhysicalDevice(), features2);
             VkPhysicalDeviceFeatures features10 = features2.features();
             VkCaps.SHADER_FLOAT64_SUPPORTED = features10.shaderFloat64();
+            VkCaps.SHADER_CLIP_DISTANCE_SUPPORTED = features10.shaderClipDistance();
             VkCaps.DRAW_INDIRECT_FIRST_INSTANCE_SUPPORTED = features10.drawIndirectFirstInstance();
             VkCaps.DRAW_INDIRECT_COUNT_SUPPORTED = features12.drawIndirectCount();
             VkCaps.BUFFER_DEVICE_ADDRESS_SUPPORTED = features12.bufferDeviceAddress();
@@ -212,7 +213,7 @@ public final class VkDeviceNegotiation {
             VkCaps.DYNAMIC_RENDERING_LOCAL_READ_SUPPORTED = localRead && VkCaps.MAX_COLOR_ATTACHMENTS >= 6
                     && VkCaps.MAX_PER_STAGE_DESCRIPTOR_INPUT_ATTACHMENTS >= 5;
             int meshStages = EXTMeshShader.VK_SHADER_STAGE_TASK_BIT_EXT | EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT;
-            int meshOps = ballotOps | VK11.VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+            int meshOps = ballotOps | VK11.VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK11.VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
             VkCaps.MESH_SHADER_SUPPORTED = taskShader && meshShader && shaderInt64
                     && VkCaps.BUFFER_DEVICE_ADDRESS_SUPPORTED && subgroupControl
                     && physicalDevice.hasDeviceExtension(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME)
@@ -234,6 +235,8 @@ public final class VkDeviceNegotiation {
                 "drawIndirectFirstInstance", VkPhysicalDeviceFeatures.DRAWINDIRECTFIRSTINSTANCE);
         request(vulkanFeatures, VkCaps.SHADER_FLOAT64_SUPPORTED, VK10_FEATURES_STRUCT,
                 "shaderFloat64", VkPhysicalDeviceFeatures.SHADERFLOAT64);
+        request(vulkanFeatures, VkCaps.SHADER_CLIP_DISTANCE_SUPPORTED, VK10_FEATURES_STRUCT,
+                "shaderClipDistance", VkPhysicalDeviceFeatures.SHADERCLIPDISTANCE);
         request(vulkanFeatures, VkCaps.FRAGMENT_STORES_AND_ATOMICS_SUPPORTED, VK10_FEATURES_STRUCT,
                 "fragmentStoresAndAtomics", VkPhysicalDeviceFeatures.FRAGMENTSTORESANDATOMICS);
         request(vulkanFeatures, VkCaps.INDEPENDENT_BLEND_SUPPORTED, VK10_FEATURES_STRUCT,
@@ -382,6 +385,8 @@ public final class VkDeviceNegotiation {
     private static void publish(VkDeviceCreateInfo createInfo, boolean success) {
         VkPhysicalDeviceFeatures features10 = createInfo.pEnabledFeatures();
         VkCaps.SHADER_FLOAT64_NEGOTIATED = success && VkCaps.SHADER_FLOAT64_SUPPORTED && features10.shaderFloat64();
+        VkCaps.SHADER_CLIP_DISTANCE_NEGOTIATED = success && VkCaps.SHADER_CLIP_DISTANCE_SUPPORTED
+                && features10.shaderClipDistance();
         VkCaps.DRAW_INDIRECT_FIRST_INSTANCE_NEGOTIATED = success && VkCaps.DRAW_INDIRECT_FIRST_INSTANCE_SUPPORTED
                 && features10.drawIndirectFirstInstance();
         VkCaps.FRAGMENT_STORES_AND_ATOMICS_NEGOTIATED = success && VkCaps.FRAGMENT_STORES_AND_ATOMICS_SUPPORTED

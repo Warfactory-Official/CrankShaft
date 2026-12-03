@@ -27,6 +27,16 @@ public final class ProgramVersions<P> {
      * is at it.
      */
     public <K> @Nullable P select(ProgramGeneration current, K key, Function<? super K, ? extends P> build) {
+        refresh();
+        if (!current.equals(newest())) {
+            pending.add(build.apply(key));
+            pendingGenerations.add(current);
+            if (tracker.state(pending.getLast()) == State.PUBLISHED) promote(pending.size() - 1);
+        }
+        return published;
+    }
+
+    private void refresh() {
         if (published != null && tracker.state(published) != State.PUBLISHED) published = null;
         for (int i = pending.size() - 1; i >= 0; i--) {
             State state = tracker.state(pending.get(i));
@@ -39,14 +49,18 @@ public final class ProgramVersions<P> {
                 pendingGenerations.remove(i);
             }
         }
-        ProgramGeneration newest = !pending.isEmpty() ? pendingGenerations.getLast()
-                : published != null ? publishedGeneration : null;
-        if (!current.equals(newest)) {
-            pending.add(build.apply(key));
-            pendingGenerations.add(current);
-            if (tracker.state(pending.getLast()) == State.PUBLISHED) promote(pending.size() - 1);
-        }
-        return published;
+    }
+
+    private @Nullable ProgramGeneration newest() {
+        return !pending.isEmpty() ? pendingGenerations.getLast() : published != null ? publishedGeneration : null;
+    }
+
+    /**
+     * Whether a version, published or pending, is at {@code current}, so {@link #select} would request none.
+     */
+    public boolean covers(ProgramGeneration current) {
+        refresh();
+        return current.equals(newest());
     }
 
     /**

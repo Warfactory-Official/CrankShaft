@@ -27,9 +27,7 @@ import dev.engine_room.flywheel.backend.engine.far.SceneOcclusion;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.impl.compat.DistantHorizonsCompat;
 import dev.engine_room.flywheel.impl.compat.DhStaticVisuals;
-#if MC >= 26.3
 import dev.engine_room.flywheel.impl.compat.VoxyStaticVisuals;
-#endif
 import dev.engine_room.flywheel.impl.compat.LodCompat;
 import dev.engine_room.flywheel.impl.compat.VoxyCompat;
 import dev.engine_room.flywheel.lib.util.LevelAttached;
@@ -127,6 +125,11 @@ public final class FarVisuals {
             }
 
             @Override
+            public boolean hasEmission() {
+                return current().store.hasEmissiveLayers();
+            }
+
+            @Override
             public RawOitTarget begin(GpuTextureView color, GpuTextureView depth, int width, int height) {
                 var far = current();
                 boolean zeroToOne = RenderSystem.getDevice().getDeviceInfo().isZZeroToOne();
@@ -143,11 +146,12 @@ public final class FarVisuals {
                 far.nativeLayers.draw(far.store, far.mainLayerView, pass, LodCompat.vanillaRadius(), true);
             }
         });
-        NativeLodWater.register((host, water) -> {
+        NativeLodWater.register((hostTarget, water) -> {
             var level = Minecraft.getInstance().level;
             if (level == null) return false;
             var far = of(level);
             if (!far.hasTranslucent()) return false;
+            var host = hostTarget.get();
             var target = new RawOitTarget(host.color(), host.depth(), host.width(), host.height(),
                     host.viewToHostClip(), host.zeroToOne(), host.reverseZ(),
                     host.stencil() < 0 ? GL30C.GL_DEPTH_ATTACHMENT : GL30C.GL_DEPTH_STENCIL_ATTACHMENT,
@@ -231,6 +235,14 @@ public final class FarVisuals {
     public static boolean available() {
         return (VoxyCompat.ACTIVE || DistantHorizonsCompat.ACTIVE) && !VkContext.isVulkanHost()
                 && FarStore.supported();
+    }
+
+    /**
+     * Far visuals reach the screen under the current renderer: {@link #available} and, under a shaderpack, a
+     * registered LoD bridge (the experimental Iris pipeline has none).
+     */
+    public static boolean drawsUnderRenderer(boolean shaderpack) {
+        return available() && (!shaderpack || shaderpackBridge);
     }
 
     /**
@@ -420,8 +432,8 @@ public final class FarVisuals {
                 if (translucentBridge != null) translucentBridge.beginFrame(store, frame, origin);
             } else {
                 var mode = OitConfig.resolveInsertMode();
-                boolean ready = nativeLayers.readyForBake(store, mode) & nativeTranslucent.ready(mode)
-                        & NativeLodWater.readyActiveHost();
+                boolean ready = nativeLayers.readyForBake(store, mode)
+                        & nativeTranslucent.ready(mode, store.hasEmissiveLayers()) & NativeLodWater.readyActiveHost();
                 store.layeredProducerReady(ready);
             }
         }
@@ -431,7 +443,7 @@ public final class FarVisuals {
         boolean shaderpack = ShadersModHelper.isShaderPackInUse();
         surface = null;
         prepared = false;
-        rendered = store != null && store.size() > 0 && available() && (!shaderpack || shaderpackBridge);
+        rendered = store != null && store.size() > 0 && drawsUnderRenderer(shaderpack);
         mainPending = false;
         nearMain = false;
         if (!rendered) {
@@ -564,7 +576,8 @@ public final class FarVisuals {
     public boolean prepareTranslucentHost(RawOitTarget target, BooleanSupplier waterReady) {
         if (!hasTranslucent()) return false;
         var mode = OitConfig.resolveInsertMode();
-        boolean ready = nativeLayers.ready(store, mode) & nativeTranslucent.ready(mode) & waterReady.getAsBoolean();
+        boolean ready = nativeLayers.ready(store, mode) & nativeTranslucent.ready(mode, store.hasEmissiveLayers())
+                & waterReady.getAsBoolean();
         translucentHostReady = ready;
         translucentMode = mode;
         if (ready) nativeTranslucent.prepare(target.width(), target.height(), mode);
@@ -572,15 +585,16 @@ public final class FarVisuals {
     }
 
     /**
-     * Replays every native water fragment and each far layer into the same selected resolve.
+     * Replays every native water fragment and each far layer into the same selected resolve; emissive layers add
+     * their light in its emission window.
      */
     public boolean renderTranslucentHost(RawOitTarget target, Consumer<RawOitPass> replayWater) {
         if (!hasTranslucent() || !translucentHostReady || translucentMode != OitConfig.resolveInsertMode())
             return false;
         var view = layeredView(target.projection(), target.width(), target.height(), target.zeroToOne(),
                 target.reverseZ(), RenderSystem.getDevice().getDeviceInfo().isZZeroToOne());
-        return nativeTranslucent.render(target, translucentMode, pass -> {
-            replayWater.accept(pass);
+        return nativeTranslucent.render(target, translucentMode, store.hasEmissiveLayers(), pass -> {
+            if (!pass.emission()) replayWater.accept(pass);
             nativeLayers.draw(store, view, pass, LodCompat.vanillaRadius(), false);
         });
     }
@@ -616,9 +630,7 @@ public final class FarVisuals {
     public void drawStaticMain(RenderContext frame) {
         if (!nearMain || staticMeshes == null || staticMeshes.size() == 0) return;
         if (DistantHorizonsCompat.ACTIVE) DhStaticVisuals.drawMain(frame);
-        #if MC >= 26.3
         if (VoxyCompat.ACTIVE) VoxyStaticVisuals.drawMain(frame);
-        #endif
     }
 
     private float reach() {

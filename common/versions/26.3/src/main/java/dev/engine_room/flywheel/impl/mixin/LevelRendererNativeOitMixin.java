@@ -193,9 +193,9 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
     }
 
     @Override
-    public void replayInsert(RenderPassDescriptor descriptor, OitInsertMode mode, @Nullable VkMlabBuffers storage,
-                             OitFrame frame) {
-        NativeOitScope.runInsert(descriptor, null, mode, storage, frame, flywheel$drawStage);
+    public void replayInsert(RenderPassDescriptor descriptor, OitInsertMode mode, boolean emission,
+                             @Nullable VkMlabBuffers storage, OitFrame frame) {
+        NativeOitScope.runInsert(descriptor, null, mode, emission, storage, frame, flywheel$drawStage);
     }
 
     @Override
@@ -233,7 +233,7 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
     public void replayVulkanCategory(VkNativeOitPass owner, @Nullable OitInsertMode insertMode,
                                      @Nullable VkMlabBuffers storage, OitFramebuffer framebuffer, OitFrame frame) {
         VkNativeOitPass.Phase phase = owner.phase();
-        if (phase.insert()) NativeOitScope.runInsert(null, owner, insertMode, storage, frame,
+        if (phase.insert()) NativeOitScope.runInsert(null, owner, insertMode, phase.emission(), storage, frame,
                 flywheel$drawVulkanCategory);
         else NativeOitScope.runWavelet(null, owner, phase.mode(), phase.emission(), framebuffer, frame,
                 flywheel$drawVulkanCategory);
@@ -260,7 +260,7 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
                     } else level.chunks.renderOit(chunkLayerSampler, stage, parameters.terrain(),
                             parameters.blockAtlas(), gameRenderer.lightmap());
                 }
-                case DEPTH_MAIN, COEFFICIENT_MAIN, EVALUATE_MAIN, INSERT_MAIN, EMISSION_MAIN -> {
+                case DEPTH_MAIN, COEFFICIENT_MAIN, EVALUATE_MAIN, INSERT_MAIN, INSERT_EMISSION, EMISSION_MAIN -> {
                     flywheel$replayMainFeatures(stage, pass);
                     if (parameters.renderClouds() && stage != OitStage.DEPTH_BOUNDS) {
                         level.customCloudHandled = FlwImplXplat.INSTANCE.renderCustomCloudsOit(levelRenderState,

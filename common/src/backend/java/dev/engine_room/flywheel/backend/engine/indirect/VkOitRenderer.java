@@ -227,7 +227,7 @@ final class VkOitRenderer {
                 colorView, depthView, far, compositeDescriptor, nativeReplay, nativeFrame);
         if (insert) {
             try {
-                insertChain.render(inputs, fused);
+                insertChain.render(inputs, hasAdditive, fused);
             } catch (ProgramAvailability.Failure failure) {
                 throw failure;
             } catch (BackendUnavailableException failure) {

@@ -60,7 +60,6 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 import java.util.*;
 
 public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
-    static final int COLOR_FORMAT = VK10.VK_FORMAT_R8G8B8A8_UNORM;
     static final int DRAW_COMMAND_STRIDE = (int) IndirectBuffers.DRAW_COMMAND_STRIDE;
     private static final long ZERO_BYTES = 1L << 18;
     private static final int MODEL_STRIDE = 28;
@@ -767,7 +766,7 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
             VkContext.pushLabel(cmd, pass2 ? "flywheel:vk/opaque_pass2" : "flywheel:vk/opaque");
             drawSolid(cmd, projection, dynamicTransforms, fog, lights, globals, renderOriginSlice,
-                    textureManager, overlayView, overlaySampler, lightmapView, pass2);
+                    textureManager, overlayView, overlaySampler, lightmapView, VkContext.colorFormat(colorView), pass2);
             VkContext.popLabel(cmd);
         } finally {
             FlwPassBarrier.clear();
@@ -898,15 +897,26 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         }
     }
 
+    /**
+     * The occluding draws, which insert.
+     */
     void drawMlabProducerGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
                                   VkMlabBuffers mlab) {
-        drawMlabProducerGeometry(oitMode, cmd, f, mlab, uberOitMultiDraws);
-        // TODO: no emission pass after the inserts; additive draws still insert alpha-0 samples.
-        drawMlabProducerGeometry(oitMode, cmd, f, mlab, uberOitAdditiveMultiDraws);
+        drawMlabGeometry(oitMode, cmd, f, mlab, uberOitMultiDraws #if MC < 26.3 , null #endif);
     }
 
-    private void drawMlabProducerGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
-                                          VkMlabBuffers mlab, List<UberDraw> draws) {
+    /**
+     * {@code ORDER_INDEPENDENT_ADDITIVE} draws, after every insert: they read the finished samples into the emission
+     * target. 26.2: {@code layers} writes the Fabulous layer samplers.
+     */
+    void drawMlabEmissionGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
+                                  VkMlabBuffers mlab #if MC < 26.3 , Runnable layers #endif) {
+        drawMlabGeometry(oitMode, cmd, f, mlab, uberOitAdditiveMultiDraws #if MC < 26.3 , layers #endif);
+    }
+
+    private void drawMlabGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
+                                  VkMlabBuffers mlab, List<UberDraw> draws
+                                  #if MC < 26.3 , @Nullable Runnable layers #endif) {
         if (draws.isEmpty()) {
             return;
         }
@@ -936,6 +946,9 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             }
             writeLightFog(fs, f.fog(), f.lights(), f.globals(), f.renderOriginSlice());
             mlab.bind(writer);
+            #if MC < 26.3
+            if (layers != null) layers.run();
+            #endif
             writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             submitUberDraws(cmd, fs.draw, multiDraw, pipeline.layout(), selection.generation());
         }
@@ -944,16 +957,16 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
     void drawSolid(VkCommandBuffer cmd, GpuBufferSlice projection, GpuBufferSlice dynamicTransforms,
                    GpuBufferSlice fog, GpuBufferSlice lights, GpuBuffer globals, GpuBufferSlice renderOriginSlice,
                    TextureManager textureManager, long overlayView, long overlaySampler, long lightmapView,
-                   boolean pass2) {
+                   int colorFormat, boolean pass2) {
         drawVertexPath(cmd, projection, dynamicTransforms, fog, lights, globals, renderOriginSlice,
-                textureManager, overlayView, overlaySampler, lightmapView, pass2);
+                textureManager, overlayView, overlaySampler, lightmapView, colorFormat, pass2);
     }
 
     private void drawVertexPath(VkCommandBuffer cmd, GpuBufferSlice projection, GpuBufferSlice dynamicTransforms,
                                 GpuBufferSlice fog, GpuBufferSlice lights, GpuBuffer globals,
                                 GpuBufferSlice renderOriginSlice,
                                 TextureManager textureManager, long overlayView, long overlaySampler, long lightmapView,
-                                boolean pass2) {
+                                int colorFormat, boolean pass2) {
         if (uberMultiDraws.isEmpty()) {
             return;
         }
@@ -965,7 +978,7 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         materialState.begin();
         for (UberDraw multiDraw : uberMultiDraws) {
             Material material = multiDraw.material();
-            var selection = programs.uber().drawPipeline(material, multiDraw.embedded(), smoothness, COLOR_FORMAT,
+            var selection = programs.uber().drawPipeline(material, multiDraw.embedded(), smoothness, colorFormat,
                     programs.depthFormat());
             if (selection == null) {
                 skipped(multiDraw.start(), multiDraw.end());
@@ -1073,7 +1086,8 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             materialState.begin();
             VkBuffer objectBuffer = objectStorage.objectBuffer();
             CrumblingFrame cf = new CrumblingFrame(fs, objectBuffer, tm, crackSampler, overlayView, lightmapView,
-                    loSampler, projection, dynamicTransforms, fog, lights, renderOriginSlice, vertexVk, indexVk);
+                    loSampler, projection, dynamicTransforms, fog, lights, renderOriginSlice, vertexVk, indexVk,
+                    VkContext.colorFormat(colorView));
             for (var groupEntry : byType.entrySet()) {
                 InstanceType<?> instanceType = groupEntry.getKey().instanceType();
 
@@ -1096,7 +1110,7 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
                                 continue;
                             }
                             VkGraphicsPipeline pipeline = programs.uber().crumblingPipeline(instanceType,
-                                    smoothness, COLOR_FORMAT, programs.depthFormat());
+                                    smoothness, cf.colorFormat(), programs.depthFormat());
                             if (pipeline == null) {
                                 ShaderWarmup.skipped(draw.material(), instanceType);
                                 continue;
@@ -1257,7 +1271,7 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
                           long lightmapView, long loSampler, GpuBufferSlice projection,
                           GpuBufferSlice dynamicTransforms,
                           GpuBufferSlice fog, GpuBufferSlice lights, GpuBufferSlice renderOriginSlice,
-                          long vertexVk, long indexVk) {
+                          long vertexVk, long indexVk, int colorFormat) {
     }
 
     private final class Group<I extends Instance> {

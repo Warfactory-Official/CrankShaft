@@ -27,8 +27,9 @@ public record ShaderVariant(MaterialShaders shaders, CutoutShader cutout, LightS
     public static final Comparator<ShaderVariant> ORDER = Comparator
             .comparing((ShaderVariant v) -> v.shaders().vertexSource())
             .thenComparing(v -> v.shaders().fragmentSource()).thenComparing(v -> v.shaders().preservesPosition())
-            .thenComparing(v -> v.cutout().source()).thenComparing(v -> v.light().source())
-            .thenComparing(v -> v.fog().source()).thenComparing(ShaderVariant::transparency)
+            .thenComparing(v -> v.shaders().timeAnimated()).thenComparing(v -> v.cutout().source())
+            .thenComparing(v -> v.light().source()).thenComparing(v -> v.fog().source())
+            .thenComparing(ShaderVariant::transparency)
             .thenComparing(ShaderVariant::colorWrite).thenComparing(ShaderVariant::useLight);
 
     public static ShaderVariant of(Material material) {

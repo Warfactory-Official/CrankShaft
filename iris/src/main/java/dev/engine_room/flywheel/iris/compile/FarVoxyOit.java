@@ -46,9 +46,9 @@ public final class FarVoxyOit implements AutoCloseable {
         var patch = iris.voxy$getPatchData();
         var buffers = patch.getTranslucentTargets();
         var resolver = ((IrisRenderingPipelineAccessor) iris).flywheel$resolver();
-        var targetSettings = ((ProgramFallbackResolverAccessor) resolver).flywheel$programs().getPackDirectives()
-                                                                         .getRenderTargetDirectives()
-                                                                         .getRenderTargetSettings();
+        var targetSettings = PackTargetSettings.of(((ProgramFallbackResolverAccessor) resolver).flywheel$programs()
+                                                                                    .getPackDirectives()
+                                                                                    .getRenderTargetDirectives());
         var formats = new InternalTextureFormat[buffers.length];
         var blends = new BlendMode[buffers.length];
         // Voxy's blend closure is the authoritative parsed JSON declaration. Capture once per pipeline creation.

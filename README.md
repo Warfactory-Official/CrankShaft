@@ -34,14 +34,16 @@ single entries off on its settings page, in `config/vanillate.json` (Fabric) or 
 - Minecraft 26.2 or 26.3, NeoForge or Fabric (+ Fabric API), Java 25.
 - Any GPU and driver that run the matching vanilla version; features the hardware lacks fall back.
 
-Optional, with the versions CrankShaft is built and tested against:
+Optional, with the versions CrankShaft is built and tested against (Sodium: below 0.10):
 
 | Mod                                                      | 26.2        | 26.3                                                        |
 |----------------------------------------------------------|-------------|-------------------------------------------------------------|
-| [Sodium](https://modrinth.com/mod/sodium)                | 0.9.2       | 0.9.3-beta.1                                                |
-| [Iris](https://modrinth.com/mod/iris)                    | 1.11.4      | 1.11.7 (OpenGL); experimental 1.12.0 (OpenGL and Vulkan)    |
-| [Voxy](https://modrinth.com/mod/voxy)                    | 0.2.19-beta | 0.2.20-beta                                                 |
-| [Distant Horizons](https://modrinth.com/mod/distanthorizons) | 3.3.3   | 3.3.4                                                       |
+| [Sodium](https://modrinth.com/mod/sodium)                | 0.9.2+      | 0.9.3-beta.1+                                               |
+| [Iris](https://modrinth.com/mod/iris)                    | 1.11.4      | 1.11.7 (OpenGL); experimental 1.12.1 (OpenGL and Vulkan)    |
+| [Voxy](https://modrinth.com/mod/voxy)                    | 0.2.19-beta | 0.2.20-beta (with Iris 1.11.7)                              |
+| [Distant Horizons](https://modrinth.com/mod/distanthorizons) | 3.3.3   | 3.3.4; 3.3.5 with experimental Iris                         |
+
+Experimental Iris 1.12.1 and Distant Horizons 3.3.5 are unreleased upstream builds.
 
 Sodium enables the `opaque` and `full` terrain modes, the mesh-shader backends and the settings pages.
 

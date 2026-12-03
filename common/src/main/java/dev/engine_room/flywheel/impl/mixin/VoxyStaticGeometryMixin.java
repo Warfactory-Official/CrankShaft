@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.mixin;
 
-#if MC >= 26.3
-
 import dev.engine_room.flywheel.impl.compat.VoxyStaticVisuals;
 import dev.engine_room.flywheel.impl.far.VoxyStaticSections;
 import me.cortex.voxy.client.core.rendering.section.geometry.BasicSectionGeometryData;
@@ -23,5 +21,3 @@ abstract class VoxyStaticGeometryMixin implements VoxyStaticVisuals.GeometryAcce
         flywheel$staticSections = sections;
     }
 }
-
-#endif

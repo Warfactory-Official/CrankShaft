@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.far;
 
-#if MC >= 26.3
-
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.backend.compile.FlwPrograms;
@@ -39,6 +37,7 @@ import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.Mth;
+import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL15C;
@@ -679,6 +678,27 @@ public final class VoxyStaticSections implements AutoCloseable {
     }
 
     /**
+     * Native hosts: the occupied base pages around the camera enter Voxy's own target where its stencil admits
+     * terrain, before its translucent terrain and final blit; {@link #drawMain} adds the pixels that blit leaves.
+     */
+    public void drawNear(AbstractRenderPipeline pipeline, MDICViewport viewport) {
+        if (!commandsReady || meshes == null || sections.isEmpty()) return;
+        var provider = VoxyStaticVisuals.provider(pipeline);
+        if (provider == null || !provider.available(pipeline)) return;
+        selectMainPages(new Vec3(viewport.cameraX, viewport.cameraY, viewport.cameraZ));
+        if (mainBatches.isEmpty()) return;
+        pipeline.setupAndBindOpaque(viewport);
+        try (var _ = FarGlState.capture()) {
+            GlCompat.pushDebugGroup("far/static_voxy_near");
+            try {
+                provider.draw(meshes, mainBatches, mappingBuffer.handle(), clipBuffer.handle(), pipeline, viewport);
+            } finally {
+                GlCompat.popDebugGroup();
+            }
+        }
+    }
+
+    /**
      * Voxy's near mask can reject an entire section even when a captured mesh extends into vanilla. This handoff
      * uses occupied base pages around the camera and the main target's actual depth, independent of that mask.
      */
@@ -691,7 +711,7 @@ public final class VoxyStaticSections implements AutoCloseable {
         try (var _ = FarGlState.capture()) {
             GlCompat.pushDebugGroup("far/static_voxy_main");
             try {
-                selectMainPages(context);
+                selectMainPages(context.camera().position());
                 if (mainBatches.isEmpty()) return;
                 provider.drawMain(meshes, mainBatches, mappingBuffer.handle(), clipBuffer.handle(), pipeline,
                         currentViewport, context);
@@ -702,8 +722,7 @@ public final class VoxyStaticSections implements AutoCloseable {
         }
     }
 
-    private void selectMainPages(RenderContext context) {
-        var camera = context.camera().position();
+    private void selectMainPages(Vec3 camera) {
         int chunkX = Mth.floor(camera.x) >> 4, chunkZ = Mth.floor(camera.z) >> 4;
         float radius = LodCompat.vanillaRadius();
         int radiusBits = Float.floatToIntBits(radius);
@@ -1089,5 +1108,3 @@ public final class VoxyStaticSections implements AutoCloseable {
     private record PendingGroup(int firstInstance, int instances, int clip) {
     }
 }
-
-#endif

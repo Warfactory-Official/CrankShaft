@@ -1,0 +1,39 @@
+diff --git a/Lib/Programs/Gbuffers/Water_FS.glsl b/Lib/Programs/Gbuffers/Water_FS.glsl
+--- a/Lib/Programs/Gbuffers/Water_FS.glsl
++++ b/Lib/Programs/Gbuffers/Water_FS.glsl
+@@ -298,17 +298,4 @@
+ 		materialEnc = vec2(1.0, MATID_SOLID_TRANS);
+ 
+-		#if defined VS_VELOCITY && defined SR_IRIS_EXT_VELOCITY
+-			vec3 prevScreenPos = v_worldPos + cameraPositionToPrevious;  // todo add parallax shift
+-			prevScreenPos = mat3(gbufferPreviousModelView) * prevScreenPos + gbufferPreviousModelView[3].xyz;
+-			prevScreenPos = (vec3(gbufferPreviousProjection0.x, gbufferPreviousProjection0.y, gbufferPreviousProjection0.z) * prevScreenPos + gbufferPreviousProjection1) / -prevScreenPos.z * 0.5 + 0.5;
+-				
+-			vec3 currScreenPos = vec3(gl_FragCoord.xy * UNIFORM_PIXEL_SIZE, gl_FragCoord.z);
+-			#if defined TAA || defined SUPER_RESOLUTION
+-				currScreenPos.xy -= UNIFORM_TAA_JITTER * 0.5;
+-			#endif
+-			
+-			framebuffer_16 = vec4(currScreenPos - prevScreenPos, 1.0);
+-		#endif
+-
+ 	}else{
+ 		albedoEnc = vec2(Pack2xU8_to_U16(albedo.rg), Pack2xU8_to_U16(albedo.ba));
+@@ -323,4 +310,17 @@
+ 	}
+ 
++	#if defined VS_VELOCITY && defined SR_IRIS_EXT_VELOCITY
++		vec3 prevScreenPos = v_worldPos + cameraPositionToPrevious;  // todo add parallax shift
++		prevScreenPos = mat3(gbufferPreviousModelView) * prevScreenPos + gbufferPreviousModelView[3].xyz;
++		prevScreenPos = (vec3(gbufferPreviousProjection0.x, gbufferPreviousProjection0.y, gbufferPreviousProjection0.z) * prevScreenPos + gbufferPreviousProjection1) / -prevScreenPos.z * 0.5 + 0.5;
++			
++		vec3 currScreenPos = vec3(gl_FragCoord.xy * UNIFORM_PIXEL_SIZE, gl_FragCoord.z);
++		#if defined TAA || defined SUPER_RESOLUTION
++			currScreenPos.xy -= UNIFORM_TAA_JITTER * 0.5;
++		#endif
++		
++		framebuffer_16 = vec4(currScreenPos - prevScreenPos, 1.0);
++	#endif
++
+ 	materialEnc.y /= 255.0;
+ 	

@@ -81,7 +81,7 @@ final class GuestTerrainMeshShaders {
         String geometrySource = hasGeometry ? shift(patched.get(PatchShaderType.GEOMETRY)) : null;
         String fragmentSource = shift(patched.get(PatchShaderType.FRAGMENT));
         var fusion = GuestTerrainShaders.fuse(source, geometrySource, fragmentSource, "main", overlays,
-                translucent || oit != null, "");
+                translucent || oit != null, ShaderAssembly.NO_EXTRA);
         if (fusion != null) {
             String outputs = hasGeometry ? "_flw_terrainVertex" : "_flw_terrain";
             geometrySource = fusion.geometry();

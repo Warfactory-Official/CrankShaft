@@ -67,12 +67,6 @@ public class MixinSodiumWorldRenderer {
         // 26.3: the LevelRenderer carrier boundary owns classic replay and propagates the resumed host pass.
         LevelRenderPassScope.requireSupported(manager);
         #else
-        if (GuestTerrainGate.enabled()) {
-            CameraTransform camera = new CameraTransform(x, y, z);
-            GuestTerrainGate.setSodiumCamera(camera.intX, camera.intY, camera.intZ, camera.fracX, camera.fracY,
-                    camera.fracZ);
-        }
-
         if (group == ChunkSectionLayerGroup.OPAQUE) {
             var sectionManager = ((SodiumWorldRendererAccessor) this).flywheel$getRenderSectionManager();
             if (sectionManager == null) {
@@ -80,9 +74,8 @@ public class MixinSodiumWorldRenderer {
             }
             if (GuestTerrainGate.ownsShadowTerrain()) {
                 // Sodium's render lists here are the ones its shadow-view setupTerrain just built.
-                this.uniformBufferManager.update(matrices, this.lastFogParameters);
-                GuestTerrainGate.setSodiumUniforms(this.uniformBufferManager.getUniformBuffer(),
-                        this.uniformBufferManager.getSectionTimeInfo());
+                this.uniformBufferManager.flywheel$publish(matrices, this.lastFogParameters,
+                        new CameraTransform(x, y, z));
                 if (manager.renderShadowTerrain(matrices, sectionManager)) {
                     ci.cancel();
                     VoxyCompat.renderInPlaceOfCutout(matrices, this.lastFogParameters, x, y, z);
@@ -93,9 +86,8 @@ public class MixinSodiumWorldRenderer {
             // declares both whenever the gate is on, so they must be current for every draw it makes, not only the
             // ones a pack owns.
             if (GuestTerrainGate.enabled()) {
-                this.uniformBufferManager.update(matrices, this.lastFogParameters);
-                GuestTerrainGate.setSodiumUniforms(this.uniformBufferManager.getUniformBuffer(),
-                        this.uniformBufferManager.getSectionTimeInfo());
+                this.uniformBufferManager.flywheel$publish(matrices, this.lastFogParameters,
+                        new CameraTransform(x, y, z));
             }
             if (manager.renderOpaqueSolidTerrain(matrices, sectionManager)) {
                 ci.cancel();

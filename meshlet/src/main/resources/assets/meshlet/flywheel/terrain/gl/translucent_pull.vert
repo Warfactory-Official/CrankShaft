@@ -7,6 +7,7 @@ layout(std140, binding = 8) uniform TerrainHiZUniforms {
     ivec4 cameraBlockPosAndPad;
 };
 
+#include "flywheel:internal/terrain_fog.glsl"
 #include "meshlet:terrain/gl/translucent_cache.glsl"
 
 layout(std430, binding = 10) restrict readonly buffer CachedVerts {
@@ -54,5 +55,5 @@ void main() {
     float fade = quadFade[quad];
     #endif
     v_out.misc = vec4(uv, -clip.w, fade);
-    v_out.fog = vec2(length(pos), max(length(pos.xz), abs(pos.y)));
+    v_out.fog = vec2(length(pos), flw_terrainRenderFogDistance(pos));
 }

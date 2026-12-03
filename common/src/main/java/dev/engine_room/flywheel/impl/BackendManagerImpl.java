@@ -14,11 +14,13 @@ import dev.engine_room.flywheel.backend.compile.NativeOitWarmup;
 #endif
 import dev.engine_room.flywheel.backend.compile.VkPrograms;
 import dev.engine_room.flywheel.backend.engine.indirect.MeshVisualDrawManager;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.impl.visualization.VisualizationManagerImpl;
 import dev.engine_room.flywheel.impl.compat.DistantHorizonsCompat;
 import dev.engine_room.flywheel.lib.backend.SimpleBackend;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
+import dev.engine_room.flywheel.lib.util.TerrainOverlays;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.Level;
 
@@ -76,6 +78,7 @@ public final class BackendManagerImpl {
 
     public static void init() {
         ShaderWarmup.registerRecovery(BackendManagerImpl::warmWithRecovery);
+        TerrainOverlays.setChangeListener(TerrainOverlayDraw::registrationsChanged);
         FlwBackend.init(FlwConfig.INSTANCE.backendConfig());
         forceLoadModuleBackend("me.mlbv.meshlet.mesh.gl.MeshShaderBackends");
         forceLoadModuleBackend("me.mlbv.meshlet.mesh.vk.VkMeshShaderBackends");
@@ -127,7 +130,7 @@ public final class BackendManagerImpl {
 
     public static void recover(BackendUnavailableException failure) {
         BackendRecovery.reject(backend, failure);
-        if (VkContext.isVulkanHost()) VkPrograms.kill();
+        if (backend == Backends.VK_INDIRECT || vkMesh(backend)) VkPrograms.kill();
         else if (backend == Backends.INSTANCING) InstancingPrograms.kill();
         else if (backend == Backends.INDIRECT || glMesh(backend)) IndirectPrograms.kill();
         select();
@@ -160,10 +163,10 @@ public final class BackendManagerImpl {
         engage(previous);
     }
 
-    // Resource loading warms the backend it selects; a backend selected later draws programs no warm-up prepared,
-    // which a reload under another selection may also have dropped.
+    // Resource loading warms the backend it selects; a backend selected later, or a setting a level-renderer reload
+    // applies, draws programs no warm-up prepared, which a reload under another selection may also have dropped.
     private static void engage(Backend previous) {
-        if (backend != previous) ShaderWarmup.engaged();
+        if (backend != previous || ShaderWarmup.settingsChanged()) ShaderWarmup.engaged();
     }
 
     private static void chooseBackend() {
@@ -177,13 +180,17 @@ public final class BackendManagerImpl {
         return Backends.GL_MESH_SHADER_ID.equals(Backend.REGISTRY.getIdOrThrow(candidate));
     }
 
+    private static boolean vkMesh(Backend candidate) {
+        return Backends.VK_MESH_SHADER_ID.equals(Backend.REGISTRY.getIdOrThrow(candidate));
+    }
+
     private static void pickBackend() {
         boolean wasOff = backend == OFF_BACKEND;
         Backend preferred = FlwConfig.INSTANCE.backend();
 
         if (!BackendRecovery.isRejected(preferred) && preferred.isSupported()) {
             backend = preferred;
-            if (wasOff != (backend == OFF_BACKEND)) DistantHorizonsCompat.refreshStaticContainers();
+            if (wasOff != (backend == OFF_BACKEND)) DistantHorizonsCompat.syncStaticContainers();
             return;
         }
         List<Backend> sorted = backendsByPriority();
@@ -209,7 +216,7 @@ public final class BackendManagerImpl {
         }
         FlwImpl.LOGGER.warn("Flywheel backend fell back from '{}' to '{}'",
                 getBackendString(preferred), getBackendString(backend));
-        if (wasOff != (backend == OFF_BACKEND)) DistantHorizonsCompat.refreshStaticContainers();
+        if (wasOff != (backend == OFF_BACKEND)) DistantHorizonsCompat.syncStaticContainers();
     }
 
     // Don't store this statically because backends can theoretically change their priorities at runtime.

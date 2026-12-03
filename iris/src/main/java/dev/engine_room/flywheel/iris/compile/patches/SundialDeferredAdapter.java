@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.iris.compile.patches;
 
 import dev.engine_room.flywheel.iris.compile.ContractProgram;
+import dev.engine_room.flywheel.iris.compile.PackTargetSettings;
 import dev.engine_room.flywheel.iris.engine.DeferredOitPool;
 import net.irisshaders.iris.gl.texture.InternalTextureFormat;
 import net.irisshaders.iris.shaderpack.include.AbsolutePackPath;
@@ -105,7 +106,7 @@ final class SundialDeferredAdapter implements DeferredOitAdapter {
     @Override
     public Map<String, String> fragments(ProgramSet programs, Map<ContractProgram, ProgramSource> contracts) {
         boolean reversed = programs.getPack().flywheel$nativeDepth();
-        var formats = programs.getPackDirectives().getRenderTargetDirectives().getRenderTargetSettings();
+        var formats = PackTargetSettings.of(programs.getPackDirectives().getRenderTargetDirectives());
         if ((formats.get(0).getInternalFormat() != InternalTextureFormat.RGBA8
                 && formats.get(0).getInternalFormat() != InternalTextureFormat.RGBA)
                 || formats.get(1).getInternalFormat() != InternalTextureFormat.RGBA16_SNORM

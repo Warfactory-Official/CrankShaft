@@ -139,7 +139,8 @@ public final class VkUberPipelines {
         return b;
     }
 
-    private static List<Binding> mlabProducerBindings(boolean bindless, OitInsertMode oitMode, LightShader _) {
+    private static List<Binding> mlabProducerBindings(boolean bindless, OitInsertMode oitMode, boolean emission,
+                                                      LightShader _) {
         List<Binding> b = new ArrayList<>();
         int vsfs = STAGE_VERTEX | STAGE_FRAGMENT;
         b.add(new Binding(1, TYPE_STORAGE_BUFFER, STAGE_VERTEX));
@@ -162,6 +163,9 @@ public final class VkUberPipelines {
         b.add(new Binding(7, TYPE_STORAGE_BUFFER, STAGE_VERTEX));
         b.add(new Binding(23, TYPE_UNIFORM_BUFFER, STAGE_VERTEX));
         VkOitPipelines.mlabBindings(b, oitMode);
+        #if MC < 26.3
+        if (emission) VkOitPipelines.mlabLayerBindings(b);
+        #endif
         return b;
     }
 
@@ -303,7 +307,8 @@ public final class VkUberPipelines {
         return mode.ordinal() * 2 + (folded ? 1 : 0);
     }
 
-    // Mirrors ShaderWarmup.warmVk: local read folds every mode, plus unfolded split instance bounds.
+    // Mirrors ShaderWarmup.warmVk: additive draws only in the emission pass, which never folds; otherwise local read
+    // folds every mode, plus unfolded split instance bounds.
     private VkAsyncBuilds.Build<?>[] requestOitProducers(UberOitKey key) {
         List<VkAsyncBuilds.Build<?>> members = new ArrayList<>();
         int[] slots = new int[OitMode.values().length * 2];
@@ -311,12 +316,12 @@ public final class VkUberPipelines {
         for (OitMode mode : OitMode.values()) {
             if (mode == OitMode.OFF) continue;
             for (boolean folded : new boolean[]{false, true}) {
-                boolean drawn = key.localRead() ? folded || mode == OitMode.DEPTH_RANGE
+                boolean drawn = key.additive() ? mode == OitMode.EVALUATE && !folded
+                        : key.localRead() ? folded || mode == OitMode.DEPTH_RANGE
                         && OitFramebuffer.SPLIT_INSTANCE_BOUNDS : !folded;
                 if (!drawn) continue;
                 slots[producerSlot(mode, folded)] = members.size();
-                members.add(requestOitProducer(new UberOitProducer(key, mode, folded,
-                        mode == OitMode.EVALUATE && key.additive())));
+                members.add(requestOitProducer(new UberOitProducer(key, mode, folded, key.additive())));
             }
         }
         var group = new VkAsyncBuilds.Build<?>[slots.length];
@@ -383,6 +388,7 @@ public final class VkUberPipelines {
 
     /**
      * The newest built insert producer of the material, null before the first; builds the current generation's.
+     * {@code ORDER_INDEPENDENT_ADDITIVE} materials take the emission reader drawn after the inserts.
      */
     public @Nullable Selection mlabProducerPipeline(OitInsertMode oitMode, Material material, boolean embedded,
                                                     LightSmoothness smoothness) {
@@ -396,11 +402,13 @@ public final class VkUberPipelines {
         Consumer<Compilation> extra = baseExtra(capture.bindless(), key.embedded(), capture.drawIndex());
         String vsGl = RenderPassShaders.assembleUberIndirectVertex(key.materialShaders(), key.debug() != DebugMode.OFF,
                 extra);
-        String fsGl = RenderPassShaders.assembleUberMlabFragment(key.oitMode(), key.light(), key.materialShaders(),
-                key.smoothness(), key.debug(),
-                key.emission() ? extra.andThen(RenderPassShaders.EMISSION_PRODUCER) : extra);
+        String fsGl = key.emission()
+                ? RenderPassShaders.assembleUberMlabEmissionFragment(key.oitMode(), key.light(), key.materialShaders(),
+                key.smoothness(), key.debug(), extra)
+                : RenderPassShaders.assembleUberMlabFragment(key.oitMode(), key.light(), key.materialShaders(),
+                key.smoothness(), key.debug(), extra);
         #if MC >= 26.3
-        List<VkGraphicsPipeline.Subpass> subpasses = VkNativeOitPass.engineSubpasses(key.oitMode());
+        List<VkGraphicsPipeline.Subpass> subpasses = VkNativeOitPass.engineSubpasses(key.oitMode(), key.emission());
         #endif
         return build(() -> VkPrograms.bindless(capture.bindless(),
                 () -> VkPrograms.optional(ProgramAvailability.insert(key.oitMode()),
@@ -421,11 +429,13 @@ public final class VkUberPipelines {
                             + (key.debug() == DebugMode.OFF ? "" : "_debug_" + key.debug()
                                                                                   .getSerializedName()),
                     VkShaderTransform.toVulkan(fsGl, VkShaderTransform.Stage.FRAGMENT), VkShaderCompiler.KIND_FRAGMENT);
-            var config = new VkGraphicsPipeline.Config(VkOitPipelines.MLAB_NO_COLOR, VkOitPipelines.MLAB_NO_BLEND, true,
-                    false, VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.INTERNAL, VK10.VK_CULL_MODE_NONE,
+            var config = new VkGraphicsPipeline.Config(
+                    key.emission() ? VkOitPipelines.MLAB_EMISSION_COLOR : VkOitPipelines.MLAB_NO_COLOR,
+                    key.emission() ? VkOitPipelines.MLAB_EMISSION_BLEND : VkOitPipelines.MLAB_NO_BLEND, true, false,
+                    VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.INTERNAL, VK10.VK_CULL_MODE_NONE,
                     depthFormat).withDynamic(VkGraphicsPipeline.Dynamic.material());
-            layout = new VkDescriptorLayout(withLineFrame(mlabProducerBindings(bindless, key.oitMode(), key.light()),
-                    key.materialShaders()), 0, 0, bindless);
+            layout = new VkDescriptorLayout(withLineFrame(mlabProducerBindings(bindless, key.oitMode(), key.emission(),
+                    key.light()), key.materialShaders()), 0, 0, bindless);
             VkGraphicsPipeline pipeline = graphicsPipeline(layout, vs, fs, config, capture.drawIndex());
             #if MC >= 26.3
             for (var subpass : subpasses) pipeline.subpassHandle(subpass);

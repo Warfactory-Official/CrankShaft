@@ -107,7 +107,8 @@ final class SundialDeferredPatch {
         parser.setTransformation((tree, root) -> {
             tree.getVersionStatement().version = Version.fromNumber(450);
             root.rename("main", "_flw_lightMain");
-            earlyFragmentTests(tree, root, parser);
+            if (!earlyFragmentTests(tree, root, parser) && early)
+                throw unsupported("native light capture writes gl_FragDepth");
             if (!root.identifierIndex.has("screenSize")) tree.parseAndInjectNode(parser,
                     ASTInjectionPoint.BEFORE_DECLARATIONS, "uniform vec2 screenSize;");
             if (!root.identifierIndex.has("depthtex1")) tree.parseAndInjectNode(parser,

@@ -36,6 +36,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SkullBlock;
 import net.minecraft.world.level.block.entity.BannerPatternLayers;
+import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.jspecify.annotations.Nullable;
@@ -45,9 +46,9 @@ import java.util.List;
 
 /**
  * A worker-side slot drawing the resolved special-model layers of one item ({@link SpecialItemModels}).
- * Pattern stacks draw one translucent tree per layer, ordered by instancer bias (vanilla submit order) and bones
- * inflated 0.1% per step about their own pivots so each layer passes depth over the one below (a root-scale would
- * shift geometry off-origin). Not using OIT since wavelet cannot order the 0.1% shells => patterns vanish.
+ * Pattern stacks draw one translucent tree per layer, ordered by instancer bias (vanilla submit order) and grown a
+ * fixed distance per step on every face ({@link LayerInflation}) so each layer passes depth over the one below. Not
+ * using OIT since wavelet cannot order such thin shells => patterns vanish.
  */
 final class InstancedSpecialItem {
     private static final Material SHIELD_BASE_MATERIAL = SimpleMaterial.builder()
@@ -71,7 +72,8 @@ final class InstancedSpecialItem {
                                                                           .texture(Sheets.BANNER_SHEET)
                                                                           .build();
 
-    private static final float PATTERN_INFLATE_STEP = 0.001F;
+    // Model px per step.
+    private static final float PATTERN_GROWTH_STEP = 0.0005F;
 
     private final InstancerProvider provider;
     private final Matrix4f scratch = new Matrix4f();
@@ -230,41 +232,33 @@ final class InstancedSpecialItem {
         Identifier atlas = banner ? AtlasIds.BANNER_PATTERNS : AtlasIds.SHIELD_PATTERNS;
         Material material = banner ? BANNER_PATTERN_MATERIAL : SHIELD_PATTERN_MATERIAL;
         SpriteId baseSprite = banner ? Sheets.BANNER_PATTERN_BASE : Sheets.SHIELD_PATTERN_BASE;
-        addPatternLayer(layerLoc, atlas, material, baseSprite, baseColor.getTextureDiffuseColor(), 1, banner, transform,
+        addPatternLayer(layerLoc, atlas, material, baseSprite, baseColor.getTextureDiffuseColor(), 1, transform,
                 fixedPose);
         for (int i = 0; i < 16 && i < patterns.layers().size(); i++) {
             BannerPatternLayers.Layer patternLayer = patterns.layers().get(i);
             SpriteId sprite = banner ? Sheets.getBannerSprite(patternLayer.pattern()) : Sheets.getShieldSprite(
                     patternLayer.pattern());
             addPatternLayer(layerLoc, atlas, material, sprite, patternLayer.color().getTextureDiffuseColor(), i + 2,
-                    banner, transform, fixedPose);
+                    transform, fixedPose);
         }
     }
 
     private void addPatternLayer(ModelLayerLocation layerLoc, Identifier atlas, Material material, SpriteId spriteId,
-                                 int color, int steps, boolean banner, Matrix4fc transform,
-                                 float @Nullable [] fixedPose) {
+                                 int color, int steps, Matrix4fc transform, float @Nullable [] fixedPose) {
         // Iris draws BANNER_PATTERN through entities_translucent.
         Draw draw = add(PackTaggedModel.tag(ModelTrees.of(layerLoc, sprite(atlas, spriteId), material),
                 List.of(PackIdentity.ENTITIES_TRANSLUCENT)), transform, color, false, steps);
         if (fixedPose != null && fixedPose.length != draw.nodes.length * 9) {
             throw new IllegalStateException("special-item model/bake tree mismatch");
         }
-        float f = 1.0F + PATTERN_INFLATE_STEP * steps;
-        float dy = (banner ? 20.0F : 0.0F) * (1.0F - f);
-        float dz = -1.5F * (1.0F - f);
+        var inflation = LayerInflation.of(layerLoc, PATTERN_GROWTH_STEP * steps);
+        var rotation = new Matrix3f();
         for (int i = 0; i < draw.nodes.length; i++) {
             InstanceTree node = draw.nodes[i];
             if (fixedPose != null) {
-                int b = i * 9;
-                node.pos(fixedPose[b], fixedPose[b + 1] + (i == 0 ? 0.0F : dy),
-                        fixedPose[b + 2] + (i == 0 ? 0.0F : dz));
-                node.rotation(fixedPose[b + 3], fixedPose[b + 4], fixedPose[b + 5]);
-            } else if (i > 0) {
-                node.pos(0.0F, dy, dz);
-            }
-            if (i > 0) {
-                node.scale(f, f, f);
+                inflation.pose(node, i, fixedPose, i * 9, rotation);
+            } else {
+                inflation.pose(node, i, node.initialPose(), rotation);
             }
         }
     }

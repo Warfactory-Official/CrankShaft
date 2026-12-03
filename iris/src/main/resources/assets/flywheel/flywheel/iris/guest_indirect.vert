@@ -34,7 +34,7 @@ uint _flw_guestTexSlot;
 #endif
 #endif
 
-#ifdef _FLW_GUEST_PREV_INSTANCES
+#if defined(_FLW_GUEST_PREV_INSTANCES) && !defined(_FLW_GUEST_STORAGE_HISTORY)
 layout(std430, binding = _FLW_PREV_MOVED_BINDING) restrict readonly buffer _FlwPrevMovedBuffer {
     uint _flw_movedInstances[];
 };
@@ -64,20 +64,25 @@ void _flw_guestVertex() {
     #endif
 
     #ifdef _FLW_GUEST_PREV_INSTANCES
-    // Unwritten under an unchanged pose, an instance stood last frame where it stands now, unless its type animates
-    // from time.
+    // Unwritten under an unchanged pose, an instance stood last frame where it stands now, unless its type or material
+    // animates it from time.
+    #ifdef _FLW_GUEST_STORAGE_HISTORY
+    bool moved = _flw_instanceMoved(instanceIndex);
+    #else
     bool moved = (_flw_movedInstances[instanceIndex >> 5u] & 1u << (instanceIndex & 31u)) != 0u;
-    #ifdef _FLW_CRUMBLING
+    #endif
     #ifdef _FLW_GUEST_TIME_ANIMATED
     bool previousPass = true;
-    #else
+    #elif defined(_FLW_CRUMBLING)
     bool previousPass = moved;
-    #endif
     #else
-    moved = moved || draw.matrixIndex > 0u && _flw_prevMatrices[draw.matrixIndex].pose != pose;
-    bool previousPass = moved || _flw_timeAnimatedUber(draw.packedTexIndices >> 16u);
+    bool poseChanged = draw.matrixIndex > 0u && _flw_prevMatrices[draw.matrixIndex].pose != pose;
+    bool previousPass = moved || poseChanged || _flw_timeAnimatedUber(draw.packedTexIndices >> 16u);
     #endif
     vec4 previousPos;
+    #ifdef _FLW_GUEST_STORAGE_HISTORY
+    previousPass = previousPass && _flw_hasPreviousFrame;
+    #endif
     if (previousPass) {
         _flw_guestTime(true);
         _flw_meshLayout();

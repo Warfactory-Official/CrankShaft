@@ -19,13 +19,12 @@ void main() {
         for (uint base = 0u; base < quads; base += 32u) {
             uint quad = base + gl_LocalInvocationID.x;
             uint recovered = 0u;
-            if (quad < quads) {
-                uint index = (firstVertex >> 2u) + quad;
-                uvec4 test = history[index];
-                if ((test.x & 3u) == 0u && _flw_boundsVisible(test)) {
-                    history[index].x = test.x | 3u;
-                    recovered = 1u;
-                }
+            // Lanes past the command load its last quad (recovery.comp).
+            uint index = (firstVertex >> 2u) + min(quad, quads - 1u);
+            uvec4 test = history[index];
+            if (quad < quads && (test.x & 3u) == 0u && _flw_boundsVisible(test)) {
+                history[index].x = test.x | 3u;
+                recovered = 1u;
             }
             recover |= subgroupOr(recovered);
         }

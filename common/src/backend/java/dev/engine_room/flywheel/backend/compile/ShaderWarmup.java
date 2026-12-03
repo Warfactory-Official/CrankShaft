@@ -11,6 +11,7 @@ import net.minecraft.client.Minecraft;
 import dev.engine_room.flywheel.backend.Backends;
 import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.backend.SodiumClassLoadCheck;
+import dev.engine_room.flywheel.backend.TerrainMode;
 import dev.engine_room.flywheel.backend.MaterialShaderIndices;
 import dev.engine_room.flywheel.backend.engine.BerFamily;
 import dev.engine_room.flywheel.backend.engine.CrumblingPipelines;
@@ -24,7 +25,6 @@ import dev.engine_room.flywheel.backend.engine.indirect.OitPipelines;
 import dev.engine_room.flywheel.backend.engine.indirect.FabulousOitPipelines;
 #endif
 import dev.engine_room.flywheel.backend.engine.instancing.InstancingPipeline;
-import dev.engine_room.flywheel.backend.engine.terrain.TerrainPipelines;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.VkContext;
@@ -39,7 +39,6 @@ import dev.engine_room.flywheel.lib.util.ShaderWarmupRegistry;
 import dev.engine_room.flywheel.lib.util.ShadersModHelper;
 import com.mojang.blaze3d.systems.RenderSystem;
 import org.jspecify.annotations.Nullable;
-import org.lwjgl.vulkan.VK10;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -63,10 +62,10 @@ public final class ShaderWarmup {
     private static Consumer<Runnable> recovery;
     private static final boolean[] UNEMBEDDED = {false};
     private static final boolean[] EMBEDDED_VARIANTS = {false, true};
-    private static final List<WarmHook> HOOKS = new ArrayList<>();
-    private static final List<WarmHook> VK_HOOKS = new ArrayList<>();
+    private static final List<Runnable> HOOKS = new ArrayList<>();
     private static final List<Runnable> GUEST_HOOKS = new ArrayList<>();
     private static Set<ShaderVariant> seededVariants = Set.of();
+    private static @Nullable Settings warmedSettings;
     // Each skipped material and instance type classified once per seeding. Render thread.
     private static final Map<Material, Map<InstanceType<?>, Skip>> SKIPS = new IdentityHashMap<>();
     private static Set<InstanceType<?>> seededTypes = Set.of();
@@ -85,21 +84,7 @@ public final class ShaderWarmup {
      * Backend-init registration; render-thread hook after common warmup, retaining reload setup in on-demand mode.
      */
     public static void register(Runnable hook) {
-        HOOKS.add(new WarmHook(null, hook));
-    }
-
-    /**
-     * {@link #register(Runnable)}; skipped after feature rejection.
-     */
-    public static void register(ProgramAvailability.Feature feature, Runnable hook) {
-        HOOKS.add(new WarmHook(feature, hook));
-    }
-
-    /**
-     * Backend-init registration; worker-owned pipeline caches; jobs/cleanup joined before rendering resumes.
-     */
-    public static void registerVk(Runnable hook) {
-        VK_HOOKS.add(new WarmHook(null, hook));
+        HOOKS.add(hook);
     }
 
     /**
@@ -107,13 +92,6 @@ public final class ShaderWarmup {
      */
     public static void registerGuest(Runnable hook) {
         GUEST_HOOKS.add(hook);
-    }
-
-    /**
-     * {@link #registerVk(Runnable)}; feature rejection published after workers join.
-     */
-    public static void registerVk(ProgramAvailability.Feature feature, Runnable hook) {
-        VK_HOOKS.add(new WarmHook(feature, hook));
     }
 
     #if MC >= 26.3
@@ -128,13 +106,6 @@ public final class ShaderWarmup {
         for (Runnable declarations : NATIVE_RESOURCES) declarations.run();
     }
     #endif
-
-    private record WarmHook(ProgramAvailability.@Nullable Feature feature, Runnable action) {
-        void run() {
-            if (feature == null) action.run();
-            else RenderPipelineCompiler.feature(feature, action);
-        }
-    }
 
     /**
      * Client initialization installs the loading and configuration failure policy.
@@ -199,18 +170,46 @@ public final class ShaderWarmup {
      */
     public static void engaged() {
         if (!initialized || reloading || !BackendManager.isBackendOn()) return;
-        if (fallingBack == 0) {
-            warmEngaged();
-            return;
+        if (fallingBack == 0) warmEngaged();
+        else schedule(ShaderWarmup::warmEngaged);
+    }
+
+    /**
+     * A configuration change a draw makes: published now, warmed from the client task queue, off the draw's stack;
+     * engines draw nothing until then. Render thread.
+     */
+    public static void configureDeferred(Runnable changes) {
+        changes.run();
+        if (initialized && !reloading && BackendManager.isBackendOn() && !ShadersModHelper.isShaderPackInUse()) {
+            schedule(() -> recovery.accept(ShaderWarmup::warm));
         }
+    }
+
+    private static void schedule(Runnable warm) {
         engaging = true;
         Minecraft.getInstance().schedule(() -> {
             try {
-                if (!reloading && BackendManager.isBackendOn()) warmEngaged();
+                if (!reloading && BackendManager.isBackendOn()) warm.run();
             } finally {
                 engaging = false;
             }
         });
+    }
+
+    /**
+     * Whether a setting the warm-ups key on, or the program set, changed since the last warm-up; the level-renderer
+     * reload applying it then warms through {@link #engaged()}. Render thread.
+     */
+    public static boolean settingsChanged() {
+        return !Settings.current().equals(warmedSettings);
+    }
+
+    // programs: compared by identity; a feature rejection replaces the Vulkan program set.
+    private record Settings(TerrainMode terrain, LightSmoothness smoothness, @Nullable Object programs) {
+        static Settings current() {
+            return new Settings(BackendConfig.INSTANCE.terrainMode(), BackendConfig.INSTANCE.lightSmoothness(),
+                    VkContext.isVulkanHost() ? VkPrograms.get() : IndirectPrograms.get());
+        }
     }
 
     private static void warmEngaged() {
@@ -218,11 +217,50 @@ public final class ShaderWarmup {
     }
 
     private static void warmGuests() {
+        warmedSettings = Settings.current();
         for (Runnable hook : GUEST_HOOKS) hook.run();
+        if (BackendConfig.INSTANCE.shaderCompilation() != ShaderCompilationMode.ON_DEMAND) warmGlMeshTerrain();
+    }
+
+    /**
+     * Terrain overlay registrations changed: builds the variants the next draws request, unless a reload or a
+     * scheduled warm-up still covers them. Render thread: from the client task queue, at a frame's start, or between
+     * a frame's draws after a removal.
+     */
+    public static void overlaysChanged() {
+        if (!overlayWarmDue()) return;
+        if (BackendManager.isBackendOn()) warmEngaged();
+        else warmNativeOverlays();
+    }
+
+    /**
+     * Sodium replaced its chunk renderer, whose pipelines take overlays natively. Render thread.
+     */
+    public static void overlayBasesChanged() {
+        if (overlayWarmDue()) warmNativeOverlays();
+    }
+
+    private static boolean overlayWarmDue() {
+        return initialized && !reloading && !engaging
+                && BackendConfig.INSTANCE.shaderCompilation() != ShaderCompilationMode.ON_DEMAND
+                && !TerrainOverlayPipelines.warmSources().isEmpty();
+    }
+
+    // Vanilla or Sodium terrain takes overlays with the backend off too.
+    private static void warmNativeOverlays() {
+        if (TerrainOverlayPipelines.warmSources().isEmpty()) return;
+        #if MC >= 26.3
+        RenderPipelineCompiler.warm(TerrainOverlayPipelines::warmNative);
+        #else
+        // 26.2: the Vulkan device compiles each declaration at once.
+        if (VkContext.isVulkanHost()) TerrainOverlayPipelines.warmNative();
+        else RenderPipelineCompiler.warm(TerrainOverlayPipelines::warmNative);
+        #endif
     }
 
     public static void warm() {
         initialized = true;
+        warmedSettings = Settings.current();
         long start = System.nanoTime();
         #if MC < 26.3
         MojImportPreprocessor.clearImportContents();
@@ -235,7 +273,7 @@ public final class ShaderWarmup {
             RenderPipelineCompiler.warm(ShaderWarmup::warmNativeResources);
             #endif
             // Pack hooks also reset resource ownership; hooks honor the mode before speculative compilation.
-            for (WarmHook hook : HOOKS) hook.run();
+            for (Runnable hook : HOOKS) hook.run();
             #if MC >= 26.3
             NativeOitWarmup.loadingComplete();
             #endif
@@ -244,8 +282,13 @@ public final class ShaderWarmup {
         }
         if (!BackendManager.isBackendOn()) {
             #if MC >= 26.3
-            RenderPipelineCompiler.warm(ShaderWarmup::warmNativeResources);
+            RenderPipelineCompiler.warm(() -> {
+                warmNativeResources();
+                TerrainOverlayPipelines.warmNative();
+            });
             NativeOitWarmup.loadingComplete();
+            #else
+            warmNativeOverlays();
             #endif
             return;
         }
@@ -255,8 +298,10 @@ public final class ShaderWarmup {
             if (IndirectPrograms.allLoaded()) RenderPipelineCompiler.warm(ShaderWarmup::warmGl);
             else if (BackendManager.currentBackend() == Backends.INSTANCING)
                 RenderPipelineCompiler.warm(ShaderWarmup::warmInstancing);
+        } else {
+            warmGlMeshTerrain();
         }
-        for (WarmHook hook : HOOKS) hook.run();
+        for (Runnable hook : HOOKS) hook.run();
         if (VkContext.isVulkanHost()) VkPipelineCaches.save();
         #if MC >= 26.3
         NativeOitWarmup.loadingComplete();
@@ -349,6 +394,7 @@ public final class ShaderWarmup {
         #if MC >= 26.3
         if (portableCoverage) warmNativeResources();
         #endif
+        if (portableCoverage) TerrainOverlayPipelines.warmNative();
         List<OitInsertMode> insertModes = insertModes();
         if (portableCoverage) {
             if (insertModes.isEmpty()) {
@@ -409,22 +455,13 @@ public final class ShaderWarmup {
     private static void warmWaveletReplays(boolean sodium) {
         for (OitMode mode : OitMode.values()) {
             if (mode == OitMode.OFF) continue;
-            OitPipelines.chunkProducer(mode);
-            #if MC >= 26.3
-            OitPipelines.chunkProducer(mode, true);
-            #endif
+            OitPipelines.warmChunkProducers(mode);
             for (BerFamily family : BerFamily.VALUES) OitPipelines.berProducer(family, mode);
             #if MC < 26.3
             FabulousOitPipelines.layerProducer(mode);
             FabulousOitPipelines.weatherProducer(mode);
             #endif
-            if (sodium) {
-                OitPipelines.chunkSodiumProducer(mode);
-                if (GlCompat.SUPPORTS_TERRAIN) {
-                    OitPipelines.chunkSodiumProducer(mode, false);
-                    OitPipelines.chunkSodiumProducer(mode, true);
-                }
-            }
+            if (sodium) OitPipelines.warmSodiumChunkProducers(mode);
         }
     }
 
@@ -439,21 +476,12 @@ public final class ShaderWarmup {
                 OitPipelines.mlabNearestDepth();
                 OitPipelines.mlabResolve(mode, false);
                 OitPipelines.mlabResolve(mode, true);
-                OitPipelines.chunkMlab(mode);
-                #if MC >= 26.3
-                OitPipelines.chunkMlab(mode, true);
-                #endif
+                OitPipelines.warmChunkMlab(mode);
                 for (BerFamily family : BerFamily.VALUES) OitPipelines.berMlab(family, mode);
                 #if MC < 26.3
                 FabulousOitPipelines.weatherMlab(mode);
                 #endif
-                if (sodium) {
-                    OitPipelines.chunkSodiumMlab(mode);
-                    if (GlCompat.SUPPORTS_TERRAIN) {
-                        OitPipelines.chunkSodiumMlab(mode, false);
-                        OitPipelines.chunkSodiumMlab(mode, true);
-                    }
-                }
+                if (sodium) OitPipelines.warmSodiumChunkMlab(mode);
             });
         }
     }
@@ -466,6 +494,7 @@ public final class ShaderWarmup {
         #if MC >= 26.3
         warmNativeResources();
         #endif
+        TerrainOverlayPipelines.warmNative();
         boolean sodium = SodiumClassLoadCheck.PRESENT;
         List<OitInsertMode> insertModes = insertModes();
         if (insertModes.isEmpty()) {
@@ -475,10 +504,8 @@ public final class ShaderWarmup {
             warmInsertReplays(insertModes, sodium);
         }
         if (sodium && GlCompat.SUPPORTS_TERRAIN) {
-            RenderPipelineCompiler.feature(ProgramAvailability.Feature.OPAQUE_TERRAIN, () -> {
-                TerrainPipelines.solid();
-                TerrainPipelines.cutout();
-            });
+            RenderPipelineCompiler.feature(ProgramAvailability.Feature.OPAQUE_TERRAIN,
+                    TerrainOverlayPipelines::warmTerrain);
         }
 
         if (BackendManager.currentBackend() == Backends.INSTANCING) {
@@ -516,14 +543,22 @@ public final class ShaderWarmup {
             // Mesh tiers draw every instance type through their own programs.
             MeshVisualDrawManager.warmUp(InstanceTypeIds.snapshot().types(), materials, insertModes.isEmpty());
         }
+        warmGlMeshTerrain();
         #if MC >= 26.3
         NativeOitWarmup.declareSelected();
         #endif
     }
 
+    private static void warmGlMeshTerrain() {
+        IndirectPrograms programs = IndirectPrograms.get();
+        GlMeshTerrainPrograms meshTerrain = programs == null ? null : programs.meshTerrain();
+        if (meshTerrain != null) RenderPipelineCompiler.feature(ProgramAvailability.Feature.MESH, meshTerrain::warm);
+    }
+
     private static void warmVk() {
         VkPrograms programs = VkPrograms.get();
         if (programs == null) return;
+        int colorFormat = VkContext.mainColorFormat();
         boolean localRead = programs.localRead();
         List<OitInsertMode> insertModes = insertModes();
         LightSmoothness smoothness = BackendConfig.INSTANCE.lightSmoothness();
@@ -551,26 +586,29 @@ public final class ShaderWarmup {
         #if MC >= 26.3
         RenderPipelineCompiler.warm(() -> {
             warmNativeResources();
+            TerrainOverlayPipelines.warmNative();
             if (insertModes.isEmpty() && !localRead) warmVkReplays();
         });
         #else
+        TerrainOverlayPipelines.warmNative();
         if (insertModes.isEmpty() && !localRead) {
             warmVkReplays();
         }
         #endif
         jobs.add(() -> {
             if (insertModes.isEmpty()) {
-                oit.compositePipeline(false);
-                oit.compositePipeline(true);
-                oit.emissionPipeline();
-                oit.oitDepthPipeline();
+                oit.compositePipeline(false).handle(colorFormat);
+                oit.compositePipeline(true).handle(colorFormat);
+                oit.emissionPipeline().handle(colorFormat);
+                oit.oitDepthPipeline().handle(colorFormat);
                 if (OitFramebuffer.SPLIT_INSTANCE_BOUNDS) {
                     oit.boundsMergePipeline(false);
                     if (localRead) oit.boundsMergePipeline(true);
                 }
             }
             for (OitInsertMode mode : insertModes) {
-                oit.mlabNearestDepthPipeline(mode);
+                VkPrograms.optional(ProgramAvailability.insert(mode),
+                        () -> oit.mlabNearestDepthPipeline(mode).handle(colorFormat));
             }
             if (insertModes.isEmpty() && localRead) {
                 ProgramAvailability.run(ProgramAvailability.Feature.LOCAL_READ, () -> {
@@ -590,7 +628,8 @@ public final class ShaderWarmup {
             }
             for (OitInsertMode mode : insertModes) {
                 ProgramAvailability.run(ProgramAvailability.insert(mode), () -> {
-                    oit.mlabResolvePipeline(mode);
+                    oit.mlabResolvePipeline(mode, false).handle(colorFormat);
+                    oit.mlabResolvePipeline(mode, true).handle(colorFormat);
                     oit.chunkMlabPipeline(mode);
                     #if MC >= 26.3
                     oit.chunkMlabPipeline(mode, true);
@@ -602,29 +641,12 @@ public final class ShaderWarmup {
                 });
             }
         });
-        if (SodiumClassLoadCheck.PRESENT) jobs.add(() -> {
-            VkTerrainPrograms terrain = programs.terrain();
-            if (programs.usesGpuTerrain()) {
-                ProgramAvailability.run(ProgramAvailability.Feature.OPAQUE_TERRAIN, () -> {
-                    terrain.cullPipeline();
-                    terrain.drawPipeline(false, VK10.VK_FORMAT_R8G8B8A8_UNORM);
-                    terrain.drawPipeline(true, VK10.VK_FORMAT_R8G8B8A8_UNORM);
-                });
-            }
-            if (programs.usesGpuTranslucentTerrain()) {
-                ProgramAvailability.run(ProgramAvailability.Feature.TERRAIN_OIT, () -> {
-                    terrain.translucentOitCullPipeline();
-                    warmVkTerrainProducers(terrain, localRead, insertModes, false);
-                });
-            } else {
-                warmVkTerrainProducers(terrain, localRead, insertModes, true);
-            }
-        });
+        if (SodiumClassLoadCheck.PRESENT) jobs.add(() -> programs.terrain().warm(programs, colorFormat, insertModes));
         jobs.add(() -> {
             for (Material material : materials) {
                 if (OitTransparency.orderIndependent(material)) continue;
                 for (boolean embedded : embeddings.get(material)) {
-                    uber.drawPipeline(material, embedded, smoothness, VK10.VK_FORMAT_R8G8B8A8_UNORM,
+                    uber.drawPipeline(material, embedded, smoothness, colorFormat,
                             programs.depthFormat());
                 }
             }
@@ -633,6 +655,10 @@ public final class ShaderWarmup {
             for (Material material : materials) {
                 if (!OitTransparency.orderIndependent(material)) continue;
                 for (boolean embedded : embeddings.get(material)) {
+                    if (OitTransparency.additive(material)) {
+                        uber.oitProducerPipeline(material, embedded, smoothness, OitMode.EVALUATE, false);
+                        continue;
+                    }
                     for (OitMode mode : OitMode.values()) {
                         if (mode == OitMode.OFF) continue;
                         if (localRead) {
@@ -660,25 +686,32 @@ public final class ShaderWarmup {
         });
         jobs.add(() -> {
             for (InstanceType<?> type : types) {
-                uber.crumblingPipeline(type, smoothness, VK10.VK_FORMAT_R8G8B8A8_UNORM, programs.depthFormat());
+                uber.crumblingPipeline(type, smoothness, colorFormat, programs.depthFormat());
             }
         });
-        if (VkCaps.MESH_SHADER_NEGOTIATED && ProgramAvailability.allows(ProgramAvailability.Feature.MESH)
-                && Backends.VK_MESH_SHADER_ID.equals(Backend.REGISTRY.getIdOrThrow(
-                BackendManager.currentBackend()))) jobs.add(() -> ProgramAvailability.run(
+        boolean meshBackend = VkCaps.MESH_SHADER_NEGOTIATED
+                && ProgramAvailability.allows(ProgramAvailability.Feature.MESH)
+                && Backends.VK_MESH_SHADER_ID.equals(Backend.REGISTRY.getIdOrThrow(BackendManager.currentBackend()));
+        VkMeshTerrainPrograms meshTerrain = programs.meshTerrain();
+        if (meshBackend) jobs.add(() -> ProgramAvailability.run(ProgramAvailability.Feature.MESH,
+                () -> meshTerrain.warm(colorFormat, insertModes)));
+        if (meshBackend) jobs.add(() -> ProgramAvailability.run(
                 ProgramAvailability.Feature.MESH, () -> {
                     VkMeshVisualPipelines mesh = programs.meshVisual();
                     mesh.builderPipeline();
                     for (InstanceType<?> type : types) {
-                        mesh.crumblingPipeline(type, VK10.VK_FORMAT_R8G8B8A8_UNORM, programs.depthFormat());
+                        mesh.crumblingPipeline(type, colorFormat, programs.depthFormat());
                     }
                     for (InstanceType<?> type : types) {
                         for (Material material : materials) {
                             if (!OitTransparency.orderIndependent(material)) {
-                                mesh.solidPipeline(type, material, false, VK10.VK_FORMAT_R8G8B8A8_UNORM,
+                                mesh.solidPipeline(type, material, false, colorFormat,
                                         programs.depthFormat());
                             } else {
-                                if (insertModes.isEmpty()) {
+                                if (insertModes.isEmpty() && OitTransparency.additive(material)) {
+                                    mesh.oitPipeline(type, material, false, OitMode.EVALUATE, programs.depthFormat(),
+                                            false);
+                                } else if (insertModes.isEmpty()) {
                                     for (OitMode mode : OitMode.values()) {
                                         if (mode == OitMode.OFF) continue;
                                         if (localRead) {
@@ -702,7 +735,6 @@ public final class ShaderWarmup {
                         }
                     }
                 }));
-        for (WarmHook hook : VK_HOOKS) jobs.add(hook::run);
         VkCompilationTasks.run(jobs);
         #if MC >= 26.3
         NativeOitWarmup.declareSelected();
@@ -712,36 +744,12 @@ public final class ShaderWarmup {
     private static void warmVkReplays() {
         for (OitMode mode : OitMode.values()) {
             if (mode == OitMode.OFF) continue;
-            OitPipelines.chunkProducer(mode);
-            #if MC >= 26.3
-            OitPipelines.chunkProducer(mode, true);
-            #endif
+            OitPipelines.warmChunkProducers(mode);
             for (BerFamily family : BerFamily.VALUES) OitPipelines.berProducer(family, mode);
             #if MC < 26.3
             FabulousOitPipelines.layerProducer(mode);
             FabulousOitPipelines.weatherProducer(mode);
             #endif
-        }
-    }
-
-    private static void warmVkTerrainProducers(VkTerrainPrograms terrain, boolean localRead,
-                                               List<OitInsertMode> insertModes, boolean classic) {
-        Runnable wavelet = () -> {
-            for (OitMode mode : OitMode.values()) {
-                if (mode == OitMode.OFF) continue;
-                if (classic) terrain.classicTranslucentProducerPipeline(mode, localRead);
-                else terrain.translucentProducerPipeline(mode, localRead);
-            }
-        };
-        if (insertModes.isEmpty()) {
-            if (localRead) ProgramAvailability.run(ProgramAvailability.Feature.LOCAL_READ, wavelet);
-            else wavelet.run();
-        }
-        for (OitInsertMode mode : insertModes) {
-            ProgramAvailability.run(ProgramAvailability.insert(mode), () -> {
-                if (classic) terrain.classicTranslucentMlabPipeline(mode);
-                else terrain.translucentMlabPipeline(mode);
-            });
         }
     }
 

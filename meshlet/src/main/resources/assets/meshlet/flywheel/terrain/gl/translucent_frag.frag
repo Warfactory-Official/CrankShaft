@@ -19,13 +19,7 @@ layout(std140, binding = 9) uniform Fog {
     float FogCloudsEnd;
 };
 
-#ifndef _FLW_OIT_INSERT
 layout(early_fragment_tests) in;
-#endif
-
-#ifdef _FLW_OIT_INSERT
-#include "flywheel:internal/mlab.glsl"
-#endif
 
 vec4 flw_sampleNearest(sampler2D source, vec2 uv, vec2 pixelSize, vec2 du, vec2 dv, vec2 texelScreenSize) {
     vec2 uvTexelCoords = uv / pixelSize;
@@ -65,7 +59,6 @@ vec4 apply_fog(vec4 inColor, float spherical, float cylindrical, float envStart,
     return vec4(mix(inColor.rgb, fogColor.rgb, fogValue * fogColor.a), inColor.a);
 }
 
-#ifndef _FLW_OIT_INSERT
 const float _FLW_OIT_NOISE = 0.07;
 layout(binding = 3) uniform sampler2D _flw_depthRange;
 layout(binding = 4) uniform sampler2D _flw_blueNoise;
@@ -78,7 +71,6 @@ float tented_blue_noise(float normalizedDepth) {
     float b = texture(_flw_blueNoise, gl_FragCoord.xy / vec2(64)).r;
     return b * tent;
 }
-#endif
 #endif
 
 #define TRANSPARENCY_WAVELET_RANK 3
@@ -175,7 +167,6 @@ float signal_corrected_transmittance(in vec4 c[4], float depth, float transmitta
 }
 #endif
 
-#ifndef _FLW_OIT_INSERT
 #ifdef _FLW_DEPTH_RANGE
 layout(location = 0) out vec4 _flw_depthRange_out;
 #elif defined(_FLW_COLLECT_COEFFS)
@@ -185,7 +176,6 @@ layout(location = 2) out vec4 _flw_coeffs2;
 layout(location = 3) out vec4 _flw_coeffs3;
 #else
 layout(location = 0) out vec4 _flw_accumulate;
-#endif
 #endif
 
 void main() {
@@ -205,15 +195,7 @@ void main() {
     if (alpha < 0.1) discard;
     #endif
 
-    #ifdef _FLW_OIT_INSERT
-    color = apply_fog(color, v_in.fog.x, v_in.fog.y,
-            FogEnvironmentalStart, FogEnvironmentalEnd,
-            FogRenderDistanceStart, FogRenderDistanceEnd, FogColor);
-    #ifdef _FLW_TERRAIN_OVERLAY
-    color = _flw_terrainShade(color);
-    #endif
-    _flw_mlabInsert(color, gl_FragCoord.z);
-    #elif defined(_FLW_DEPTH_RANGE)
+    #ifdef _FLW_DEPTH_RANGE
     _flw_depthRange_out = vec4(-linearDepth + 1e-5, linearDepth + 1e-2, gl_FragCoord.z,
             alpha > 0.99 ? gl_FragCoord.z : 0.0);
     #else

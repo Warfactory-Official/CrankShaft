@@ -2,16 +2,26 @@ package dev.engine_room.flywheel.iris;
 
 import dev.engine_room.flywheel.api.Flywheel;
 import dev.engine_room.flywheel.api.backend.Backend;
+import dev.engine_room.flywheel.api.backend.BackendManager;
+import dev.engine_room.flywheel.backend.BackendConfig;
 import dev.engine_room.flywheel.backend.Backends;
 import dev.engine_room.flywheel.backend.OitConfig;
+import dev.engine_room.flywheel.backend.SodiumClassLoadCheck;
 import dev.engine_room.flywheel.backend.compile.IndirectPrograms;
 import dev.engine_room.flywheel.backend.compile.InstancingPrograms;
+import dev.engine_room.flywheel.backend.compile.ProgramAvailability;
+import dev.engine_room.flywheel.backend.compile.RenderPipelineCompiler;
+import dev.engine_room.flywheel.backend.compile.ShaderCompilationMode;
 import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
+import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainDispatchers;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainPipelines;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
 import dev.engine_room.flywheel.backend.gl.Driver;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.vk.VkContext;
+import dev.engine_room.flywheel.impl.BackendManagerImpl;
 import dev.engine_room.flywheel.impl.compat.CompatMod;
 import dev.engine_room.flywheel.impl.compat.DistantHorizonsCompat;
 import dev.engine_room.flywheel.impl.compat.DhStaticVisuals;
@@ -30,7 +40,10 @@ import dev.engine_room.flywheel.iris.compile.FarStaticVoxyProgram;
 import dev.engine_room.flywheel.iris.engine.GuestEngine;
 import dev.engine_room.flywheel.iris.engine.GuestIndirectDrawManager;
 import dev.engine_room.flywheel.iris.engine.GuestInstancedDrawManager;
+import dev.engine_room.flywheel.iris.mixin.IrisRenderingPipelineAccessor;
 import dev.engine_room.flywheel.lib.backend.SimpleBackend;
+import net.irisshaders.iris.Iris;
+import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.irisshaders.iris.shadows.ShadowRenderer;
 import net.irisshaders.iris.shadows.ShadowRenderingState;
 import net.minecraft.resources.Identifier;
@@ -106,6 +119,14 @@ public final class IrisBackends {
     private IrisBackends() {
     }
 
+    /**
+     * Guest terrain warm-up of a prepared Iris pipeline, after its guest tier's ({@link GuestPipelines#warmUp}), which
+     * may reselect the backend; resource loading and guest backend selection run the same one. Render thread.
+     */
+    public static void warmGuestTerrain() {
+        BackendManagerImpl.warmWithRecovery(IrisWarmup::engine);
+    }
+
     private static Backend experimental(String id) {
         try {
             Class.forName("dev.engine_room.flywheel.iris.experimental.ExperimentalBackends");
@@ -129,11 +150,59 @@ public final class IrisBackends {
 
     private static final class IrisWarmup {
         static void warm() {
-            if (IrisGate.isPackInUse()) GuestPipelines.warmCurrent();
+            if (!IrisGate.isPackInUse()) return;
+            GuestPipelines.warmCurrent();
+            engine();
         }
 
         static void selected() {
-            if (IrisGate.isPackInUse()) GuestPipelines.warmSelected();
+            if (!IrisGate.isPackInUse()) return;
+            GuestPipelines.warmSelected();
+            engine();
+        }
+
+        static void engine() {
+            culling();
+            terrain();
+        }
+
+        // The indirect guests' instance cull programs: the main view's three and, with a shadow pass, the light
+        // frustum's.
+        static void culling() {
+            if (!BackendManager.isBackendOn()
+                    || BackendConfig.INSTANCE.shaderCompilation() == ShaderCompilationMode.ON_DEMAND) return;
+            var backend = BackendManager.currentBackend();
+            if (backend != IRIS_INDIRECT
+                    && !Backends.IRIS_MESH_SHADER_ID.equals(Backend.REGISTRY.getIdOrThrow(backend))) return;
+            var programs = IndirectPrograms.get();
+            programs.warmCulling();
+            if (shadowTargets()) programs.warmShadowCulling();
+        }
+
+        static boolean shadowTargets() {
+            return Iris.getPipelineManager().getPipelineNullable() instanceof IrisRenderingPipeline pipeline
+                    && ((IrisRenderingPipelineAccessor) pipeline).flywheel$shadowTargets().get() != null;
+        }
+
+        static void terrain() {
+            if (!SodiumClassLoadCheck.PRESENT || !BackendManager.isBackendOn() || !GuestTerrainGate.enabled()
+                    || BackendConfig.INSTANCE.shaderCompilation() == ShaderCompilationMode.ON_DEMAND) return;
+            if (!(Iris.getPipelineManager().getPipelineNullable() instanceof IrisRenderingPipeline pipeline)) return;
+            GuestPipelines.warmTerrain(() -> {
+                TerrainOverlayPipelines.warmGuest(GuestPipelines.oitActive(pipeline, false),
+                        GuestPipelines.deferredOitActive(pipeline));
+                // The shadow pass re-enters a GPU-driven guest's opaque terrain draw
+                // (VisualizationManagerImpl.renderShadowTerrain).
+                if (!BackendConfig.INSTANCE.terrainMode().ownsOpaque() || !BackendManagerImpl.isGpuDriven()
+                        || !TerrainDispatchers.isSupported() || !shadowTargets()) return;
+                RenderPipelineCompiler.warm(() -> RenderPipelineCompiler.feature(
+                        ProgramAvailability.Feature.OPAQUE_TERRAIN, () -> {
+                            TerrainPipelines.shadow(false);
+                            TerrainPipelines.shadow(true);
+                        }));
+                GuestPipelines.program(TerrainPipelines.shadow(false));
+                GuestPipelines.program(TerrainPipelines.shadow(true));
+            });
         }
     }
 }

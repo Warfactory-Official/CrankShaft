@@ -39,13 +39,8 @@ abstract class SodiumChunkSectionMixin implements SodiumChunkSectionExtension {
             return;
         }
         if (GuestTerrainGate.enabled()) {
-            CameraTransform camera = new CameraTransform(x, y, z);
-            GuestTerrainGate.setSodiumCamera(camera.intX, camera.intY, camera.intZ, camera.fracX, camera.fracY,
-                    camera.fracZ);
             // 26.3: cancelling Sodium's opaque draw also skips its native uniform update.
-            var uniforms = ((SodiumWorldRendererAccessor) renderer).flywheel$uniformBufferManager();
-            uniforms.update(matrices, ((SodiumWorldRendererAccessor) renderer).flywheel$lastFogParameters());
-            GuestTerrainGate.setSodiumUniforms(uniforms.getUniformBuffer(), uniforms.getSectionTimeInfo());
+            flywheel$publishUniforms();
         }
         flywheel$opaqueDrawn = manager.renderOpaqueSolidTerrain(matrices, sections);
     }
@@ -57,13 +52,15 @@ abstract class SodiumChunkSectionMixin implements SodiumChunkSectionExtension {
         if (sections == null) {
             return;
         }
-        CameraTransform camera = new CameraTransform(x, y, z);
-        GuestTerrainGate.setSodiumCamera(camera.intX, camera.intY, camera.intZ, camera.fracX, camera.fracY,
-                camera.fracZ);
-        var uniforms = ((SodiumWorldRendererAccessor) renderer).flywheel$uniformBufferManager();
-        uniforms.update(matrices, ((SodiumWorldRendererAccessor) renderer).flywheel$lastFogParameters());
-        GuestTerrainGate.setSodiumUniforms(uniforms.getUniformBuffer(), uniforms.getSectionTimeInfo());
+        flywheel$publishUniforms();
         flywheel$opaqueDrawn = manager.renderShadowTerrain(matrices, sections);
+    }
+
+    @Unique
+    private void flywheel$publishUniforms() {
+        var accessor = (SodiumWorldRendererAccessor) renderer;
+        accessor.flywheel$uniformBufferManager().flywheel$publish(matrices, accessor.flywheel$lastFogParameters(),
+                new CameraTransform(x, y, z));
     }
 
     @Override

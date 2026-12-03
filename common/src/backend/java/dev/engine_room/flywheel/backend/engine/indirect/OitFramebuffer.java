@@ -435,6 +435,12 @@ public class OitFramebuffer {
             accumulate.close();
             accumulate = null;
         }
+        FlwMemoryTracker._freeGpuMemory(trackedBytes);
+        trackedBytes = 0;
+    }
+
+    private void deleteTargets() {
+        deleteChainTargets();
         if (emissionView != null) {
             emissionView.close();
             emissionView = null;
@@ -445,12 +451,6 @@ public class OitFramebuffer {
         }
         FlwMemoryTracker._freeGpuMemory(emissionBytes);
         emissionBytes = 0;
-        FlwMemoryTracker._freeGpuMemory(trackedBytes);
-        trackedBytes = 0;
-    }
-
-    private void deleteTargets() {
-        deleteChainTargets();
         if (nearestDepthView != null) {
             nearestDepthView.close();
             nearestDepthView = null;

@@ -155,10 +155,13 @@ public final class FarStaticVoxyProgram implements AutoCloseable {
     public static final class Provider implements VoxyStaticVisuals.DrawProvider {
         private final Map<AbstractRenderPipeline, FarStaticVoxyProgram> programs = new IdentityHashMap<>();
 
+        // A pending build counts: captures decide their path once, and draws skip until it publishes (Voxy rebuilds
+        // its pipeline on every render distance change).
         @Override
         public boolean available(AbstractRenderPipeline pipeline) {
-            return pipeline instanceof IrisVoxyRenderPipeline iris && GlCompat.SUPPORTS_INDIRECT
-                    && programs.computeIfAbsent(pipeline, _ -> new FarStaticVoxyProgram(iris)).program.get() != null;
+            if (!(pipeline instanceof IrisVoxyRenderPipeline iris) || !GlCompat.SUPPORTS_INDIRECT) return false;
+            programs.computeIfAbsent(pipeline, _ -> new FarStaticVoxyProgram(iris));
+            return true;
         }
 
         @Override

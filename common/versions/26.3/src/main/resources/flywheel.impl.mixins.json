@@ -2,6 +2,11 @@
   "client": [
     "DhLevelRendererMixin",
     "DhClientApiMixin",
+    "dh335.DhBlazeVanillaFadeRendererMixin",
+    "dh335.DhBlazeWaterRendererMixin",
+    "dh335.DhGlVanillaFadeRendererMixin",
+    "dh335.DhLodOpaqueMixin",
+    "dh335.DhLodWaterMixin",
     "FrontendCommandEncoderDescriptorMixin",
     "FrontendGpuDeviceLodMixin",
     "FrontendRenderPassDescriptorMixin",
@@ -11,15 +16,6 @@
     "OitRenderPassProviderMixin",
     "RenderSystemNativeOitMixin",
     "ShaderManagerMixin",
-    "VoxyStaticAsyncNodesMixin",
-    "VoxyStaticGeometryMixin",
-    "VoxyStaticGeometryManagerMixin",
-    "VoxyStaticNodeManagerMixin",
-    "VoxyStaticPublicationMixin",
-    "VoxyStaticRenderGenerationAccessor",
-    "VoxyStaticRendererMixin",
-    "VoxyStaticSyncResultsMixin",
-    "VoxyStaticWorldMixin",
     "VulkanDepthlessPipelineMixin"
   ]
 }

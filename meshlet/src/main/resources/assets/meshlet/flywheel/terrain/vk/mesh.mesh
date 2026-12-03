@@ -7,7 +7,7 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-// Subgroup ops for the per-quad sub-pixel ("degenerate") cull + triangle compaction. The host pins
+// Subgroup ops for the per-triangle cull + triangle and vertex compaction. The host pins
 // requiredSubgroupSize = 32 on the mesh stage (VK_EXT_subgroup_size_control) so the 32-invocation workgroup
 // == one subgroup == the warp, exactly as the NV path assumed. Nvidium uses the same op set in mesh.glsl.
 #extension GL_KHR_shader_subgroup_basic : require       // subgroupElect
@@ -17,6 +17,7 @@
 layout(local_size_x = 32) in;
 layout(triangles, max_vertices = 64, max_primitives = 32) out;
 
+#include "flywheel:internal/terrain_fog.glsl"
 #include "meshlet:terrain/vk/section_data.glsl"
 #include "meshlet:terrain/vk/vertex_format.glsl"
 #include "meshlet:terrain/vk/payload.glsl"
@@ -24,8 +25,8 @@ layout(triangles, max_vertices = 64, max_primitives = 32) out;
 // Geometry: the per-region arena base address (BDA) into Sodium's live CompactChunkVertex arena is resolved
 // ONCE by the task (geoAddrTable[slot]) and forwarded through the payload (geoAddr). main() casts it to a
 // GeoRef and a single verts[i] is ONE struct load (scalar layout -> stride 20, matching the arena). The
-// region's chunk origin is read from regionInput[payload.slot] (section_data.glsl) -- a single multidraw
-// can't rebind a per-region origin UBO, and the task can't pass its own gl_WorkGroupID, so slot rides the payload.
+// region's chunk origin is read from regionInput[payload.slot] (section_data.glsl) -- one draw covers every
+// region and the mesh stage can't see the task's IDs, so slot rides the payload.
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer GeoRef {
     Vertex verts[];
 };
@@ -52,20 +53,19 @@ layout(set = 0, binding = 21, std140) uniform ChunkSection {
 layout(set = 0, binding = 12) uniform sampler2D Sampler2;
 
 // Feed CrankShaft's shared terrain fragment (terrain_solid.fsh / terrain_cutout.fsh via
-// VkMeshPipelines.compileTerrainFrag, which sets _FLW_MESH_PER_PRIMITIVE so the frag declares THIS trimmed
+// VkMeshPipelines.MESH_FRAGMENT, which sets _FLW_MESH_PER_PRIMITIVE so the frag declares THIS trimmed
 // interface instead of the MDI one) -- no bespoke mesh frag, no duplicated flw_sampleAtlas / fog /
-// alpha-cutoff logic. Mesh-output trim (the GL tier's mesh.mesh interpolant trim, EXT-native): tint alpha is
-// decodeVertexColour's constant 1.0 -> vec3; the two fog distances share one vec2 slot; the per-section
-// chunk-load fade is a per-PRIMITIVE output (constant across the section -- EXT fragments read
-// perprimitiveEXT directly, no gl_PrimitiveID bit-pack like GL_NV needs). 5 -> 3 per-vertex location slots.
-layout(location = 0) out vec3 vertexColor[];               // AO-baked tint * lightmap (alpha == 1.0, trimmed)
-layout(location = 1) out vec2 texCoord0[];                 // atlas uv
-layout(location = 4) out vec2 fogDistance[];               // x = spherical, y = cylindrical
+// alpha-cutoff logic. Mesh-output trim (output memory per workgroup bounds mesh-stage occupancy): tint alpha is
+// decodeVertexColour's constant 1.0, so tint and spherical fog share one slot, atlas uv and cylindrical fog the
+// other; the per-section chunk-load fade is a per-PRIMITIVE output (constant across the section -- EXT fragments
+// read perprimitiveEXT directly, no gl_PrimitiveID bit-pack like GL_NV needs). 5 -> 2 per-vertex location slots.
+layout(location = 0) out vec4 tintFog[];   // tint, spherical fog distance
+layout(location = 1) out vec3 uvFog[];     // atlas uv, cylindrical fog distance
 layout(location = 13) perprimitiveEXT out float flw_chunkVisibility[]; // vanilla ChunkVisibility (chunk-load fade)
 
 #ifdef _FLW_TERRAIN_OVERLAY
 layout(set=0,binding=42,std430) readonly buffer TerrainReceiverAddresses { uvec2 terrainReceiverAddresses[]; };
-layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer TerrainReceivers { uint count; uint ids[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer TerrainReceivers { uint words[]; };
 layout(location=6) out vec3 _flw_terrainPosition[];
 layout(location=7) flat out uint _flw_terrainReceiver[];
 #endif
@@ -78,25 +78,56 @@ Vertex fetchVertex(GeoRef geo, uint vertexIndex) {
 const uint QUADS_PER_MESH_WG = 16u;
 
 void main() {
-    uint quadCount = payload.quadCount;
-    uint baseVertex = payload.baseVertex;
-    uint sectionId = payload.sectionId;
+    // Owning section: the first whose inclusive running group count exceeds this workgroup's id.
+    uint taskSection = 0u;
+    uint taskSectionHi = TASK_SECTIONS - 1u;
+    while (taskSection < taskSectionHi) {
+        uint mid = (taskSection + taskSectionHi) >> 1u;
+        if (payload.sections[mid].groupEnd > gl_WorkGroupID.x) {
+            taskSectionHi = mid;
+        } else {
+            taskSection = mid + 1u;
+        }
+    }
+    uint localGroup = gl_WorkGroupID.x - (taskSection == 0u ? 0u : payload.sections[taskSection - 1u].groupEnd);
+    uint sectionId = payload.sections[taskSection].sectionId;
+    float chunkVisibility = payload.sections[taskSection].chunkVisibility;
     uint slot = payload.slot;
+    uvec4 in4 = regionInput[slot];
+    SectionFields fields = decodeSection(in4.z, sectionId);
+    ivec3 chunkOrigin = sectionChunkOrigin(in4, sectionId);
+
+    // Sodium partitions a section's arena per facing into up to 7 contiguous sub-ranges. Per facing: the running arena
+    // quad offset over every facing with geometry, and the running visible quad index (the space gii lives in) over the
+    // camera-facing ones. Same camera mask as the task's quad count.
+    uint camMask = cameraVisibleFacingMask(vec3(chunkOrigin * 16 - cameraBlockPosAndPad.xyz) - cameraPosAndPad.xyz);
+    uint facingArenaQuadStart[FACING_COUNT];
+    uint facingVisibleQuadStart[FACING_COUNT];
+    uint arenaQuad = 0u;
+    uint quadCount = 0u;
+    for (uint i = 0u; i < FACING_COUNT; i++) {
+        facingArenaQuadStart[i] = arenaQuad;
+        facingVisibleQuadStart[i] = quadCount;
+        uint quads = fields.vertexCount[i] >> 2u;
+        arenaQuad += quads;
+        if (facingDrawn(fields, i, camMask)) {
+            quadCount += quads;
+        }
+    }
+    uint baseVertex = fields.baseVertex;
 
     // Match terrain_solid.vert's integer camera subtraction and floating-point order for identical depth.
-    ivec3 chunkOrigin = sectionChunkOrigin(regionInput[slot], sectionId);
     vec3 sectionOriginBlocks = vec3(chunkOrigin * 16 - CameraBlockPos);
 
     // This mesh workgroup owns a 16-quad slice of the section; the task spawned
     // ceil(quadCount*2/32) = ceil(quadCount/16) child workgroups.
-    uint wgQuadBase = gl_WorkGroupID.x * QUADS_PER_MESH_WG;
+    uint wgQuadBase = localGroup * QUADS_PER_MESH_WG;
     uint localPair = gl_LocalInvocationIndex >> 1u;    // 0..15: quad within this workgroup
     uint gii = wgQuadBase + localPair;                 // absolute quad index within the section
     bool tri1 = (gl_LocalInvocationIndex & 1u) == 1u;  // false = tri (0,1,2), true = tri (0,2,3)
 
-    // Screen pixel size (host writes it into the HiZ UBO .w pads) drives the per-quad sub-pixel cull.
+    // Screen pixel size (host writes it into the HiZ UBO .w pads) drives the per-triangle cull.
     vec2 screenSize = vec2(cameraPosAndPad.w, float(cameraBlockPosAndPad.w));
-    uint outVertexBase = localPair * 4u;
 
     // No early return: every lane must reach the subgroup ops below (they require uniform control flow). The
     // two lanes of a pair share gii, so they are in-range together; out-of-range lanes carry an empty bbox.
@@ -121,27 +152,26 @@ void main() {
     uint receiver=0u;
 #endif
 
-    vec2 sminLocal = vec2(1e30);
-    vec2 smaxLocal = vec2(-1e30);
+    vec2 spA = vec2(0.0), spB = vec2(0.0);
     bool behindLocal = false;
     if (inRange) {
         // Per-facing arena re-base: map the sequential visible quad gii to its facing's contiguous arena
         // sub-range (Sodium partitions a section's arena per facing; masked-out facings have zero visible width).
         uint facing = 0u;
         for (uint i = 0u; i < FACING_COUNT; i++) {
-            if (payload.facingVisibleQuadStart[i] <= gii
-                    && (i + 1u == FACING_COUNT || payload.facingVisibleQuadStart[i + 1u] > gii)) {
+            if (facingVisibleQuadStart[i] <= gii
+                    && (i + 1u == FACING_COUNT || facingVisibleQuadStart[i + 1u] > gii)) {
                 facing = i;
             }
         }
-        uint quadInArena = payload.facingArenaQuadStart[facing] + (gii - payload.facingVisibleQuadStart[facing]);
+        uint quadInArena = facingArenaQuadStart[facing] + (gii - facingVisibleQuadStart[facing]);
         uint quadVertexBase = baseVertex + quadInArena * 4u;
 #ifdef _FLW_TERRAIN_OVERLAY
-        uvec2 address=terrainReceiverAddresses[slot];
-        if(any(notEqual(address,uvec2(0u)))) {
-            TerrainReceivers receivers=TerrainReceivers(address);
-            if(quadVertexBase<receivers.count)receiver=receivers.ids[quadVertexBase];
-        }
+        TerrainReceivers receivers=TerrainReceivers(terrainReceiverAddresses[slot]);
+        // Word 0 counts the ids after it. Every lane loads in range: a false bound test does not stop the load.
+        bool stored=quadVertexBase<receivers.words[0];
+        receiver=receivers.words[stored?quadVertexBase+1u:0u];
+        receiver=stored?receiver:0u;
 #endif
         GeoRef geo = GeoRef(payload.geoAddr); // arena base resolved + forwarded by the task
 
@@ -166,56 +196,67 @@ void main() {
             vec3 vcol = (decodeVertexColour(vert) * textureLod(Sampler2, decodeLightUV(vert), 0.0)).rgb;
             vec2 tc = decodeVertexUV(vert);
             // pos is camera-relative (== terrain_solid.vsh's `pos`): fog distances are pure geometry (fog.glsl).
-            vec2 fog = vec2(length(pos), max(length(pos.xz), abs(pos.y)));
+            vec2 fog = vec2(length(pos), flw_terrainRenderFogDistance(pos));
             if (j == 0u) { clipA = clip; vcolA = vcol; tcA = tc; fogA = fog; }
             else         { clipB = clip; vcolB = vcol; tcB = tc; fogB = fog; }
             if (clip.w <= 0.0) {
                 behindLocal = true; // near-plane straddle -> projection unreliable, never cull
             } else {
+                // Framebuffer coordinates: the viewport is unflipped, so these are what the rasterizer sees.
                 vec2 sp = (clip.xy / clip.w * 0.5 + 0.5) * screenSize;
-                sminLocal = min(sminLocal, sp);
-                smaxLocal = max(smaxLocal, sp);
+                if (j == 0u) spA = sp; else spB = sp;
             }
         }
     }
 
-    // Union the pair's two partial screen bboxes via a butterfly (xor-lane-1) shuffle -> both lanes hold the
-    // full quad bbox and compute the SAME verdict (no separate broadcast). All lanes call the shuffles
-    // uniformly. CONSERVATIVE sub-pixel cull: drop the quad only if its whole bbox fits inside one pixel in
-    // BOTH axes (round(min)==round(max)) -- helps low-end primitive throughput; a no-op on fast GPUs.
-    vec2 smin = min(sminLocal, subgroupShuffleXor(sminLocal, 1u));
-    vec2 smax = max(smaxLocal, subgroupShuffleXor(smaxLocal, 1u));
-    bool behind = behindLocal || subgroupShuffleXor(behindLocal ? 1.0 : 0.0, 1u) != 0.0;
+    // The pair swaps its corners (xor-lane-1 shuffle, uniform across the subgroup): each lane then culls its own
+    // triangle, tri0 = (0,1,2) on the even lane, tri1 = (0,2,3) on the odd one, exactly where the rasterizer would
+    // discard it: back-facing (front faces are clockwise in Vulkan's sense, a positive cross product here; near
+    // edge-on ones stay with the rasterizer), off-screen, or covering no pixel centre along either axis. A quad
+    // straddling the near plane is never culled.
+    vec2 partnerA = subgroupShuffleXor(spA, 1u);
+    vec2 partnerB = subgroupShuffleXor(spB, 1u);
+    // Every lane runs every shuffle: `||` would skip it on lanes whose left side holds.
+    bool partnerBehind = subgroupShuffleXor(behindLocal ? 1u : 0u, 1u) != 0u;
+    bool behind = behindLocal || partnerBehind;
+    vec2 v0 = tri1 ? partnerA : spA;
+    vec2 v1 = tri1 ? spA : spB;
+    vec2 v2 = tri1 ? spB : partnerA;
+    vec2 e1 = v1 - v0, e2 = v2 - v0;
+    float area = e1.x * e2.y - e1.y * e2.x;
+    vec2 tmin = min(v0, min(v1, v2)), tmax = max(v0, max(v1, v2));
     const float bias = 0.01;
-    bool quadCull = !behind && screenSize.x > 0.0
-            && all(equal(round(smin - bias), round(smax + bias)));
-    bool draw = inRange && !quadCull;
+    bool triCull = !behind && screenSize.x > 0.0
+            && (area < -bias
+                || any(lessThan(tmax, vec2(-bias))) || any(greaterThan(tmin, screenSize + bias))
+                || any(equal(round(tmin - bias), round(tmax + bias))));
+    bool draw = inRange && !triCull;
 
-    // Warp-ballot compaction: one subgroup ballot + population counts pack the surviving triangles into a
-    // contiguous 0..total-1 range. compactId = surviving triangles before this lane; primCount = total.
+    // Warp-ballot compaction of the surviving triangles, and of the quads that keep one: only those quads emit
+    // their four corners. compactId = surviving triangles before this lane; primCount = total.
     uvec4 drawBallot = subgroupBallot(draw);
     uint compactId = subgroupBallotExclusiveBitCount(drawBallot);
     uint primCount = subgroupBallotBitCount(drawBallot);
+    bool partnerDraw = subgroupShuffleXor(draw ? 1u : 0u, 1u) != 0u;
+    bool quadKeep = draw || partnerDraw;
+    uint quadBallot = subgroupBallot(quadKeep && !tri1).x;
+    uint quadSlot = bitCount(quadBallot & ((1u << (gl_SubgroupInvocationID & ~1u)) - 1u));
+    uint outVertexBase = quadSlot * 4u;
 
-    // EXT: declare the output sizes ONCE, uniformly, BEFORE any write. Vertices stay at their non-compacted
-    // localPair*4 slots (only primitives compact), so emit all in-range quads' 4 corners. The in-range lanes
-    // form a contiguous prefix (gii monotonic in localPair), so inRangeQuads*4 covers every referenced vertex.
-    uint inRangeQuads = uint(clamp(int(quadCount) - int(wgQuadBase), 0, int(QUADS_PER_MESH_WG)));
-    SetMeshOutputsEXT(inRangeQuads * 4u, primCount);
+    // EXT: declare the output sizes once, uniformly, before any write.
+    SetMeshOutputsEXT(bitCount(quadBallot) * 4u, primCount);
 
     // Deferred per-vertex writes. The even lane fills the quad's corners 0,1; the odd lane corners 2,3. Writes
     // are disjoint, and the vert data is only read post-shader by fixed-function assembly, so no barrier needed.
-    if (inRange) {
+    if (quadKeep) {
         uint outIdx0 = outVertexBase + c0;
         uint outIdx1 = outVertexBase + c1;
         gl_MeshVerticesEXT[outIdx0].gl_Position = clipA;
-        vertexColor[outIdx0] = vcolA;
-        texCoord0[outIdx0] = tcA;
-        fogDistance[outIdx0] = fogA;
+        tintFog[outIdx0] = vec4(vcolA, fogA.x);
+        uvFog[outIdx0] = vec3(tcA, fogA.y);
         gl_MeshVerticesEXT[outIdx1].gl_Position = clipB;
-        vertexColor[outIdx1] = vcolB;
-        texCoord0[outIdx1] = tcB;
-        fogDistance[outIdx1] = fogB;
+        tintFog[outIdx1] = vec4(vcolB, fogB.x);
+        uvFog[outIdx1] = vec3(tcB, fogB.y);
 #ifdef _FLW_TERRAIN_OVERLAY
         _flw_terrainPosition[outIdx0]=positionA;_flw_terrainPosition[outIdx1]=positionB;
         _flw_terrainReceiver[outIdx0]=receiver;_flw_terrainReceiver[outIdx1]=receiver;
@@ -225,7 +266,7 @@ void main() {
     // Emit the surviving triangle at its compacted slot. tri0 = (0,1,2), tri1 = (0,2,3) over the quad's verts.
     // The section-constant chunk-load fade rides per-primitive (one float per triangle, not per vertex).
     if (draw) {
-        flw_chunkVisibility[compactId] = payload.chunkVisibility;
+        flw_chunkVisibility[compactId] = chunkVisibility;
         if (!tri1) {
             gl_PrimitiveTriangleIndicesEXT[compactId] =
                     uvec3(outVertexBase + 0u, outVertexBase + 1u, outVertexBase + 2u);

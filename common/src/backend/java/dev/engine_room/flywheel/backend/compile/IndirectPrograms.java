@@ -20,6 +20,7 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
 
 public class IndirectPrograms extends AtomicReferenceCounted {
     private static final Identifier CULL_SHADER_API_IMPL = ResourceUtil.rl("internal/indirect/cull_api_impl.glsl");
@@ -33,6 +34,12 @@ public class IndirectPrograms extends AtomicReferenceCounted {
     private static final Identifier TERRAIN_CULL = ResourceUtil.rl("internal/indirect/terrain_cull.comp");
     private static final Identifier TERRAIN_TRANSLUCENT_CULL_BUILD = ResourceUtil.rl(
             "internal/indirect/terrain_translucent_cull_build.comp");
+    // The shader-pack guest's shadow pass: instances inside Iris's light frustum, supplied by the Iris module.
+    private static final Identifier SHADOW_CULL_MAIN = ResourceUtil.rl("iris/shadow_cull.glsl");
+    /**
+     * Uniform block binding of the shadow cull's light frustum.
+     */
+    public static final int SHADOW_CULL_BINDING = 13;
 
     // The terrain HiZ-cull comps deref NV-bindless device pointers from the scene UBO on GL with NV_shader_buffer_load,
     // else bind the same buffers as SSBOs (_FLW_TERRAIN_SSBO); VK compiles them with descriptor SSBOs. The GL-only
@@ -41,20 +48,23 @@ public class IndirectPrograms extends AtomicReferenceCounted {
             TERRAIN_TRANSLUCENT_CULL_BUILD);
 
     private static final Compile<InstanceTypeIds.Snapshot> CULL = new Compile<>();
+    private static final Compile<InstanceTypeIds.Snapshot> SHADOW_CULL = new Compile<>();
     private static final Compile<Identifier> UTIL = new Compile<>();
     private static final Compile<GpuProgramKey> GPU = new Compile<>();
 
-    private static final List<String> EXTENSIONS = getExtensions(GlCompat.MAX_GLSL_VERSION);
-    private static final List<String> COMPUTE_EXTENSIONS = getComputeExtensions(GlCompat.MAX_GLSL_VERSION);
 
     @Nullable
     private static IndirectPrograms instance;
+    private static @Nullable Function<IndirectPrograms, GlMeshTerrainPrograms> meshTerrainFactory;
 
     private final CompilationHarness<InstanceTypeIds.Snapshot> culling;
     private final CompilationHarness<InstanceTypeIds.Snapshot> cullingPass2;
     private final CompilationHarness<InstanceTypeIds.Snapshot> cullingFrustum;
     private final CompilationHarness<Identifier> utils;
     private final CompilationHarness<GpuProgramKey> gpu;
+    private final CompilationHarness<InstanceTypeIds.Snapshot> cullingShadow;
+    private final ProgramVersions<InstanceTypeIds.Snapshot> shadowCull;
+    private final @Nullable GlMeshTerrainPrograms meshTerrain;
     private final ProgramVersions<InstanceTypeIds.Snapshot> cull = new ProgramVersions<>(
             new ProgramVersions.Tracker<>() {
                 @Override
@@ -77,12 +87,40 @@ public class IndirectPrograms extends AtomicReferenceCounted {
     private IndirectPrograms(CompilationHarness<InstanceTypeIds.Snapshot> culling,
                              CompilationHarness<InstanceTypeIds.Snapshot> cullingPass2,
                              CompilationHarness<InstanceTypeIds.Snapshot> cullingFrustum,
-                             CompilationHarness<Identifier> utils, CompilationHarness<GpuProgramKey> gpu) {
+                             CompilationHarness<Identifier> utils, CompilationHarness<GpuProgramKey> gpu,
+                             CompilationHarness<InstanceTypeIds.Snapshot> cullingShadow) {
         this.culling = culling;
         this.cullingPass2 = cullingPass2;
         this.cullingFrustum = cullingFrustum;
         this.utils = utils;
         this.gpu = gpu;
+        this.cullingShadow = cullingShadow;
+        shadowCull = new ProgramVersions<>(new ProgramVersions.Tracker<>() {
+            @Override
+            public ProgramVersions.State state(InstanceTypeIds.Snapshot snapshot) {
+                return cullingShadow.ready(snapshot) ? ProgramVersions.State.PUBLISHED
+                        : cullingShadow.pending(snapshot) ? ProgramVersions.State.PENDING
+                        : ProgramVersions.State.ABSENT;
+            }
+
+            @Override
+            public void release(InstanceTypeIds.Snapshot snapshot) {
+                cullingShadow.release(snapshot);
+            }
+        });
+        meshTerrain = meshTerrainFactory != null && GlCompat.SUPPORTS_TERRAIN_MESH ? meshTerrainFactory.apply(this)
+                : null;
+    }
+
+    /**
+     * Mesh terrain tier registration at backend initialization, before the first program set.
+     */
+    public static void registerMeshTerrain(Function<IndirectPrograms, GlMeshTerrainPrograms> factory) {
+        meshTerrainFactory = factory;
+    }
+
+    public @Nullable GlMeshTerrainPrograms meshTerrain() {
+        return meshTerrain;
     }
 
     private static List<String> getExtensions(GlslVersion glslVersion) {
@@ -107,7 +145,7 @@ public class IndirectPrograms extends AtomicReferenceCounted {
     private static List<String> getComputeExtensions(GlslVersion glslVersion) {
         var extensions = ImmutableList.<String>builder();
 
-        extensions.addAll(EXTENSIONS);
+        extensions.addAll(getExtensions(glslVersion));
 
         if (glslVersion.compareTo(GlslVersion.V430) < 0) {
             extensions.add("GL_ARB_compute_shader");
@@ -117,36 +155,34 @@ public class IndirectPrograms extends AtomicReferenceCounted {
 
     static void reload(ShaderSources sources) {
         if (!GlCompat.SUPPORTS_INDIRECT) {
-            FlwBackend.LOGGER.warn("[indirect] reload skipped: SUPPORTS_INDIRECT=false");
             return;
         }
 
         try {
-            var cullingCompiler = createCullingCompiler(sources, "_FLW_CULL_VIS_OUT", "");
-            var cullingPass2Compiler = createCullingCompiler(sources, "_FLW_CULL_PASS2", "_pass2");
-            var cullingFrustumCompiler = createCullingCompiler(sources, "_FLW_CULL_FRUSTUM_ONLY", "_frustum");
-            var utilCompiler = createUtilCompiler(sources);
-            var gpuCompiler = createGpuCompiler(sources);
+            var extensions = getComputeExtensions(GlCompat.MAX_GLSL_VERSION);
+            var cullingCompiler = createCullingCompiler(sources, extensions, "_FLW_CULL_VIS_OUT", "");
+            var cullingPass2Compiler = createCullingCompiler(sources, extensions, "_FLW_CULL_PASS2", "_pass2");
+            var cullingFrustumCompiler = createCullingCompiler(sources, extensions, "_FLW_CULL_FRUSTUM_ONLY",
+                    "_frustum");
+            var utilCompiler = createUtilCompiler(sources, extensions);
+            var gpuCompiler = createGpuCompiler(sources, extensions);
 
             IndirectPrograms newInstance = new IndirectPrograms(cullingCompiler, cullingPass2Compiler,
-                    cullingFrustumCompiler, utilCompiler, gpuCompiler);
+                    cullingFrustumCompiler, utilCompiler, gpuCompiler, createShadowCullingCompiler(sources));
 
             setInstance(newInstance);
-            FlwBackend.LOGGER.info("[indirect] reload complete: allLoaded={} | IndirectPrograms.CL={} id={}",
-                    allLoaded(),
-                    IndirectPrograms.class.getClassLoader(),
-                    Integer.toHexString(System.identityHashCode(IndirectPrograms.class)));
         } catch (Throwable t) {
             FlwBackend.LOGGER.error("[indirect] reload FAILED (instance left null)", t);
         }
     }
 
     private static CompilationHarness<InstanceTypeIds.Snapshot> createCullingCompiler(ShaderSources sources,
+                                                                                      List<String> extensions,
                                                                                       String variant, String suffix) {
         return CULL.program()
                    .link(CULL.shader(GlCompat.MAX_GLSL_VERSION, ShaderType.COMPUTE)
                              .nameMapper(snapshot -> "culling/uber" + snapshot.types().size() + suffix)
-                             .requireExtensions(COMPUTE_EXTENSIONS)
+                             .requireExtensions(extensions)
                              .define("_FLW_SUBGROUP_SIZE", GlCompat.SUBGROUP_SIZE)
                              .onCompile((_, ctx) -> {
                                  ctx.define(variant);
@@ -163,15 +199,31 @@ public class IndirectPrograms extends AtomicReferenceCounted {
                    .harness("culling" + suffix, sources);
     }
 
+    private static CompilationHarness<InstanceTypeIds.Snapshot> createShadowCullingCompiler(ShaderSources sources) {
+        return SHADOW_CULL.program()
+                          .link(SHADOW_CULL.shader(GlCompat.MAX_GLSL_VERSION, ShaderType.COMPUTE)
+                                           .nameMapper(snapshot -> "culling/shadow_uber" + snapshot.types().size())
+                                           .requireExtensions(List.of())
+                                           .withResource(CULL_SHADER_API_IMPL)
+                                           .with((snapshot, loader) -> new UberCullComponent(snapshot.types(),
+                                                   loader))
+                                           .withResource(SHADOW_CULL_MAIN))
+                          .postLink((_, program) -> {
+                              Uniforms.setUniformBlockBindings(program);
+                              program.setUniformBlockBinding("_FlwShadowCull", SHADOW_CULL_BINDING);
+                          })
+                          .harness("culling_shadow", sources);
+    }
+
     /**
      * A compiler for utility shaders, directly compiles the shader at the resource location specified by the parameter.
      */
-    private static CompilationHarness<Identifier> createUtilCompiler(ShaderSources sources) {
+    private static CompilationHarness<Identifier> createUtilCompiler(ShaderSources sources, List<String> extensions) {
         return UTIL.program()
                    .link(UTIL.shader(GlCompat.MAX_GLSL_VERSION, ShaderType.COMPUTE)
                              .nameMapper(resourceLocation -> "utilities/" + ResourceUtil.toDebugFileNameNoExtension(
                                      resourceLocation))
-                             .requireExtensions(COMPUTE_EXTENSIONS)
+                             .requireExtensions(extensions)
                              .define("_FLW_SUBGROUP_SIZE", GlCompat.SUBGROUP_SIZE)
                              .onCompile((id, ctx) -> {
                                  if (id.equals(ORDER_SHADER_MAIN) && GlCompat.CAPABILITIES.GL_KHR_shader_subgroup) {
@@ -193,12 +245,12 @@ public class IndirectPrograms extends AtomicReferenceCounted {
                    .harness("utilities", sources);
     }
 
-    private static CompilationHarness<GpuProgramKey> createGpuCompiler(ShaderSources sources) {
+    private static CompilationHarness<GpuProgramKey> createGpuCompiler(ShaderSources sources, List<String> extensions) {
         return GPU.program()
                   .link(GPU.shader(GlCompat.MAX_GLSL_VERSION, ShaderType.COMPUTE)
                            .nameMapper(key -> "populations/" + ResourceUtil.toDebugFileNameNoExtension(key.shader())
                                    + "_" + Integer.toHexString(key.defines().hashCode()))
-                           .requireExtensions(COMPUTE_EXTENSIONS)
+                           .requireExtensions(extensions)
                            .define("_FLW_SUBGROUP_SIZE", GlCompat.SUBGROUP_SIZE)
                            .onCompile((key, compilation) -> {
                                for (String define : key.defines()) compilation.define(define);
@@ -242,6 +294,29 @@ public class IndirectPrograms extends AtomicReferenceCounted {
     public void warmCulling() {
         InstanceTypeIds.Snapshot snapshot = InstanceTypeIds.snapshot();
         for (var harness : cullHarnesses()) harness.get(snapshot);
+    }
+
+    /**
+     * Warm-up: the current snapshot's shadow-frustum cull program, compiled now.
+     */
+    public void warmShadowCulling() {
+        cullingShadow.get(InstanceTypeIds.snapshot());
+    }
+
+    /**
+     * The newest snapshot whose shadow-frustum cull program is published, null before the first; requests the
+     * current snapshot's. Instances of later types get arbitrary visibility.
+     */
+    public InstanceTypeIds.@Nullable Snapshot shadowCullSnapshot() {
+        InstanceTypeIds.Snapshot current = InstanceTypeIds.snapshot();
+        return shadowCull.select(new ProgramGeneration(current.types().size(), 0, 0), current, snapshot -> {
+            cullingShadow.request(snapshot);
+            return snapshot;
+        });
+    }
+
+    public GlProgram getShadowCullingProgram(InstanceTypeIds.Snapshot snapshot) {
+        return cullingShadow.get(snapshot);
     }
 
     /**
@@ -316,9 +391,11 @@ public class IndirectPrograms extends AtomicReferenceCounted {
 
     @Override
     protected void _delete() {
+        if (meshTerrain != null) meshTerrain.delete();
         culling.delete();
         cullingPass2.delete();
         cullingFrustum.delete();
+        cullingShadow.delete();
         utils.delete();
         gpu.delete();
     }

@@ -3,7 +3,7 @@ package dev.engine_room.flywheel.impl.compat;
 import com.seibel.distanthorizons.core.file.fullDatafile.V2.FullDataSourceProviderV2;
 import com.seibel.distanthorizons.core.pos.DhSectionPos;
 import com.seibel.distanthorizons.core.render.RenderBufferHandler;
-import com.seibel.distanthorizons.core.render.RenderParams;
+import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.backend.engine.far.FarBuffer;
 import dev.engine_room.flywheel.backend.engine.far.FarGlState;
@@ -113,7 +113,7 @@ public final class DhStaticVisuals {
     /**
      * DH opaque terrain is complete; direct static geometry joins it before the retained dynamic-depth capture.
      */
-    public static void draw(RenderParams params, RenderBufferHandler buffers) {
+    public static void draw(DhApiRenderParam params, RenderBufferHandler buffers) {
         if (GuestTerrainGate.renderingShadow()) return;
         var manager = VisualizationManagerImpl.get(Minecraft.getInstance().level);
         var far = manager == null ? null : manager.farVisuals();
@@ -221,7 +221,7 @@ public final class DhStaticVisuals {
          */
         void prepareMain(FarHost host, RenderContext context);
 
-        void draw(FarStaticMeshes meshes, List<Batch> batches, RenderParams params);
+        void draw(FarStaticMeshes meshes, List<Batch> batches, DhApiRenderParam params);
 
         void drawMain(FarStaticMeshes meshes, List<Batch> batches, RenderContext context);
 

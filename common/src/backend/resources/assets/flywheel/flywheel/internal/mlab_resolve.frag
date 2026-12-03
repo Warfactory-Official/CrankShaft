@@ -89,9 +89,12 @@ void main() {
     bool hasL0 = false;
     bool hasL1 = false;
     bool hasL2 = false;
+    bool hasL3 = false;
     uvec2 l0 = uvec2(0u);
     uvec2 l1 = uvec2(0u);
     uvec2 l2 = uvec2(0u);
+    uvec2 l3 = uvec2(0u);
+    #ifdef _FLW_MLAB_LAYERS
     if ((_flw_mlabLayerMask & 1u) != 0u) {
         vec4 c = texelFetch(_flw_layerColor, px, 0);
         if (c.a >= 0.001) {
@@ -113,8 +116,6 @@ void main() {
             l2 = uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth2, px, 0).r, 1e-9)), packUnorm4x8(c));
         }
     }
-    bool hasL3 = false;
-    uvec2 l3 = uvec2(0u);
     if ((_flw_mlabLayerMask & 8u) != 0u) {
         vec4 c = texelFetch(_flw_layerColor3, px, 0);
         if (c.a >= 0.001) {
@@ -122,6 +123,7 @@ void main() {
             l3 = uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth3, px, 0).r, 1e-9)), packUnorm4x8(c));
         }
     }
+    #endif
     bool anyLayer = hasL0 || hasL1 || hasL2 || hasL3;
 
     #ifdef _FLW_OIT_KBUFFER

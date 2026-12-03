@@ -5,7 +5,6 @@ import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
 import dev.engine_room.flywheel.backend.glsl.GlslVersion;
 import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
-import io.github.douira.glsl_transformer.ast.node.Version;
 import io.github.douira.glsl_transformer.ast.node.abstract_node.ASTNode;
 import io.github.douira.glsl_transformer.ast.node.declaration.DeclarationMember;
 import io.github.douira.glsl_transformer.ast.node.declaration.TypeAndInitDeclaration;
@@ -44,7 +43,7 @@ public final class FarStaticDhShaders {
         var colors = new LinkedHashMap<String, String>();
         var vertex = GuestShaders.versionedTransformer();
         vertex.setTransformation((tree, root) -> {
-            minimumVersion(tree);
+            GuestShaders.requireFarVersion(tree);
             GuestShaders.preamble(vertex, tree,
                     compilation -> compilation.requireExtension("GL_ARB_shader_draw_parameters"));
             var dependencies = new HashSet<>(Set.of("_vert_color", "iris_Color", "gl_Color", "iris_color"));
@@ -127,9 +126,9 @@ public final class FarStaticDhShaders {
         boolean[] maps = {false};
         var fragment = GuestShaders.versionedTransformer();
         fragment.setTransformation((tree, root) -> {
-            minimumVersion(tree);
+            GuestShaders.requireFarVersion(tree);
             FarVoxyNormals.patchDhGeometry(fragment, tree);
-            var reachable = FarVoxyNormals.reachable(root, "main");
+            var reachable = GlslScopes.reachable(root, "main");
             var samplers = new HashSet<String>();
             for (var member : root.nodeIndex.getStream(DeclarationMember.class).toList()) {
                 if (!member.hasAncestor(FunctionDefinition.class) && MATERIAL_SAMPLERS.containsKey(
@@ -141,8 +140,8 @@ public final class FarStaticDhShaders {
             boolean albedoSample = false;
             for (var reference : root.nodeIndex.getStream(ReferenceExpression.class).toList()) {
                 String name = reference.getIdentifier().getName();
-                if (!samplers.contains(name) || !reachable.contains(reference.getAncestor(FunctionDefinition.class)))
-                    continue;
+                if (!samplers.contains(name) || !reachable.contains(reference.getAncestor(FunctionDefinition.class))
+                        || !GlslScopes.global(reference)) continue;
                 int channel = MATERIAL_SAMPLERS.get(name);
                 var call = reference.getAncestor(FunctionCallExpression.class);
                 if (call != null && call.getFunctionName() != null
@@ -183,7 +182,7 @@ public final class FarStaticDhShaders {
                     String type = colors.get(name);
                     String mutable = "_flw_staticLit_" + name;
                     for (var reference : root.nodeIndex.getStream(ReferenceExpression.class).toList()) {
-                        if (reference.getIdentifier().getName().equals(name))
+                        if (reference.getIdentifier().getName().equals(name) && GlslScopes.global(reference))
                             reference.getIdentifier().setName(mutable);
                     }
                     library.appendComponent(new RawSource("mutable DH colour " + name, type + " " + mutable + ";"));
@@ -210,13 +209,13 @@ public final class FarStaticDhShaders {
         });
         String patchedFragment = fragment.transform(
                 GuestShaders.shiftBufferBindings(FarDhShaders.fragment(fragmentSource)));
-        return new Stages(patchedVertex, patchedFragment, maps[0]);
-    }
-
-    private static void minimumVersion(TranslationUnit tree) {
-        if (tree.getVersionStatement().version.compareTo(Version.fromNumber(430)) < 0) {
-            tree.getVersionStatement().version = Version.fromNumber(430);
+        if (Compilation.DUMP_SHADER_SOURCE) {
+            GuestPipelines.dump("flywheel:iris/dh_static_input",
+                    new GuestShaders.Stages(vertexSource, null, null, null, fragmentSource));
+            GuestPipelines.dump("flywheel:iris/dh_static",
+                    new GuestShaders.Stages(patchedVertex, null, null, null, patchedFragment));
         }
+        return new Stages(patchedVertex, patchedFragment, maps[0]);
     }
 
     private static boolean references(ASTNode node, Set<String> names) {

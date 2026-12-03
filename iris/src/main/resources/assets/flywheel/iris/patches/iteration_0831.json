@@ -39,6 +39,7 @@
   "properties": "blend.clrwl_gbuffers_additive = ONE ONE ONE ONE\nblend.clrwl_gbuffers_unlit_translucent = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ONE_MINUS_SRC_ALPHA\n",
   "deferredTranslucent": true,
   "patches": [
+    "iteration_0831_water_velocity.patch",
     "iteration_contract.patch",
     "iteration_0831_targets.patch",
     "iteration_light.patch"

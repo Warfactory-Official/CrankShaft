@@ -57,10 +57,8 @@ final class FarVoxyMaterials {
         for (var reference : root.nodeIndex.getStream(ReferenceExpression.class).toList()) {
             String name = reference.getIdentifier().getName();
             var function = reference.getAncestor(FunctionDefinition.class);
-            if (!materialSamplers.contains(name) || !reachable.contains(function)
-                    || function.getFunctionPrototype().getParameters().stream()
-                               .anyMatch(parameter -> parameter.getName() != null && parameter.getName().getName()
-                                                                                              .equals(name))) continue;
+            if (!materialSamplers.contains(name) || !reachable.contains(function) || !GlslScopes.global(reference))
+                continue;
             reference.replaceByAndDelete(parser.parseExpression(root,
                     "_flw_farMaterialSampler(" + CHANNELS.get(name) + "u)"));
             sampled = true;

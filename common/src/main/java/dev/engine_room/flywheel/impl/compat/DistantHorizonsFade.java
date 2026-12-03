@@ -7,8 +7,9 @@ import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhAp
 import com.seibel.distanthorizons.api.objects.math.DhApiMat4f;
 import org.joml.Matrix4f;
 
-// TODO: DH API 7.3.0 setRenderDefinitionOverrideAsync + IDhApiVanillaFadeRenderer replace the Dh*FadeMixin hooks
-// once a DH release ships it.
+// TODO: DH API 7.3.0 setRenderDefinitionOverrideAsync + IDhApiVanillaFadeRenderer would replace only the HEAD hooks of
+// the Dh*FadeMixin set once a DH release ships it; the depth-source swap stays a mixin unless the fade pass is
+// reimplemented.
 public final class DistantHorizonsFade {
     private static final float[] VALUES = new float[16];
 

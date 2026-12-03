@@ -8,6 +8,7 @@ import dev.engine_room.vanillin.visuals.LivingEntityVisual.OverlayKind;
 import net.minecraft.client.model.geom.ModelLayerLocation;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.LightCoordsUtil;
+import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.jspecify.annotations.Nullable;
 
@@ -17,12 +18,13 @@ import java.util.Map;
 
 final class InstancedOverlayLayer {
     // Stacked coplanar overlays need distinct depths (instanced draws can't see vanilla's submit order): overlay
-    // i's bones inflate by 1 + i*0.1% about their own pivots -- a root-scale would shift geometry off-origin.
-    private static final float INFLATE_STEP = 0.001F;
+    // i grows by i * GROWTH_STEP model px on every bone face (LayerInflation).
+    private static final float GROWTH_STEP = 0.0005F;
 
     private final InstancerProvider provider;
     private final Map<String, Integer> boneIndex;
     private final Draw[] draws;
+    private final Matrix3f rotation = new Matrix3f();
 
     InstancedOverlayLayer(InstancerProvider provider, Map<String, Integer> boneIndex,
                           List<LivingEntityVisual.Overlay> overlays) {
@@ -32,7 +34,7 @@ final class InstancedOverlayLayer {
         for (int i = 0; i < overlays.size(); i++) {
             LivingEntityVisual.Overlay overlay = overlays.get(i);
             Draw draw = new Draw(overlay.layer(), overlay.emissive(), overlay.dynamicKind(), overlay.scrollU(),
-                    overlay.scrollV());
+                    overlay.scrollV(), LayerInflation.of(overlay.layer(), GROWTH_STEP * i));
             if (overlay.textureResolver() == null) {
                 build(draw, InstanceTree.create(provider, LivingEntityVisual.overlayTree(overlay.layer(),
                                 overlay.material()),
@@ -49,8 +51,8 @@ final class InstancedOverlayLayer {
         }
     }
 
-    private static void pose(Draw draw, float inflate, float ageInTicks, float[] transforms, Matrix4f root, int light,
-                             int overlayCoords, int color) {
+    private void pose(Draw draw, float ageInTicks, float[] transforms, Matrix4f root, int light, int overlayCoords,
+                      int color) {
         InstanceTree[] nodes = draw.nodes;
         int[] map = draw.nodeToBody;
         for (int i = 0; i < nodes.length; i++) {
@@ -58,12 +60,7 @@ final class InstancedOverlayLayer {
             if (bi < 0) {
                 continue;
             }
-            InstanceTree node = nodes[i];
-            int b = bi * 9;
-            node.pos(transforms[b], transforms[b + 1], transforms[b + 2]);
-            node.rotation(transforms[b + 3], transforms[b + 4], transforms[b + 5]);
-            float f = i == 0 ? 1.0F : inflate;
-            node.scale(transforms[b + 6] * f, transforms[b + 7] * f, transforms[b + 8] * f);
+            draw.inflation.pose(nodes[i], i, transforms, bi * 9, rotation);
         }
         draw.tree.updateInstances(root);
         int drawLight = draw.emissive ? LightCoordsUtil.FULL_BRIGHT : light;
@@ -111,8 +108,7 @@ final class InstancedOverlayLayer {
                 continue;
             }
             setShown(draw, true);
-            pose(draw, 1.0F + INFLATE_STEP * i, ageInTicks, transforms, root, light, overlayCoords,
-                    colors == null ? -1 : colors[i]);
+            pose(draw, ageInTicks, transforms, root, light, overlayCoords, colors == null ? -1 : colors[i]);
         }
     }
 
@@ -147,6 +143,11 @@ final class InstancedOverlayLayer {
         int[] map = new int[nodeList.size()];
         for (int j = 0; j < map.length; j++) {
             map[j] = boneIndex.getOrDefault(nameList.get(j), -1);
+            // Bones the body lacks keep their initial pose: grow them once.
+            if (map[j] < 0) {
+                InstanceTree node = nodeList.get(j);
+                draw.inflation.pose(node, j, node.initialPose(), rotation);
+            }
         }
         draw.tree = tree;
         draw.nodes = nodeList.toArray(new InstanceTree[0]);
@@ -161,6 +162,7 @@ final class InstancedOverlayLayer {
         final OverlayKind dynamicKind;
         final float scrollU;
         final float scrollV;
+        final LayerInflation inflation;
         @Nullable
         InstanceTree tree;
         InstanceTree[] nodes = new InstanceTree[0];
@@ -170,12 +172,13 @@ final class InstancedOverlayLayer {
         boolean shown;
 
         Draw(ModelLayerLocation layer, boolean emissive, @Nullable OverlayKind dynamicKind, float scrollU,
-             float scrollV) {
+             float scrollV, LayerInflation inflation) {
             this.layer = layer;
             this.emissive = emissive;
             this.dynamicKind = dynamicKind;
             this.scrollU = scrollU;
             this.scrollV = scrollV;
+            this.inflation = inflation;
         }
     }
 }

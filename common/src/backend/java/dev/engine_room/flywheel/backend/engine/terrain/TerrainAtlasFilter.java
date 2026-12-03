@@ -3,6 +3,7 @@ package dev.engine_room.flywheel.backend.engine.terrain;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import dev.engine_room.flywheel.backend.SodiumClassLoadCheck;
+import dev.engine_room.flywheel.lib.util.ShadersModHelper;
 import net.caffeinemc.mods.sodium.client.SodiumClientMod;
 import net.minecraft.client.Minecraft;
 
@@ -15,8 +16,9 @@ public final class TerrainAtlasFilter {
     private TerrainAtlasFilter() {
     }
 
+    // Under a shader pack Iris samples Sodium's terrain NEAREST (see sampler()); guest terrain matches it.
     public static boolean linear() {
-        return !GuestTerrainGate.ownsTerrain() && SodiumClassLoadCheck.PRESENT
+        return SodiumClassLoadCheck.PRESENT && !ShadersModHelper.isShaderPackInUse()
                 && SodiumClientMod.options().quality.pixelFilteringMode == FilterMode.LINEAR;
     }
 

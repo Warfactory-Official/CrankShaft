@@ -18,6 +18,7 @@
 layout(local_size_x = 32) in;
 layout(triangles, max_vertices = 64, max_primitives = 32) out;
 
+#include "flywheel:internal/terrain_fog.glsl"
 #include "meshlet:terrain/gl/scene.glsl"
 #include "meshlet:terrain/gl/task_payload.glsl"
 #include "meshlet:terrain/gl/vertex_format/sodium_vertex_format.glsl"
@@ -142,9 +143,11 @@ void main() {
         // Arena base pointer resolved + forwarded by the task (flatten of the per-workgroup binding-12 load).
         restrict Vertex *geoBase = payload.geoBase;
 #ifdef _FLW_TERRAIN_OVERLAY
-        uint receiver=0u;
         restrict uint *receivers=terrainReceivers[slot];
-        if(uint64_t(receivers)!=uint64_t(0) && quadVertexBase<receivers[0])receiver=receivers[quadVertexBase+1u];
+        // Every lane loads in range: a false bound test does not stop the load.
+        bool stored=quadVertexBase<receivers[0];
+        uint receiver=receivers[stored?quadVertexBase+1u:0u];
+        receiver=stored?receiver:0u;
 #endif
 
         // The 2 quad corners this lane owns: even (tri0) -> 0,1 ; odd (tri1) -> 2,3. A ternary select (not a local
@@ -167,12 +170,12 @@ void main() {
             // ref + gl_BaryCoordNV. The ref is the same for all 4 corners (whole quad), so flat provoking is exact.
             // Fog distances stay per-vertex (small) to avoid a fragment-side MVP-inverse position reconstruction.
             v_out[outIdx].quadRef = uvec2(slot, quadVertexBase);
-            v_out[outIdx].fog = vec2(length(worldPos), max(length(worldPos.xz), abs(worldPos.y)));
+            v_out[outIdx].fog = vec2(length(worldPos), flw_terrainRenderFogDistance(worldPos));
 #else
             v_out[outIdx].uvLight = vec4(decodeVertexUV(vert), decodeLightUV(vert));
             v_out[outIdx].colour = decodeVertexColour(vert).rgb;
             // worldPos is camera-relative (== terrain_solid.vsh's `pos`): fog distances are pure geometry.
-            v_out[outIdx].fog = vec2(length(worldPos), max(length(worldPos.xz), abs(worldPos.y)));
+            v_out[outIdx].fog = vec2(length(worldPos), flw_terrainRenderFogDistance(worldPos));
 #endif
             if (clip.w <= 0.0) {
                 behindLocal = true; // near-plane straddle -> projection unreliable, never cull
@@ -190,7 +193,9 @@ void main() {
     // -- helps low-end primitive throughput where sub-pixel quads pile up; a no-op on fast GPUs.
     vec2 smin = min(sminLocal, subgroupShuffleXor(sminLocal, 1u));
     vec2 smax = max(smaxLocal, subgroupShuffleXor(smaxLocal, 1u));
-    bool behind = behindLocal || subgroupShuffleXor(behindLocal ? 1.0 : 0.0, 1u) != 0.0;
+    // Every lane runs the shuffle: `||` would skip it on lanes whose left side holds.
+    bool partnerBehind = subgroupShuffleXor(behindLocal ? 1.0 : 0.0, 1u) != 0.0;
+    bool behind = behindLocal || partnerBehind;
     const float bias = 0.01;
     bool quadCull = !behind && screenSize.x > 0.0
             && all(equal(round(smin - bias), round(smax + bias)));

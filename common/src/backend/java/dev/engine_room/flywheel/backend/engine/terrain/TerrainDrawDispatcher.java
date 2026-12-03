@@ -73,7 +73,6 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Optional;
 import java.util.OptionalDouble;
-import java.util.function.ObjIntConsumer;
 
 public final class TerrainDrawDispatcher implements TerrainDispatcher {
     static final int MAX_COMMANDS_PER_REGION = ModelQuadFacing.COUNT * RenderRegion.REGION_SIZE;
@@ -120,7 +119,7 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
     private static final int LIVE_MASK_WORDS_PER_SLOT = REGION_SIZE / Integer.SIZE;
     private static final int COMMAND_REGION_CAP = 256;
     @Nullable
-    private static ObjIntConsumer<TerrainDrawDispatcher> meshDrawStrategy;
+    private static TerrainMeshDrawStrategy meshDrawStrategy;
     @Nullable
     private static TerrainTranslucentMeshDrawStrategy translucentMeshDrawStrategy;
     private static boolean terrainUnsupportedLogged = false;
@@ -222,7 +221,7 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
                                 GpuSampler clampLinear) {
             if (translucentGpuDriven) {
                 if (GuestTerrainGate.meshActive) {
-                    meshDrawStrategy.accept(TerrainDrawDispatcher.this, 2 + pass);
+                    meshDrawStrategy.draw(TerrainDrawDispatcher.this, 2 + pass);
                 } else {
                     replayTranslucentGuestOit(producer, lightmapView, clampLinear);
                 }
@@ -294,15 +293,36 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
         }
     }
 
-    public static void setMeshDrawStrategy(@Nullable ObjIntConsumer<TerrainDrawDispatcher> strategy) {
-        meshDrawStrategy = strategy;
+    /**
+     * The main level's native mesh engine installs its strategies at construction, replacing any installed ones.
+     * Render thread.
+     */
+    public static void installMeshDrawStrategies(TerrainMeshDrawStrategy opaque,
+                                                 TerrainTranslucentMeshDrawStrategy translucent) {
+        meshDrawStrategy = opaque;
+        translucentMeshDrawStrategy = translucent;
+        GuestTerrainGate.meshActive = false;
     }
 
     /**
-     * Mesh-tier init registration; {@code null} clears strategy.
+     * The main level's shader-pack mesh guest installs its strategy at construction, replacing any installed ones; it
+     * draws the translucent producer passes too. Render thread.
      */
-    public static void setTranslucentMeshDrawStrategy(@Nullable TerrainTranslucentMeshDrawStrategy strategy) {
-        translucentMeshDrawStrategy = strategy;
+    public static void installGuestMeshDrawStrategy(TerrainMeshDrawStrategy strategy) {
+        meshDrawStrategy = strategy;
+        translucentMeshDrawStrategy = null;
+        GuestTerrainGate.meshActive = true;
+    }
+
+    /**
+     * Engine deletion: uninstalls the strategies {@code opaque} was installed with unless a later engine replaced
+     * them. Render thread.
+     */
+    public static void releaseMeshDrawStrategies(TerrainMeshDrawStrategy opaque) {
+        if (meshDrawStrategy != opaque) return;
+        meshDrawStrategy = null;
+        translucentMeshDrawStrategy = null;
+        GuestTerrainGate.meshActive = false;
     }
 
     public static boolean isSupported() {
@@ -516,7 +536,7 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
         GpuTextureView lightmapView = mc.gameRenderer.lightmap();
 
         hizCarried = TerrainDebug.HIZ_ENABLED && carried;
-        ObjIntConsumer<TerrainDrawDispatcher> strategy = meshDrawStrategy;
+        TerrainMeshDrawStrategy strategy = meshDrawStrategy;
         GlCompat.pushDebugGroup("flywheel:gl/terrain/opaque");
         int guestFlags = guest ? PHASE_NATIVE_LIST | (GuestTerrainGate.meshActive ? PHASE_TASK_REPLAY : 0)
                 | (SodiumClientMod.options().performance.useBlockFaceCulling
@@ -832,7 +852,7 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
         }
     }
 
-    private void drawOpaque(@Nullable ObjIntConsumer<TerrainDrawDispatcher> strategy, ChunkRenderMatrices matrices,
+    private void drawOpaque(@Nullable TerrainMeshDrawStrategy strategy, ChunkRenderMatrices matrices,
                             GpuTextureView colorView, GpuTextureView depthView, GpuTextureView atlasView,
                             GpuTextureView lightmapView, OpaqueTerrainBatch opaque, int phase) {
         if (strategy == null) {
@@ -843,14 +863,14 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
         drawMeshStrategy(strategy, opaque);
     }
 
-    private void drawMeshStrategy(ObjIntConsumer<TerrainDrawDispatcher> strategy, OpaqueTerrainBatch opaque) {
+    private void drawMeshStrategy(TerrainMeshDrawStrategy strategy, OpaqueTerrainBatch opaque) {
         if (opaque.solid.count > 0) {
             boundBatch = opaque.solid;
-            strategy.accept(this, PASS_SOLID);
+            strategy.draw(this, PASS_SOLID);
         }
         if (opaque.cutout.count > 0) {
             boundBatch = opaque.cutout;
-            strategy.accept(this, PASS_CUTOUT);
+            strategy.draw(this, PASS_CUTOUT);
         }
         boundBatch = null;
     }
@@ -1414,14 +1434,6 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
     private void replayTranslucentOitInsert(RenderPass pass, OitInsertMode mode, GpuTextureView lightmapView,
                                             GpuSampler clampLinear) {
         if (translucentRegionBatch.count == 0 || translucentRegionBatch.maxIndexCount <= 0) {
-            return;
-        }
-        TerrainTranslucentMeshDrawStrategy strategy = translucentMeshDrawStrategy;
-        if (translucentMesh) {
-            strategy.drawInsert(this, pass, mode, false, lightmapView, clampLinear);
-            if (registry.hasActiveFades()) {
-                strategy.drawInsert(this, pass, mode, true, lightmapView, clampLinear);
-            }
             return;
         }
         sharedIndexBuffer.ensureCapacity(translucentRegionBatch.maxIndexCount);

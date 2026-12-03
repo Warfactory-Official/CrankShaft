@@ -26,7 +26,7 @@ import java.util.function.Consumer;
  */
 final class FarLayers implements AutoCloseable {
     static final int NODE_BYTES = 112;
-    static final int SURFACE_BYTES = 32;
+    static final int SURFACE_BYTES = 48;
     static final int SCRATCH_SIZE = 1024;
     static final int STATUS_BYTES = 96;
     static final int BAKE_HALO = FarAtlas.ALIGN;
@@ -336,7 +336,8 @@ final class FarLayers implements AutoCloseable {
             heads.ensure((long) (headOffset(FarAtlas.LEVELS - 1) + 4096) * 4);
             nodes.ensure((long) capacity * NODE_BYTES, GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
             status.ensure(STATUS_BYTES);
-            source.ensure(Math.max((long) sourceCount * SURFACE_BYTES, 32), GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
+            source.ensure(Math.max((long) sourceCount * SURFACE_BYTES, SURFACE_BYTES),
+                    GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
             corners.ensure(Math.max((long) sourceCount * 32, 32), GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
             GL45C.glClearNamedBufferData(corners.handle(), GL30C.GL_R32UI, GL30C.GL_RED_INTEGER,
                     GL11C.GL_UNSIGNED_INT, new int[]{0});

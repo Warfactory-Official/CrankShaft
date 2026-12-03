@@ -120,11 +120,17 @@ final class NativeOitProducers {
         compilation.define("main", "_flw_nativeMain");
         if (localRead) compilation.define("_FLW_OIT_LOCAL_READ");
         if (variant.insert != null) {
-            RenderPassShaders.mlabProducerDefines(compilation, variant.insert);
+            if (variant.emission) {
+                RenderPassShaders.mlabEmissionDefines(compilation, variant.insert);
+                // The native fragColor carries the emission.
+                compilation.define("_FLW_OIT_OUTPUTS_EXTERNAL");
+            } else {
+                RenderPassShaders.mlabProducerDefines(compilation, variant.insert);
+            }
             ShaderAssembly.appendComponents(compilation, List.of(FlwPrograms.SOURCES.get(RenderPassShaders.MLAB)));
         } else {
             compilation.define(variant.mode.define);
-            if (variant == Variant.EMISSION) compilation.define("_FLW_OIT_EMISSION");
+            if (variant.emission) compilation.define("_FLW_OIT_EMISSION");
             if (coefficientArray) compilation.define("_FLW_COEFF_ARRAY");
             ShaderAssembly.appendComponents(compilation, List.of(FlwPrograms.SOURCES.get(WAVELET)));
             if (variant.mode != OitMode.EVALUATE) {
@@ -145,26 +151,32 @@ final class NativeOitProducers {
     }
 
     /**
-     * {@code mode}: engine stage, {@code OFF} for insert; {@code nativeStage}: required native producer stage.
+     * {@code mode}: engine stage, {@code OFF} for insert; {@code nativeStage}: required native producer stage;
+     * {@code emission}: the additive emission replay, whose other producers discard.
      */
     enum Variant {
-        ORIGINAL(OitMode.OFF, null, null),
-        DEPTH(OitMode.DEPTH_RANGE, OitMode.DEPTH_RANGE, null),
-        COEFFICIENTS(OitMode.GENERATE_COEFFICIENTS, OitMode.GENERATE_COEFFICIENTS, null),
-        ACCUMULATE(OitMode.EVALUATE, OitMode.EVALUATE, null),
-        EMISSION(OitMode.EVALUATE, OitMode.EVALUATE, null),
-        KBUFFER(OitMode.OFF, OitMode.EVALUATE, OitInsertMode.KBUFFER),
-        MLAB(OitMode.OFF, OitMode.EVALUATE, OitInsertMode.MLAB),
-        ABUFFER(OitMode.OFF, OitMode.EVALUATE, OitInsertMode.ABUFFER);
+        ORIGINAL(OitMode.OFF, null, null, false),
+        DEPTH(OitMode.DEPTH_RANGE, OitMode.DEPTH_RANGE, null, false),
+        COEFFICIENTS(OitMode.GENERATE_COEFFICIENTS, OitMode.GENERATE_COEFFICIENTS, null, false),
+        ACCUMULATE(OitMode.EVALUATE, OitMode.EVALUATE, null, false),
+        EMISSION(OitMode.EVALUATE, OitMode.EVALUATE, null, true),
+        KBUFFER(OitMode.OFF, OitMode.EVALUATE, OitInsertMode.KBUFFER, false),
+        MLAB(OitMode.OFF, OitMode.EVALUATE, OitInsertMode.MLAB, false),
+        ABUFFER(OitMode.OFF, OitMode.EVALUATE, OitInsertMode.ABUFFER, false),
+        KBUFFER_EMISSION(OitMode.OFF, OitMode.EVALUATE, OitInsertMode.KBUFFER, true),
+        MLAB_EMISSION(OitMode.OFF, OitMode.EVALUATE, OitInsertMode.MLAB, true),
+        ABUFFER_EMISSION(OitMode.OFF, OitMode.EVALUATE, OitInsertMode.ABUFFER, true);
 
         final OitMode mode;
         final @Nullable OitMode nativeStage;
         final @Nullable OitInsertMode insert;
+        final boolean emission;
 
-        Variant(OitMode mode, @Nullable OitMode nativeStage, @Nullable OitInsertMode insert) {
+        Variant(OitMode mode, @Nullable OitMode nativeStage, @Nullable OitInsertMode insert, boolean emission) {
             this.mode = mode;
             this.nativeStage = nativeStage;
             this.insert = insert;
+            this.emission = emission;
         }
 
         static Variant wavelet(OitMode mode, boolean emission) {
@@ -179,11 +191,11 @@ final class NativeOitProducers {
             };
         }
 
-        static Variant insert(OitInsertMode mode) {
+        static Variant insert(OitInsertMode mode, boolean emission) {
             return switch (mode) {
-                case KBUFFER -> KBUFFER;
-                case MLAB -> MLAB;
-                case ABUFFER -> ABUFFER;
+                case KBUFFER -> emission ? KBUFFER_EMISSION : KBUFFER;
+                case MLAB -> emission ? MLAB_EMISSION : MLAB;
+                case ABUFFER -> emission ? ABUFFER_EMISSION : ABUFFER;
             };
         }
 

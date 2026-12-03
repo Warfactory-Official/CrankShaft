@@ -31,9 +31,8 @@ final class VkMeshUtil {
 
     static void writeReceiverAddrTable(long ptr, VisibleRegionBatch batch, int n) {
         for (int slot = 0; slot < n; slot++) {
-            var receivers = TerrainReceiverBuffers.find(batch.geometryBuffers[slot]);
-            long address = receivers == null ? 0L : deviceAddress(((VulkanGpuBuffer) receivers).vkBuffer());
-            MemoryUtil.memPutLong(ptr + (long) slot * GEO_ENTRY_BYTES, address);
+            var receivers = (VulkanGpuBuffer) TerrainReceiverBuffers.find(batch.geometryBuffers[slot]);
+            MemoryUtil.memPutLong(ptr + (long) slot * GEO_ENTRY_BYTES, deviceAddress(receivers.vkBuffer()));
         }
     }
 

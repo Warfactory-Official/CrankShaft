@@ -12,6 +12,7 @@ import dev.engine_room.flywheel.backend.engine.BerFamily;
 import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainFog;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainVertexFormat;
 import dev.engine_room.flywheel.backend.engine.uniform.DebugMode;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
@@ -202,10 +203,14 @@ public final class RenderPassShaders {
         ctx.define(mode.define);
     }
 
-    private static void mlabEmissionDefines(Compilation ctx, OitInsertMode mode) {
+    /**
+     * {@code ORDER_INDEPENDENT_ADDITIVE} after the inserts: reads the finished samples, writes their attenuated colour.
+     */
+    public static void mlabEmissionDefines(Compilation ctx, OitInsertMode mode) {
         ctx.define("_FLW_OIT_INSERT");
         ctx.define("_FLW_MLAB_EMISSION");
         ctx.define(mode.define);
+        mlabLayerDefines(ctx);
     }
 
     /**
@@ -217,6 +222,14 @@ public final class RenderPassShaders {
         if (mode == OitInsertMode.ABUFFER) {
             ctx.define("_FLW_MLAB_WINDOW", "16u");
         }
+        mlabLayerDefines(ctx);
+    }
+
+    private static void mlabLayerDefines(Compilation ctx) {
+        // 26.2: Fabulous layers; Improved Transparency replays its producers into the inserts instead.
+        #if MC < 26.3
+        ctx.define("_FLW_MLAB_LAYERS");
+        #endif
     }
 
     private static void coefficientDefines(Compilation ctx) {
@@ -766,6 +779,7 @@ public final class RenderPassShaders {
                         ctx.define("_FLW_TRANSLUCENT_FADE");
                     }
                     TerrainVertexFormat.appendDefines(ctx);
+                    TerrainFog.appendDefines(ctx);
                     extra.accept(ctx);
                     terrainOverlayDefines(ctx, overlays, true);
                 }, terrainVertexRoots(CHUNK_OIT_SODIUM_VERTEX, overlays));

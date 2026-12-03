@@ -4,32 +4,19 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import dev.engine_room.flywheel.api.instance.InstanceType;
-import dev.engine_room.flywheel.backend.compile.FlwPrograms;
-import dev.engine_room.flywheel.backend.compile.NativeShaderPreprocessor;
-import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
-import dev.engine_room.flywheel.backend.compile.component.InstanceStructComponent;
-import dev.engine_room.flywheel.backend.compile.component.SsboInstanceComponent;
 import dev.engine_room.flywheel.backend.engine.BindlessSlots;
 import dev.engine_room.flywheel.backend.engine.MaterialEncoder;
 import dev.engine_room.flywheel.backend.engine.embed.EmbeddedEnvironment;
 import dev.engine_room.flywheel.backend.engine.instancing.InstancedDraw;
-import dev.engine_room.flywheel.backend.glsl.SourceComponent;
 import dev.engine_room.flywheel.iris.compile.ExperimentalBindless;
+import dev.engine_room.flywheel.iris.compile.ExperimentalPipelines;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
 import net.irisshaders.iris.Iris;
-import net.irisshaders.iris.backend.ComputePipeline;
-import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
-import net.irisshaders.iris.pipeline.transform.PatchShaderType;
-import net.irisshaders.iris.pipeline.transform.TransformPatcher;
-import net.irisshaders.iris.pipeline.transform.vulkan.VulkanShaderPatcher;
-import net.irisshaders.iris.samplers.ProgramResources;
-import net.irisshaders.iris.uniforms.buffer.BufferUniformHolder;
 import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.joml.Vector3i;
 import org.joml.Vector4f;
-import org.lwjgl.util.shaderc.Shaderc;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -48,7 +35,12 @@ final class ExperimentalCulling implements AutoCloseable {
     static final int COMMAND_BYTES = 48;
     private static final int MODEL_BYTES = 112;
     private static final int ORDER_BYTES = 32;
-    private final Map<InstanceType<?>, Program> programs = new HashMap<>();
+    private static final Identifier CULL = ResourceUtil.rl("iris/guest_cull.comp");
+    private static final Identifier RESET = ResourceUtil.rl("iris/guest_reset.comp");
+    private static final Identifier ORDER = ResourceUtil.rl("iris/guest_order.comp");
+    private static final Set<String> STORAGE = Set.of("InstanceBuffer", "_FlwVisibleInstances", "_FlwGuestCommands",
+            "_FlwGuestModels", "_FlwGuestDrawIndices", "_FlwGuestOrderWords", "_FlwGuestOrders");
+    private final Map<InstanceType<?>, Batch> batches = new HashMap<>();
     private final Map<ExperimentalInstancer<?>, Data> data = new HashMap<>();
     private final List<ExperimentalInstancer<?>> ordered = new ArrayList<>();
     private final ByteBuffer parameters = ByteBuffer.allocateDirect(96).order(ByteOrder.nativeOrder());
@@ -59,13 +51,22 @@ final class ExperimentalCulling implements AutoCloseable {
     private GpuBuffer drawIndices;
     private GpuBuffer orders;
     private GpuBuffer orderWords;
-    private Program order;
+    private final Map<String, List<GpuBufferSlice>> orderBuffers = new HashMap<>();
     private ByteBuffer drawIndexData = ByteBuffer.allocateDirect(256).order(ByteOrder.nativeOrder());
     private final Map<InstancedDraw, Integer> commandIndices = new IdentityHashMap<>();
     private final Matrix4f matrix = new Matrix4f();
     private final Vector4f plane = new Vector4f();
-    private Program reset;
+    private final Map<String, List<GpuBufferSlice>> resetBuffers = new HashMap<>();
     private int drawCount;
+
+    /**
+     * Warm-up: every type's visibility kernel, the command reset and the ordered compaction.
+     */
+    static void warm(Collection<InstanceType<?>> types) {
+        for (var type : types) ExperimentalPipelines.compute(CULL, type, STORAGE);
+        ExperimentalPipelines.compute(RESET, null, STORAGE);
+        ExperimentalPipelines.compute(ORDER, null, STORAGE);
+    }
 
     private static GpuBuffer grow(GpuBuffer old, long bytes, String name) {
         if (old != null && old.size() >= bytes) return old;
@@ -75,15 +76,15 @@ final class ExperimentalCulling implements AutoCloseable {
     }
 
     void prepare(Collection<ExperimentalInstancer<?>> instancers, List<InstancedDraw> draws, boolean changed) {
-        programs.values().forEach(program -> program.models.clear());
+        batches.values().forEach(batch -> batch.models.clear());
         ordered.clear();
         int instanceCount = 0;
         int modelDrawCount = 0;
         int orderWordCount = 0;
         for (var instancer : instancers) {
             if (instancer.draws().isEmpty()) continue;
-            Program program = programs.computeIfAbsent(instancer.type, Program::new);
-            program.models.add(instancer);
+            Batch batch = batches.computeIfAbsent(instancer.type, Batch::new);
+            batch.models.add(instancer);
             Data model = data.computeIfAbsent(instancer, _ -> new Data());
             model.visibleBase = instanceCount;
             // A map resize can reorder surviving instancers without changing the draw list.
@@ -151,36 +152,36 @@ final class ExperimentalCulling implements AutoCloseable {
                 for (var draw : instancer.draws()) drawIndexData.putInt(commandIndices.get(draw));
             encoder.writeToBuffer(drawIndices.slice(0, drawIndexData.position()), drawIndexData.flip());
         }
-        for (var program : programs.values()) {
-            if (program.models.isEmpty()) continue;
-            int bytes = Math.multiplyExact(program.models.size(), MODEL_BYTES);
-            program.modelBuffer = grow(program.modelBuffer, bytes, "flywheel guest culling models");
-            if (program.modelData.capacity() < bytes)
-                program.modelData = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder());
-            program.modelData.clear();
-            program.maxInstances = 0;
-            for (var instancer : program.models) {
+        for (var batch : batches.values()) {
+            if (batch.models.isEmpty()) continue;
+            int bytes = Math.multiplyExact(batch.models.size(), MODEL_BYTES);
+            batch.modelBuffer = grow(batch.modelBuffer, bytes, "flywheel guest culling models");
+            if (batch.modelData.capacity() < bytes)
+                batch.modelData = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder());
+            batch.modelData.clear();
+            batch.maxInstances = 0;
+            for (var instancer : batch.models) {
                 Data model = data.get(instancer);
                 if (instancer.environment instanceof EmbeddedEnvironment embedded) matrix.set(embedded.pose());
                 else matrix.identity();
-                int start = program.modelData.position();
-                matrix.get(start, program.modelData);
-                program.modelData.position(start + 64);
-                program.modelData.putFloat(instancer.bounds.x()).putFloat(instancer.bounds.y())
-                                 .putFloat(instancer.bounds.z()).putFloat(instancer.bounds.w());
-                program.modelData.putInt(instancer.baseWord()).putInt(model.visibleBase).putInt(model.commandBase)
-                                 .putInt(instancer.strideWords());
-                program.modelData.putInt(instancer.instanceCount()).putInt(instancer.draws().size())
-                                 .putInt(instancer.ordered ? 1 : 0).putInt(model.orderWord);
-                program.maxInstances = Math.max(program.maxInstances, instancer.instanceCount());
+                int start = batch.modelData.position();
+                matrix.get(start, batch.modelData);
+                batch.modelData.position(start + 64);
+                batch.modelData.putFloat(instancer.bounds.x()).putFloat(instancer.bounds.y())
+                               .putFloat(instancer.bounds.z()).putFloat(instancer.bounds.w());
+                batch.modelData.putInt(instancer.baseWord()).putInt(model.visibleBase).putInt(model.commandBase)
+                               .putInt(instancer.strideWords());
+                batch.modelData.putInt(instancer.instanceCount()).putInt(instancer.draws().size())
+                               .putInt(instancer.ordered ? 1 : 0).putInt(model.orderWord);
+                batch.maxInstances = Math.max(batch.maxInstances, instancer.instanceCount());
             }
-            encoder.writeToBuffer(program.modelBuffer.slice(0, bytes), program.modelData.flip());
-            program.buffers.put("InstanceBuffer", List.of(program.models.getFirst().instanceTexels().slice()));
-            program.buffers.put("_FlwVisibleInstances", List.of(visible.slice()));
-            program.buffers.put("_FlwGuestCommands", List.of(commands.slice()));
-            program.buffers.put("_FlwGuestModels", List.of(program.modelBuffer.slice()));
-            program.buffers.put("_FlwGuestDrawIndices", List.of(drawIndices.slice()));
-            program.buffers.put("_FlwGuestOrderWords", List.of(orderWords.slice()));
+            encoder.writeToBuffer(batch.modelBuffer.slice(0, bytes), batch.modelData.flip());
+            batch.buffers.put("InstanceBuffer", List.of(batch.models.getFirst().instanceTexels().slice()));
+            batch.buffers.put("_FlwVisibleInstances", List.of(visible.slice()));
+            batch.buffers.put("_FlwGuestCommands", List.of(commands.slice()));
+            batch.buffers.put("_FlwGuestModels", List.of(batch.modelBuffer.slice()));
+            batch.buffers.put("_FlwGuestDrawIndices", List.of(drawIndices.slice()));
+            batch.buffers.put("_FlwGuestOrderWords", List.of(orderWords.slice()));
         }
         if (ordered.isEmpty()) return;
         int orderBytes = Math.multiplyExact(ordered.size(), ORDER_BYTES);
@@ -196,12 +197,11 @@ final class ExperimentalCulling implements AutoCloseable {
                      .putInt(0);
         }
         encoder.writeToBuffer(orders.slice(0, orderBytes), orderData.flip());
-        if (order == null) order = new Program(ResourceUtil.rl("iris/guest_order.comp"));
-        order.buffers.put("_FlwGuestOrders", List.of(orders.slice()));
-        order.buffers.put("_FlwGuestOrderWords", List.of(orderWords.slice()));
-        order.buffers.put("_FlwVisibleInstances", List.of(visible.slice()));
-        order.buffers.put("_FlwGuestCommands", List.of(commands.slice()));
-        order.buffers.put("_FlwGuestDrawIndices", List.of(drawIndices.slice()));
+        orderBuffers.put("_FlwGuestOrders", List.of(orders.slice()));
+        orderBuffers.put("_FlwGuestOrderWords", List.of(orderWords.slice()));
+        orderBuffers.put("_FlwVisibleInstances", List.of(visible.slice()));
+        orderBuffers.put("_FlwGuestCommands", List.of(commands.slice()));
+        orderBuffers.put("_FlwGuestDrawIndices", List.of(drawIndices.slice()));
     }
 
     private boolean updateCommand(int offset, int value) {
@@ -212,9 +212,9 @@ final class ExperimentalCulling implements AutoCloseable {
 
     void cull(Matrix4fc viewProjection) {
         if (drawCount == 0) return;
-        if (reset == null) reset = new Program(ResourceUtil.rl("iris/guest_reset.comp"));
-        reset.buffers.put("_FlwGuestCommands", List.of(commands.slice(0, (long) drawCount * COMMAND_BYTES)));
-        Iris.getRenderBackend().commands().dispatch(reset.pipeline, new Vector3i((drawCount + 63) / 64, 1, 1), null);
+        resetBuffers.put("_FlwGuestCommands", List.of(commands.slice(0, (long) drawCount * COMMAND_BYTES)));
+        ExperimentalPipelines.compute(RESET, null, STORAGE).dispatch(resetBuffers,
+                new Vector3i((drawCount + 63) / 64, 1, 1));
         parameters.clear();
         matrix.set(viewProjection);
         for (int i = 0; i < 6; i++) {
@@ -223,14 +223,15 @@ final class ExperimentalCulling implements AutoCloseable {
         }
         var params = RenderSystem.getDevice().createCommandEncoder().transientMemory().uploadGpu(parameters.flip(),
                 RenderSystem.getDevice().getDeviceInfo().limits().minUniformOffsetAlignment(), GpuBuffer.USAGE_UNIFORM);
-        for (var program : programs.values()) {
-            if (program.models.isEmpty()) continue;
-            program.buffers.put("_FlwGuestCull", List.of(params));
-            Iris.getRenderBackend().commands().dispatch(program.pipeline,
-                    new Vector3i((program.maxInstances + 63) / 64, program.models.size(), 1), null);
+        for (var batch : batches.values()) {
+            if (batch.models.isEmpty()) continue;
+            batch.buffers.put("_FlwGuestCull", List.of(params));
+            ExperimentalPipelines.compute(CULL, batch.type, STORAGE).dispatch(batch.buffers,
+                    new Vector3i((batch.maxInstances + 63) / 64, batch.models.size(), 1));
         }
         if (!ordered.isEmpty())
-            Iris.getRenderBackend().commands().dispatch(order.pipeline, new Vector3i(ordered.size(), 1, 1), null);
+            ExperimentalPipelines.compute(ORDER, null, STORAGE).dispatch(orderBuffers,
+                    new Vector3i(ordered.size(), 1, 1));
     }
 
     GpuBuffer visible() {
@@ -252,15 +253,12 @@ final class ExperimentalCulling implements AutoCloseable {
         if (drawIndices != null) Iris.getRenderBackend().retire(drawIndices::close);
         if (orders != null) Iris.getRenderBackend().retire(orders::close);
         if (orderWords != null) Iris.getRenderBackend().retire(orderWords::close);
-        if (reset != null) Iris.getRenderBackend().retire(reset.pipeline::close);
-        if (order != null) Iris.getRenderBackend().retire(order.pipeline::close);
-        for (var program : programs.values()) {
-            if (program.modelBuffer != null) Iris.getRenderBackend().retire(program.modelBuffer::close);
-            Iris.getRenderBackend().retire(program.pipeline::close);
+        for (var batch : batches.values()) {
+            if (batch.modelBuffer != null) Iris.getRenderBackend().retire(batch.modelBuffer::close);
         }
         data.clear();
         commandIndices.clear();
-        programs.clear();
+        batches.clear();
     }
 
     static final class Data {
@@ -269,42 +267,17 @@ final class ExperimentalCulling implements AutoCloseable {
         int orderWord;
     }
 
-    private static final class Program {
-        final ComputePipeline pipeline;
+    // One type's models, culled by that type's kernel.
+    private static final class Batch {
+        final InstanceType<?> type;
         final List<ExperimentalInstancer<?>> models = new ArrayList<>();
         ByteBuffer modelData = ByteBuffer.allocateDirect(MODEL_BYTES).order(ByteOrder.nativeOrder());
         final Map<String, List<GpuBufferSlice>> buffers = new HashMap<>();
         GpuBuffer modelBuffer;
         int maxInstances;
 
-        Program(InstanceType<?> type) {
-            this(List.of(new InstanceStructComponent(type),
-                    new SsboInstanceComponent(type),
-                    InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.cullShader())),
-                    FlwPrograms.SOURCES.get(ResourceUtil.rl("iris/guest_cull.comp"))));
-        }
-
-        Program(Identifier source) {
-            this(List.of(FlwPrograms.SOURCES.get(source)));
-        }
-
-        private Program(List<SourceComponent> roots) {
-            String source = ShaderAssembly.assemble(ShaderAssembly.NO_EXTRA, roots);
-            source = NativeShaderPreprocessor.preprocessKind(source, "flywheel:iris/cull",
-                    Shaderc.shaderc_compute_shader, Map.of());
-            var sources = Map.of(PatchShaderType.COMPUTE, source);
-            var layout = VulkanShaderPatcher.discover(sources).layout();
-            var parent = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
-            var uniforms = new BufferUniformHolder(layout);
-            var resources = new ProgramResources(parent.getPackSamplers(), layout);
-            resources.flywheel$externalStorage(
-                    Set.of("InstanceBuffer", "_FlwVisibleInstances", "_FlwGuestCommands", "_FlwGuestModels",
-                            "_FlwGuestDrawIndices", "_FlwGuestOrderWords", "_FlwGuestOrders"));
-            resources.setUniformBuffers(() -> buffers);
-            resources.finish();
-            var patched = TransformPatcher.patchProgram("flywheel_iris_cull", sources, resources, uniforms, null);
-            pipeline = Iris.getRenderBackend()
-                           .createComputePipeline("flywheel:iris/cull", patched, resources, uniforms);
+        Batch(InstanceType<?> type) {
+            this.type = type;
         }
     }
 }

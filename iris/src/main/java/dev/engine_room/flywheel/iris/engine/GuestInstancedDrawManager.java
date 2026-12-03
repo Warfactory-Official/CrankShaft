@@ -79,6 +79,8 @@ public class GuestInstancedDrawManager extends InstancedDrawManager implements G
         submitOpaque();
         if (GuestPipelines.deferredEmissive(pipeline)) {
             submitPass("flywheel:iris/additive_gbuffer", oitAdditiveDraws, renderModelView, this::additivePipeline);
+            FarLayerMainGuest.drawEmissive("flywheel:iris/far_layers_additive_gbuffer",
+                    FarLayerMainGuest.EmissivePass.COLOR, renderModelView, frameOrigin, frameConstantAmbientLight);
         }
     }
 
@@ -176,7 +178,8 @@ public class GuestInstancedDrawManager extends InstancedDrawManager implements G
                 }
             }
         }
-        if (!GuestPipelines.deferredEmissive(pipeline) && !GuestPipelines.emissiveLight(pipeline)) {
+        boolean emissiveDepth = !GuestPipelines.deferredEmissive(pipeline) && !GuestPipelines.emissiveLight(pipeline);
+        if (emissiveDepth) {
             for (InstancedDraw draw : oitAdditiveDraws) {
                 if (!draw.material()
                          .writeMask()
@@ -193,6 +196,10 @@ public class GuestInstancedDrawManager extends InstancedDrawManager implements G
                         (material, type, embedded) -> GuestDrawManager.emissive(material)
                                 ? additivePipeline(material, type, embedded) : translucentPipeline(material, type, embedded)),
                 0));
+        if (emissiveDepth) {
+            FarLayerMainGuest.drawEmissive("flywheel:iris/far_layers_depth_fill",
+                    FarLayerMainGuest.EmissivePass.DEPTH_FILL, renderModelView, frameOrigin, frameConstantAmbientLight);
+        }
     }
 
     /**
@@ -215,19 +222,24 @@ public class GuestInstancedDrawManager extends InstancedDrawManager implements G
         submitPass("flywheel:iris/light_capture", lateLightScratch, renderModelView,
                 (material, type, embedded) -> GuestPipelines.instancingLightCapture(role(PackRole.ADDITIVE),
                         material, type, embedded));
+        FarLayerMainGuest.drawEmissive("flywheel:iris/far_layers_light_capture",
+                FarLayerMainGuest.EmissivePass.LIGHT_CAPTURE, renderModelView, frameOrigin, frameConstantAmbientLight);
     }
 
     private void submitAdditive(IrisRenderingPipeline pipeline) {
         if (!GuestPipelines.lateLightCapture(pipeline)) {
             submitPass("flywheel:iris/translucent_additive", oitAdditiveDraws, renderModelView,
                     this::additivePipeline);
+            FarLayerMainGuest.drawEmissive("flywheel:iris/far_layers_additive", FarLayerMainGuest.EmissivePass.COLOR,
+                    renderModelView, frameOrigin, frameConstantAmbientLight);
             return;
         }
         lateLightScratch.clear();
         immediateAdditiveScratch.clear();
         for (var draw : oitAdditiveDraws)
             (GuestDrawManager.lateLight(draw.material()) ? lateLightScratch : immediateAdditiveScratch).add(draw);
-        if (!lateLightScratch.isEmpty()) LateLightCapture.schedule(this);
+        // Emissive far layers are LEQUAL and colour only: late light.
+        if (!lateLightScratch.isEmpty() || FarLayerMainGuest.emissivePending()) LateLightCapture.schedule(this);
         submitPass("flywheel:iris/translucent_additive", immediateAdditiveScratch, renderModelView,
                 this::additivePipeline);
     }

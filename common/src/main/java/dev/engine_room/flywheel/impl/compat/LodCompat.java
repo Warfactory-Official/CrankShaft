@@ -14,6 +14,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.IntConsumer;
 
 public final class LodCompat {
+    /**
+     * Blocks {@link #vanillaRadius()} reaches past the render distance.
+     */
+    public static final float RADIUS_MARGIN = 2 * Mth.SQRT_OF_TWO * 16;
     private static final List<IntConsumer> LISTENERS = new CopyOnWriteArrayList<>();
     private static int observed = -1;
     private static boolean depthInitialized;
@@ -57,7 +61,7 @@ public final class LodCompat {
      * only past it. Render thread.
      */
     public static float vanillaRadius() {
-        return (Minecraft.getInstance().options.getEffectiveRenderDistance() + 2 * Mth.SQRT_OF_TWO) * 16;
+        return Minecraft.getInstance().options.getEffectiveRenderDistance() * 16 + RADIUS_MARGIN;
     }
 
     public static void onChange(IntConsumer listener) {

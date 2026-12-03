@@ -126,10 +126,11 @@ final class VkWaveletOitChain extends VkOitChain {
             framebuffer.prepareEmission();
             emissionPass(in, framebuffer.emissionDescriptor(in.depthView()), frame, folded);
         }
+        int colorFormat = VkContext.colorFormat(in.colorView());
         compositePass(in.encoder(), in.compositeDescriptor(), m.programs.oit().compositePipeline(hasAdditive), frame,
-                in.width(), in.height(), hasAdditive);
+                in.width(), in.height(), hasAdditive, colorFormat);
         if (hasAdditive) {
-            emissionComposite(in.encoder(), in.compositeDescriptor(), frame, in.width(), in.height());
+            emissionComposite(in.encoder(), in.compositeDescriptor(), frame, in.width(), in.height(), colorFormat);
         }
     }
 
@@ -171,14 +172,14 @@ final class VkWaveletOitChain extends VkOitChain {
     }
 
     private void emissionComposite(CommandEncoder encoder, RenderPassDescriptor descriptor,
-                                   VkOitRenderer.OitFrame frame, int width, int height) {
+                                   VkOitRenderer.OitFrame frame, int width, int height, int colorFormat) {
         FlwPassBarrier.expectFramebufferProducer();
         try (RenderPass pass = encoder.createRenderPass(descriptor)) {
             VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
             setViewportScissor(cmd, width, height);
             VkContext.pushLabel(cmd, "flywheel:vk/oit/emission_composite");
             VkGraphicsPipeline pipeline = m.programs.oit().emissionPipeline();
-            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
+            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle(colorFormat));
             m.writer.sampler(28, frame.accumulateView(), frame.oitSampler());
             m.writer.sampler(38, VkContext.imageView(framebuffer.emissionView()), frame.oitSampler());
             m.writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
@@ -286,13 +287,13 @@ final class VkWaveletOitChain extends VkOitChain {
     }
 
     private void compositePass(CommandEncoder encoder, RenderPassDescriptor descriptor, VkGraphicsPipeline pipeline,
-                               VkOitRenderer.OitFrame frame, int width, int height, boolean emission) {
+                               VkOitRenderer.OitFrame frame, int width, int height, boolean emission, int colorFormat) {
         FlwPassBarrier.expectFramebufferProducer();
         try (RenderPass pass = encoder.createRenderPass(descriptor)) {
             VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
             setViewportScissor(cmd, width, height);
             VkContext.pushLabel(cmd, "flywheel:vk/oit/composite");
-            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
+            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle(colorFormat));
             m.writer.sampler(28, frame.accumulateView(), frame.oitSampler());
             if (emission) {
                 m.writer.sampler(38, VkContext.imageView(framebuffer.emissionView()), frame.oitSampler());
@@ -304,7 +305,7 @@ final class VkWaveletOitChain extends VkOitChain {
             m.writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             VK10.vkCmdDraw(cmd, 3, 1, 0, 0);
             VkGraphicsPipeline depth = m.programs.oit().oitDepthPipeline();
-            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, depth.handle());
+            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, depth.handle(colorFormat));
             m.writer.sampler(28, frame.accumulateView(), frame.oitSampler());
             m.writer.sampler(14, frame.depthRangeView(), frame.oitSampler());
             if (OitFramebuffer.depthBoundsFormat().componentCount() == 2) m.writer.uniform(16, frame.projection());

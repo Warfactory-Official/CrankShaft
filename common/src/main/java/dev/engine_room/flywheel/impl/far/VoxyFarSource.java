@@ -19,6 +19,7 @@ import me.cortex.voxy.commonImpl.VoxyInstance;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -157,7 +158,7 @@ public final class VoxyFarSource implements FarTerrainSource {
                 int x = originX + (index & 31);
                 int y = originY + (index >> 10);
                 int z = originZ + ((index >> 5) & 31);
-                int light = Mapper.getLightId(voxel);
+                int light = lightAround(data, pageX, sectionY, pageZ, index);
                 int packedLight = ((light >>> 4) << 4) | ((light & 15) << 20);
                 positions.add(BlockPos.asLong(x, y, z));
                 states.add(state);
@@ -169,6 +170,34 @@ public final class VoxyFarSource implements FarTerrainSource {
         }
         return new FarTerrainPage(pageX, pageZ, positions.toLongArray(), states.toArray(BlockState[]::new),
                 lights.toIntArray());
+    }
+
+    // FarVisuals.light's rule, as live captures take it: each kind's brightest of the block and its six neighbours; a
+    // provider's own block may be opaque. Neighbours past the section edge read that section when Voxy holds it.
+    private int lightAround(long[] data, int sectionX, int sectionY, int sectionZ, int index) {
+        int x = index & 31, y = index >> 10, z = (index >> 5) & 31;
+        int light = Mapper.getLightId(data[index]);
+        int block = light >>> 4, sky = light & 15;
+        for (var direction : Direction.values()) {
+            int nx = x + direction.getStepX(), ny = y + direction.getStepY(), nz = z + direction.getStepZ();
+            int neighbour;
+            if (((nx | ny | nz) & ~31) == 0) {
+                neighbour = Mapper.getLightId(data[WorldSection.getIndex(nx, ny, nz)]);
+            } else {
+                var section = engine.acquireIfExists(0, sectionX + (nx >> 5), sectionY + (ny >> 5),
+                        sectionZ + (nz >> 5));
+                if (section == null) continue;
+                try {
+                    neighbour = Mapper.getLightId(
+                            section._unsafeGetRawDataArray()[WorldSection.getIndex(nx & 31, ny & 31, nz & 31)]);
+                } finally {
+                    section.release();
+                }
+            }
+            block = Math.max(block, neighbour >>> 4);
+            sky = Math.max(sky, neighbour & 15);
+        }
+        return block << 4 | sky;
     }
 
     private Palette paletteFor(int blockId, long registryVersion) {

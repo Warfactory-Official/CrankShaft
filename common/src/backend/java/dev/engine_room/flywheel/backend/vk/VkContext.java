@@ -74,6 +74,15 @@ public final class VkContext {
         return ((VulkanGpuBuffer) buffer).vkBuffer();
     }
 
+    public static int colorFormat(GpuTextureView view) {
+        return VulkanConst.toVk(view.texture().getFormat());
+    }
+
+    public static int mainColorFormat() {
+        return colorFormat(Objects.requireNonNull(Minecraft.getInstance().gameRenderer.mainRenderTarget()
+                                                                .getColorTextureView()));
+    }
+
     public static int mainDepthFormat() {
         GpuTexture depth = Objects.requireNonNull(Minecraft.getInstance().gameRenderer.mainRenderTarget()
                                                            .getDepthTexture());

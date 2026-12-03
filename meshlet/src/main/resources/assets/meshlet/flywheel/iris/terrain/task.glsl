@@ -31,6 +31,10 @@ void main() {
     barrier();
     uint lane = gl_LocalInvocationID.x;
     uint meshCount = 0u;
+#ifdef _FLW_TASK_DEPTH_SAFE
+    // Phase-2 lanes past the command load its last quad (recovery.comp).
+    uint lastQuad = (payload.baseVertex >> 2u) + quads - 1u;
+#endif
     for (uint group = 0u; group < uint(_FLW_TASK_QUADS / _FLW_MESH_QUADS); ++group) {
         uint firstQuad = payload.firstQuad + group * _FLW_MESH_QUADS;
         uint count = firstQuad < quads ? min(uint(_FLW_MESH_QUADS), quads - firstQuad) : 0u;
@@ -38,7 +42,7 @@ void main() {
         uint positionBase = group * _FLW_MESH_QUADS * 4u;
         bool evaluateVertex = lane < count * 4u;
 #ifdef _FLW_TASK_DEPTH_SAFE
-        if (evaluateVertex && _flw_taskPhase == 2u) evaluateVertex = payload.visibility[(firstVertex >> 2u) + (lane >> 2u)] == 0u;
+        if (evaluateVertex && _flw_taskPhase == 2u) evaluateVertex = payload.visibility[min((firstVertex >> 2u) + (lane >> 2u), lastQuad)] == 0u;
 #endif
         if (evaluateVertex) {
             _flw_regionSlot = slot;
@@ -51,7 +55,7 @@ void main() {
         barrier();
         bool evaluateQuad = lane < count;
 #ifdef _FLW_TASK_DEPTH_SAFE
-        if (evaluateQuad && _flw_taskPhase == 2u) evaluateQuad = payload.visibility[(firstVertex >> 2u) + lane] == 0u;
+        if (evaluateQuad && _flw_taskPhase == 2u) evaluateQuad = payload.visibility[min((firstVertex >> 2u) + lane, lastQuad)] == 0u;
 #endif
         uint position = positionBase + lane * 4u;
         uint status = evaluateQuad ? _flw_quadVisibility(payload.positions[position], payload.positions[position + 1u],

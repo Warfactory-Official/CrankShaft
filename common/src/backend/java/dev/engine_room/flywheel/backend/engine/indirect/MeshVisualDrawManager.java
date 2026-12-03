@@ -243,30 +243,31 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
     }
 
     /**
-     * Links, before returning, the programs draws and crumbling of these types and materials select, replacing the
-     * previous warm-up's. Render thread.
+     * Links, before returning, the programs draws and crumbling of these types and materials select that no version
+     * covers at the current generation. Render thread.
      */
     public static void warmUp(List<InstanceType<?>> types, List<Material> materials, boolean wavelet) {
-        reset();
         ensureCommandBuilder();
+        ProgramGeneration generation = ProgramGeneration.current().materials();
         Map<CrumblingProgramKey, GlProgramBuild> crumbling = new LinkedHashMap<>();
         Map<MeshProgramKey, GlProgramBuild> solid = new LinkedHashMap<>();
         Map<OitProgramKey, GlProgramBuild[]> oit = new LinkedHashMap<>();
         try (GlCompilationBatch batch = new GlCompilationBatch()) {
             for (InstanceType<?> type : types) {
                 var key = CrumblingProgramKey.of(type, DebugMode.OFF);
+                if (covered(CRUMBLING_PROGRAMS.get(key), ProgramGeneration.NONE)) continue;
                 crumbling.put(key, link(batch, crumblingStages(key), MeshVisualDrawManager::crumblingSetup));
             }
             for (InstanceType<?> type : types) {
                 for (Material material : materials) {
                     MeshProgramKey key = MeshProgramKey.of(type, material, false, DebugMode.OFF);
                     if (!OitTransparency.orderIndependent(material)) {
-                        if (!solid.containsKey(key)) {
+                        if (!solid.containsKey(key) && !covered(MESH_PROGRAMS.get(key), generation)) {
                             solid.put(key, link(batch, meshStages(key), MeshVisualDrawManager::meshSetup));
                         }
                     } else if (wavelet) {
                         var oitKey = new OitProgramKey(key, OitTransparency.additive(material));
-                        if (!oit.containsKey(oitKey)) {
+                        if (!oit.containsKey(oitKey) && !covered(OIT_PROGRAMS.get(oitKey), generation)) {
                             oit.put(oitKey, oitPrograms(oitKey,
                                     stages -> link(batch, stages, MeshVisualDrawManager::oitSetup)));
                         }
@@ -278,13 +279,16 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
         } catch (GlCompilationBatch.Failure failure) {
             throw new ProgramAvailability.Failure(ProgramAvailability.Feature.MESH, failure);
         }
-        ProgramGeneration generation = ProgramGeneration.current().materials();
         crumbling.forEach((key, build) -> CRUMBLING_PROGRAMS.computeIfAbsent(key,
                 _ -> new ProgramVersions<>(GlProgramBuild.TRACKER)).select(ProgramGeneration.NONE, key, _ -> build));
         solid.forEach((key, build) -> MESH_PROGRAMS.computeIfAbsent(key,
                 _ -> new ProgramVersions<>(GlProgramBuild.TRACKER)).select(generation, key, _ -> build));
         oit.forEach((key, group) -> OIT_PROGRAMS.computeIfAbsent(key,
                 _ -> new ProgramVersions<>(GlProgramBuild.GROUP)).select(generation, key, _ -> group));
+    }
+
+    private static boolean covered(@Nullable ProgramVersions<?> versions, ProgramGeneration generation) {
+        return versions != null && versions.covers(generation);
     }
 
     /**

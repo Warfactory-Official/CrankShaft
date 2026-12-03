@@ -17,11 +17,13 @@ import com.mojang.blaze3d.opengl.GlProgram;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.Uniform;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
+import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.glsl.GlslVersion;
-import dev.engine_room.flywheel.impl.compat.LodCompat;
+#if MC < 26.3
 import dev.engine_room.flywheel.iris.compile.patches.GuestLodOcclusion;
+#endif
 import dev.engine_room.flywheel.iris.engine.LateLightCapture;
 import net.irisshaders.iris.gl.IrisRenderSystem;
 import net.irisshaders.iris.gl.blending.AlphaTest;
@@ -99,7 +101,6 @@ public final class GuestProgram extends GlProgram implements IrisProgram #if MC 
     private final int normalMatrix;
     private final int projectionInverse;
     private final int previousModelView;
-    private final int lodRadius;
     private final int lightPhase;
     private final int staticCamera;
     private final int staticCameraFraction;
@@ -131,6 +132,7 @@ public final class GuestProgram extends GlProgram implements IrisProgram #if MC 
     private int meshCountBuffer;
     private int[] meshRuns;
     private int meshRunCount;
+    private int clipDistances;
 
     GuestProgram(int programId, String label, List<BindGroupLayout> layouts, boolean albedoFromCrumbling,
                  IrisRenderingPipeline parent, boolean shadow, Target target,
@@ -212,7 +214,6 @@ public final class GuestProgram extends GlProgram implements IrisProgram #if MC 
         normalMatrix = GlStateManager._glGetUniformLocation(programId, "iris_NormalMat");
         projectionInverse = GlStateManager._glGetUniformLocation(programId, "iris_ProjMatInverse");
         previousModelView = GlStateManager._glGetUniformLocation(programId, "_flw_prevModelView");
-        lodRadius = GlStateManager._glGetUniformLocation(programId, GuestLodOcclusion.RADIUS);
         lightPhase = GlStateManager._glGetUniformLocation(programId, "flw_lightPhase");
         staticCamera = GlStateManager._glGetUniformLocation(programId, "_flw_staticCamera");
         staticCameraFraction = GlStateManager._glGetUniformLocation(programId, "_flw_staticCameraFraction");
@@ -313,7 +314,8 @@ public final class GuestProgram extends GlProgram implements IrisProgram #if MC 
             if (description.type() == UniformType.COMBINED_IMAGE_SAMPLER) {
                 uniform = namedUniforms.get(name);
             } else if (description.type() == UniformType.UNIFORM_BUFFER) {
-                int binding = nextUbo++;
+                Integer fixed = TerrainOverlayPipelines.fixedBinding(name);
+                int binding = fixed != null ? fixed : nextUbo++;
                 int index = iris$getBlockIndex(programId, name);
                 if (index != GL31C.GL_INVALID_INDEX) GL31C.glUniformBlockBinding(programId, index, binding);
                 uniform = new Uniform.Ubo(binding);
@@ -381,7 +383,8 @@ public final class GuestProgram extends GlProgram implements IrisProgram #if MC 
         for (BindGroupLayout.UniformDescription description : BindGroupLayout.flattenUniforms(layouts)) {
             String name = description.name();
             if (description.type() == UniformType.UNIFORM_BUFFER) {
-                int binding = nextUboBinding++;
+                Integer fixed = TerrainOverlayPipelines.fixedBinding(name);
+                int binding = fixed != null ? fixed : nextUboBinding++;
                 int index = iris$getBlockIndex(programId, name);
                 if (index != GL31C.GL_INVALID_INDEX) {
                     GL31C.glUniformBlockBinding(programId, index, binding);
@@ -406,6 +409,7 @@ public final class GuestProgram extends GlProgram implements IrisProgram #if MC 
         DepthColorStorage.unlockDepthColor();
         CapturedRenderingState.INSTANCE.setCurrentAlphaTest(alphaReference);
         GlStateManager._glUseProgram(getProgramId());
+        GuestClipDistances.enable(clipDistances);
         if (terrain) {
             GuestSsbos.bindForGuestTerrain(parent);
             GL20C.glUniform3i(terrainCameraInt, GuestTerrainGate.cameraIntX, GuestTerrainGate.cameraIntY,
@@ -425,9 +429,6 @@ public final class GuestProgram extends GlProgram implements IrisProgram #if MC 
         }
         if (previousModelView > -1) {
             IrisRenderSystem.uniformMatrix4fv(previousModelView, false, PREVIOUS_MODEL_VIEW.get(floats16));
-        }
-        if (lodRadius > -1) {
-            GL20C.glUniform1f(lodRadius, LodCompat.vanillaRadius());
         }
         if (lightPhase > -1) GL20C.glUniform1i(lightPhase, LateLightCapture.phase());
         if (projectionInverse > -1) {
@@ -483,6 +484,11 @@ public final class GuestProgram extends GlProgram implements IrisProgram #if MC 
             }
         }
         GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + activeTexture);
+    }
+
+    GuestProgram useClipDistances(int count) {
+        clipDistances = count;
+        return this;
     }
 
     void useTerrainState() {
@@ -560,6 +566,7 @@ public final class GuestProgram extends GlProgram implements IrisProgram #if MC 
 
     @Override
     public void iris$clearState() {
+        GuestClipDistances.enable(0);
         ProgramUniforms.clearActiveUniforms();
         ProgramSamplers.clearActiveSamplers();
         BlendModeOverride.restore();

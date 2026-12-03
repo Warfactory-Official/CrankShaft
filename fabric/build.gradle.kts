@@ -1,7 +1,7 @@
 plugins {
     id("multiloader-platform")
 
-    id("net.fabricmc.fabric-loom") version ("1.19.4")
+    id("net.fabricmc.fabric-loom") version ("1.19.6")
     `maven-publish`
 }
 
@@ -119,8 +119,10 @@ dependencies {
 
     localRuntime(project(siblingProjectPath("iris")))
 
-    if (project.hasProperty("sodium") || project.hasProperty("iris") || experimentalIris) {
+    if (experimentalIris || project.hasProperty("sodium") && !project.hasProperty("iris")) {
         localRuntime("net.caffeinemc:sodium-fabric:${sodiumVersion}")
+    } else if (project.hasProperty("iris")) {
+        localRuntime("net.caffeinemc:sodium-fabric:${irisSodiumVersion}")
     }
     if (experimentalIris) {
         localRuntime(project(path = siblingProjectPath("iris"), configuration = "experimentalIrisReference"))

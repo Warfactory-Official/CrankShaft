@@ -174,13 +174,24 @@ public class Compilation {
         components.append(source);
     }
 
+    /**
+     * Imports a host stage among this compilation's components. Its version is supplied by this compilation and its
+     * extensions join the declared ones, as {@link #appendComponent} hoists them; its own defines stay positional.
+     */
+    public void appendHostStage(SourceComponent component) {
+        append(component, component.source().replaceAll("(?m)^[ \\t]*#version[^\\r\\n]*", ""));
+    }
+
     public void appendComponent(SourceComponent component) {
         var source = component.source();
         #if MC >= 26.3
         // 26.3: keep conditional vanilla imports in place for the native stage preprocessor.
         source = source.replace("#moj_import", "#include");
         #endif
+        append(component, source);
+    }
 
+    private void append(SourceComponent component, String source) {
         if (source.contains("#extension")) {
             StringBuilder body = new StringBuilder();
             int conditionalDepth = 0;

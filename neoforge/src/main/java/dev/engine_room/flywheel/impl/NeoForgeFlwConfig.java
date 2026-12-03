@@ -7,6 +7,7 @@ import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.backend.TerrainMode;
 import dev.engine_room.flywheel.backend.compile.LightSmoothness;
 import dev.engine_room.flywheel.backend.compile.ShaderCompilationMode;
+import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import net.minecraft.IdentifierException;
 import net.minecraft.resources.Identifier;
 import net.neoforged.fml.ModContainer;
@@ -146,14 +147,18 @@ public final class NeoForgeFlwConfig implements FlwConfig, BackendConfig {
 
     @Override
     public void setLightSmoothness(LightSmoothness v) {
-        client.lightSmoothness.set(v);
-        save();
+        ShaderWarmup.configure(() -> {
+            client.lightSmoothness.set(v);
+            save();
+        });
     }
 
     @Override
     public void setTerrainMode(TerrainMode v) {
-        client.terrainMode.set(v);
-        save();
+        ShaderWarmup.configure(() -> {
+            client.terrainMode.set(v);
+            save();
+        });
     }
 
     public void saveOit() {

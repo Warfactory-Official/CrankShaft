@@ -5,17 +5,19 @@
 #ifndef MESHLET_VK_TASK_PAYLOAD_GLSL
 #define MESHLET_VK_TASK_PAYLOAD_GLSL
 
-#define TASK_FACING_COUNT 7
+#define TASK_SECTIONS 32u
+
+// The mesh stage rebuilds the facing tables from the section record: a small payload keeps task workgroups in flight.
+struct TerrainSectionTask {
+    uint groupEnd; // inclusive running mesh-workgroup count over the task workgroup's sections
+    uint sectionId;
+    float chunkVisibility;
+};
 
 struct TerrainTaskPayload {
     uint64_t geoAddr;
-    uint baseVertex;
-    uint quadCount;
-    uint sectionId;
-    float chunkVisibility;
     uint slot;
-    uint facingArenaQuadStart[TASK_FACING_COUNT];
-    uint facingVisibleQuadStart[TASK_FACING_COUNT];
+    TerrainSectionTask sections[TASK_SECTIONS];
 };
 
 taskPayloadSharedEXT TerrainTaskPayload payload;

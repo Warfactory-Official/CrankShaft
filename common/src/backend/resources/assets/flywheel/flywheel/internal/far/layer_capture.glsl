@@ -11,8 +11,8 @@ uniform vec3 _flw_farLayerExtent;
 in vec3 _flw_farLayerQ;
 flat in uvec3 _flw_farLayerIdentity; // face, row primitive base, draw index
 
-void _flw_farCaptureLayer(vec4 color, vec3 normal, vec4 tangent, vec2 light, float diffuse, float unlit,
-                         uvec4 material) {
+void _flw_farCaptureLayer(vec4 color, vec3 normal, vec4 tangent, uvec2 uvJacobian, vec2 light, float diffuse,
+                         float unlit, uvec4 material) {
     vec3 q = _flw_farLayerQ;
     vec3 geometricNormal = cross(dFdx(q), dFdy(q));
     if (!gl_FrontFacing) geometricNormal = -geometricNormal;
@@ -39,6 +39,7 @@ void _flw_farCaptureLayer(vec4 color, vec3 normal, vec4 tangent, vec2 light, flo
     if (atomicCompSwap(_flw_layerSurfaces[source].info.w, 0u, 1u) == 0u) {
         _flw_layerSurfaces[source].plane = plane;
         _flw_layerSurfaces[source].info.xyz = uvec3(draw.y, source, 0u);
+        _flw_layerSurfaces[source].uvJacobian = uvJacobian;
     }
     uint face = _flw_farLayerIdentity.x;
     uint axis = face >> 1u;

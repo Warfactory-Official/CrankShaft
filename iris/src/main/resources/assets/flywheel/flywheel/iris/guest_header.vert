@@ -214,15 +214,44 @@ void _flw_meshLayout() {
 vec3 _flw_guestVelocity = vec3(0.0);
 
 #ifdef _FLW_GUEST_VELOCITY
-uniform mat4 _flw_prevModelView;
+#ifdef _FLW_GUEST_STORAGE_HISTORY
+layout(std140) uniform _FlwGuestMotion {
+    mat4 _flw_prevModelView;
+    uint _flw_movedWordCount;
+    bool _flw_hasPreviousFrame;
+};
+#ifdef _FLW_GUEST_PREV_INSTANCES
+layout(std430, binding = _FLW_PREV_MOVED_BINDING) restrict readonly buffer _FlwPrevMovedBuffer {
+    uint _flw_movedInstances[];
+};
 
-// FIXME: an instance whose type does not declare timeAnimated() takes the previous pass only when written or re-posed,
-// so a material vertex shader moving it from time reports no motion.
+bool _flw_instanceMoved(uint instanceOffset) {
+    // RenderPearl arena allocations and instance strides are 16-byte aligned.
+    uint slot = instanceOffset >> 2u;
+    uint word = slot >> 5u;
+    return word < _flw_movedWordCount && (_flw_movedInstances[word] & 1u << (slot & 31u)) != 0u;
+}
+#endif
+#else
+uniform mat4 _flw_prevModelView;
+#endif
+
 void _flw_guestMotion(vec4 previousPos) {
     vec3 velocity = (flw_view * flw_vertexPos).xyz - (_flw_prevModelView * previousPos).xyz;
     // FIXME: Compat with Super Resolution: its extension writes exact zero where it has no history and packs read zero
     // so (iterationRP: reprojected as static), leaving true stillness relative to the camera unrepresentable.
     _flw_guestVelocity = velocity == vec3(0.0) ? vec3(0.0, 0.0, 1e-20) : velocity;
+}
+#endif
+
+#ifdef _FLW_GUEST_CLIP_DISTANCES
+// CLIP_HALFSPACE / CLIP_SLAB (cutout/clip_*.glsl) as hardware clip distances after the pack's vertex stage: pack
+// fragment stages never read _flw_clipData.
+void _flw_guestClipDistances() {
+    gl_ClipDistance[0] = _flw_clipData.y - _flw_clipData.x;
+    #if _FLW_GUEST_CLIP_DISTANCES > 1
+    gl_ClipDistance[1] = _flw_clipData.y + _flw_clipData.x;
+    #endif
 }
 #endif
 

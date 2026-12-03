@@ -24,6 +24,7 @@ struct FarLayerNode {
 struct FarLayerSurface {
     vec4 plane;
     uvec4 info; // authored flags, source ordinal, certified quad's one-based first triangle (0: independent), captured
+    uvec2 uvJacobian; // UV per block along the captured tangent frame, half pairs per frame axis
 };
 struct FarLayeredTile {
     uvec4 records; // first mip header, maximum ranks, valid mip mask, clip max Z float bits
@@ -37,4 +38,5 @@ struct FarLayerHit {
     uvec4 material;
     uvec4 identity;
     vec4 tangent;
+    uvec2 uvJacobian;
 };

@@ -2,7 +2,7 @@ plugins {
     id("multiloader-base")
     id("java-library")
 
-    id("net.fabricmc.fabric-loom") version ("1.19.4")
+    id("net.fabricmc.fabric-loom") version ("1.19.6")
 }
 
 base {
@@ -160,5 +160,35 @@ exportSourceSet("commonApi", sourceSets["api"])
 exportSourceSet("commonLib", sourceSets["lib"])
 exportSourceSet("commonBackend", sourceSets["backend"])
 exportSourceSet("commonVanillin", sourceSets["vanillin"])
+
+// DH-coupled mixins: src/dh compiled once per installed-DH API, DH < 3.3.5 into mixin.dh334 and DH >= 3.3.5 into
+// mixin.dh335 (the package is selected by the DH symbol); FlwImplMixinPlugin applies the side matching the runtime.
+fun dhVariant(name: String, dhVersion: String, reference: Configuration?) {
+    val main = sourceSets["main"]
+    val variant = sourceSets.create(name) {
+        java.srcDir(sharedModuleFile("src/dh/java"))
+        java.srcDir(file("src/dh/java"))
+        java.excludeShadowedSharedSources(sharedModuleFile("src/dh/java"), file("src/dh/java"))
+        compileClasspath += main.output
+        compileClasspath += if (reference == null) main.compileClasspath
+        else main.compileClasspath.filter { !it.name.startsWith("distanthorizons-") } + reference
+    }
+    dependencies.add(variant.annotationProcessorConfigurationName,
+            "io.github.llamalad7:mixinextras-common:${mixinExtrasVersion}")
+    tenon.sourceSet(variant) { version("DH", dhVersion.substringBefore('-')) }
+    val compileTask = tasks.named<JavaCompile>(variant.compileJavaTaskName)
+    artifacts.add("commonMainJava", compileTask.flatMap { it.destinationDirectory }) { builtBy(compileTask) }
+    tasks.named<Copy>(main.getTaskName("process", "sources")) { from(variant.allSource) }
+}
+
+dhVariant("dh334", distantHorizonsVersion, null)
+findProperty("distant_horizons_experimental_version")?.let { version ->
+    val reference = configurations.create("dh335Reference") {
+        isCanBeConsumed = false
+        isTransitive = false
+    }
+    dependencies.add(reference.name, "dev.engine_room:distanthorizons-reference:$version")
+    dhVariant("dh335", version as String, reference)
+}
 
 tasks.jar { enabled = false }

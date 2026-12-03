@@ -50,6 +50,7 @@ import java.util.function.Function;
  */
 public class GuestIndirectDrawManager extends IndirectDrawManager implements GuestDrawManager {
     private final GuestShadowCull shadowCull = new GuestShadowCull();
+    private final IndirectPrograms programs;
     private final List<UberDraw> plainScratch = new ArrayList<>();
     private Vec3i frameOrigin = Vec3i.ZERO;
     private boolean frameConstantAmbientLight;
@@ -88,6 +89,7 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
 
     public GuestIndirectDrawManager(IndirectPrograms programs) {
         super(programs);
+        this.programs = programs;
     }
 
     @Override
@@ -107,12 +109,21 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
     public void drawOpaque(IrisRenderingPipeline pipeline) {
         if (!hasDraws) {
             TerrainDrawDispatcher.runDeferredPostVisuals();
+            drawFarEmissiveGbuffer(pipeline);
             return;
         }
         submitMain(renderModelView);
         submitPass2IfPending();
         if (GuestPipelines.deferredEmissive(pipeline)) {
             submitAdditive("flywheel:iris/additive_gbuffer");
+        }
+        drawFarEmissiveGbuffer(pipeline);
+    }
+
+    private void drawFarEmissiveGbuffer(IrisRenderingPipeline pipeline) {
+        if (GuestPipelines.deferredEmissive(pipeline)) {
+            FarLayerMainGuest.drawEmissive("flywheel:iris/far_layers_additive_gbuffer",
+                    FarLayerMainGuest.EmissivePass.COLOR, renderModelView, frameOrigin, frameConstantAmbientLight);
         }
     }
 
@@ -122,12 +133,13 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
         if (!hasDraws) {
             return false;
         }
-        InstanceTypeIds.Snapshot cull = shadowCull.prepare(renderOrigin, camera);
+        InstanceTypeIds.Snapshot cull = shadowCull.bindFrustum(renderOrigin, camera) ? programs.shadowCullSnapshot()
+                : null;
         if (cull == null) {
             return false;
         }
         GlCompat.pushDebugGroup("flywheel:iris/shadow");
-        cullIntoPass2(shadowCull.program(cull), cull.types().size());
+        cullIntoPass2(programs.getShadowCullingProgram(cull), cull.types().size());
         passEntities = entities;
         passBlockEntities = blockEntities;
         shadowPass = true;
@@ -161,7 +173,7 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
             return false;
         }
         IrisRenderingPipeline pipeline = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
-        if (!hasDraws && terrain == null && !FarLayerMainGuest.pending()) {
+        if (!hasDraws && terrain == null && !FarLayerMainGuest.pending() && !FarLayerMainGuest.emissivePending()) {
             CaptureSnapshot.take(pipeline);
             return false;
         }
@@ -235,7 +247,8 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
                 }
             }
         }
-        if (!GuestPipelines.deferredEmissive(pipeline) && !GuestPipelines.emissiveLight(pipeline)) {
+        boolean emissiveDepth = !GuestPipelines.deferredEmissive(pipeline) && !GuestPipelines.emissiveLight(pipeline);
+        if (emissiveDepth) {
             for (UberDraw batch : uberOitAdditiveMultiDraws) {
                 if (!batch.material()
                           .writeMask()
@@ -251,6 +264,10 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
                         batch -> GuestDrawManager.emissive(batch.material())
                                 ? GuestPipelines.indirect(role(PackRole.ADDITIVE), batch.material(), batch.embedded())
                                 : mainTranslucentPipeline(pipeline, batch)), 0);
+        if (emissiveDepth) {
+            FarLayerMainGuest.drawEmissive("flywheel:iris/far_layers_depth_fill",
+                    FarLayerMainGuest.EmissivePass.DEPTH_FILL, renderModelView, frameOrigin, frameConstantAmbientLight);
+        }
     }
 
     /**
@@ -504,13 +521,16 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
     private void submitAdditive(IrisRenderingPipeline pipeline, String label) {
         if (!GuestPipelines.lateLightCapture(pipeline)) {
             submitAdditive(label);
+            FarLayerMainGuest.drawEmissive("flywheel:iris/far_layers_additive", FarLayerMainGuest.EmissivePass.COLOR,
+                    renderModelView, frameOrigin, frameConstantAmbientLight);
             return;
         }
         lateLightScratch.clear();
         immediateAdditiveScratch.clear();
         for (var batch : uberOitAdditiveMultiDraws)
             (GuestDrawManager.lateLight(batch.material()) ? lateLightScratch : immediateAdditiveScratch).add(batch);
-        if (!lateLightScratch.isEmpty()) LateLightCapture.schedule(this);
+        // Emissive far layers are LEQUAL and colour only: late light.
+        if (!lateLightScratch.isEmpty() || FarLayerMainGuest.emissivePending()) LateLightCapture.schedule(this);
         submitUberPass(label, immediateAdditiveScratch, renderModelView, false,
                 batch -> GuestPipelines.indirect(role(PackRole.ADDITIVE), batch.material(), batch.embedded()));
     }
@@ -520,6 +540,8 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
         submitUberPass("flywheel:iris/light_capture", lateLightScratch, renderModelView, false,
                 batch -> GuestPipelines.indirectLightCapture(role(PackRole.ADDITIVE), batch.material(),
                         batch.embedded()));
+        FarLayerMainGuest.drawEmissive("flywheel:iris/far_layers_light_capture",
+                FarLayerMainGuest.EmissivePass.LIGHT_CAPTURE, renderModelView, frameOrigin, frameConstantAmbientLight);
     }
 
     @Override

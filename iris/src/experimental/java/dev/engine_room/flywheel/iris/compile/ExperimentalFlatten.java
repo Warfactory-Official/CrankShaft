@@ -6,7 +6,7 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.engine_room.flywheel.iris.mixin.IrisRenderingPipelineAccessor;
 import net.irisshaders.iris.Iris;
-import net.irisshaders.iris.backend.SyncCommand;
+import net.irisshaders.iris.backend.FramebufferDescription;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.irisshaders.iris.samplers.SamplerHeapLayout;
 import org.joml.Vector4f;
@@ -58,12 +58,20 @@ public final class ExperimentalFlatten {
     public static void prepare(IrisRenderingPipeline parent) {
         var main = mainDepth(parent);
         allocate(parent);
-        Iris.getRenderBackend().createSync().read(main, SyncCommand.Access.TRANSFER)
-            .write(depth, SyncCommand.Access.TRANSFER).nextIs(SyncCommand.Stage.TRANSFER).run();
         RenderSystem.getDevice().createCommandEncoder().copyTextureToTexture(main.texture(), depth.texture(), 0, 0, 0,
                 0, 0, main.texture().getWidth(0), main.texture().getHeight(0));
-        Iris.getRenderBackend().commands().clearColors(List.of(target), new Vector4f(0, 0, 0, 0));
-        Iris.getRenderBackend().commands().clearColors(List.of(ids), new Vector4f(-1, 0, 0, 0));
+        Iris.getRenderBackend().clearColors(List.of(target), new Vector4f(0, 0, 0, 0));
+        Iris.getRenderBackend().clearColors(List.of(ids), new Vector4f(-1, 0, 0, 0));
+    }
+
+    /**
+     * The attachments of {@link #colors} and {@link #depth}, without allocating them.
+     */
+    static FramebufferDescription description(IrisRenderingPipeline parent) {
+        var formats = new GpuFormat[FramebufferDescription.MAX_COLOR_ATTACHMENTS];
+        formats[0] = FORMAT;
+        formats[1] = IDS;
+        return new FramebufferDescription(formats, 2, mainDepth(parent).texture().getFormat());
     }
 
     static List<GpuTextureView> colors(IrisRenderingPipeline parent) {

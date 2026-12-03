@@ -18,8 +18,8 @@ import dev.engine_room.flywheel.iris.engine.ExperimentalFullscreenProgram;
 import dev.engine_room.flywheel.iris.mixin.IrisRenderingPipelineAccessor;
 import dev.engine_room.flywheel.iris.mixin.ProgramFallbackResolverAccessor;
 import net.irisshaders.iris.Iris;
+import net.irisshaders.iris.backend.FramebufferDescription;
 import net.irisshaders.iris.backend.IrisRenderPass;
-import net.irisshaders.iris.backend.SyncCommand;
 import net.irisshaders.iris.gl.blending.BlendMode;
 import net.irisshaders.iris.gl.blending.BlendModeOverride;
 import net.irisshaders.iris.gl.buffer.ShaderStorageBuffer;
@@ -155,6 +155,14 @@ public final class ExperimentalOit implements AutoCloseable {
             CHECKED[index] = true;
         }
         return CACHED[index];
+    }
+
+    /**
+     * Warm-up: the composite and depth-fill programs, ahead of the first resolve.
+     */
+    public void warm() {
+        composite.prepare(output.getColorViews());
+        if (forwardWater == null) depthFill.prepare(List.of(), depth());
     }
 
     /**
@@ -323,12 +331,12 @@ public final class ExperimentalOit implements AutoCloseable {
             }
         }
         textures.put("_flw_blueNoise", NoiseTextures.BLUE_NOISE.getTextureView());
-        Iris.getRenderBackend().commands().clearColors(List.of(range), new Vector4f(-1e30f, -1e30f, 0, 0));
+        Iris.getRenderBackend().clearColors(List.of(range), new Vector4f(-1e30f, -1e30f, 0, 0));
         if (!coefficients.isEmpty())
-            Iris.getRenderBackend().commands().clearColors(coefficients, new Vector4f(0, 0, 0, 0));
-        Iris.getRenderBackend().commands().clearColors(accumulate, new Vector4f(0, 0, 0, 0));
+            Iris.getRenderBackend().clearColors(coefficients, new Vector4f(0, 0, 0, 0));
+        Iris.getRenderBackend().clearColors(accumulate, new Vector4f(0, 0, 0, 0));
         if (forwardSurfaceClaim != null)
-            Iris.getRenderBackend().commands().clearColors(List.of(forwardSurfaceClaim), new Vector4f(0, 0, 0, 0));
+            Iris.getRenderBackend().clearColors(List.of(forwardSurfaceClaim), new Vector4f(0, 0, 0, 0));
     }
 
     GpuTextureView depth() {
@@ -338,6 +346,28 @@ public final class ExperimentalOit implements AutoCloseable {
                                                                                0) : ((IrisRenderingPipelineAccessor) access).flywheel$renderTargets()
                                                                                                                             .getDepthTextureView(
                                                                                                                                     0);
+    }
+
+    /**
+     * The attachments {@link #colors} gives {@code pass}, from the plan's formats: producer programs build before
+     * {@link #prepare} allocates them.
+     */
+    FramebufferDescription description(OitPass pass) {
+        var formats = new GpuFormat[FramebufferDescription.MAX_COLOR_ATTACHMENTS];
+        int count = 0;
+        switch (pass) {
+            case DEPTH_RANGE -> formats[count++] = GpuFormat.RGBA32_FLOAT;
+            case COEFFICIENTS -> {
+                for (int rank : plan.properties().oit(plan.shadow()).ranks())
+                    for (int layer = 0; layer < GuestOitCodegen.layers(rank); layer++)
+                        formats[count++] = GpuFormat.RGBA16_FLOAT;
+            }
+            case EVALUATE -> {
+                for (int buffer : plan.buffers())
+                    formats[count++] = accumulateFormat(plan.properties().oit(plan.shadow()).accumulate(buffer));
+            }
+        }
+        return new FramebufferDescription(formats, count, depth().texture().getFormat());
     }
 
     List<GpuTextureView> colors(OitPass pass) {
@@ -387,11 +417,9 @@ public final class ExperimentalOit implements AutoCloseable {
     }
 
     /**
-     * Copies a rectangle at matching source and destination coordinates, publishing its transfer access.
+     * Copies a rectangle at matching source and destination coordinates.
      */
     private static void copy(GpuTextureView source, GpuTextureView destination, int x, int y, int width, int height) {
-        Iris.getRenderBackend().createSync().read(source, SyncCommand.Access.TRANSFER)
-            .write(destination, SyncCommand.Access.TRANSFER).nextIs(SyncCommand.Stage.TRANSFER).run();
         RenderSystem.getDevice().createCommandEncoder().copyTextureToTexture(source.texture(), destination.texture(),
                 0, x, y, x, y, width, height);
     }

@@ -33,7 +33,10 @@ layout(std140, binding = 7) uniform _FlwGuestMeshScene {
 #ifdef _FLW_TERRAIN_OVERLAYS
 uint _flw_terrainReceiverAt(uint slot, uint vertex) {
     restrict uint * ids = _flw_receiverPointers[slot].ids;
-    return uint64_t(ids) != uint64_t(0) && vertex < ids[0] ? ids[vertex + 1u] : 0u;
+    // Every lane loads in range: a false bound test does not stop the load.
+    bool stored = vertex < ids[0];
+    uint id = ids[stored ? vertex + 1u : 0u];
+    return stored ? id : 0u;
 }
 #endif
 

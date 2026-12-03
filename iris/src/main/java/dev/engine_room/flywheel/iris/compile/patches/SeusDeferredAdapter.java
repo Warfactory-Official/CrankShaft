@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.iris.compile.patches;
 
 import dev.engine_room.flywheel.iris.compile.ContractProgram;
+import dev.engine_room.flywheel.iris.compile.PackTargetSettings;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.VkContext;
@@ -116,7 +117,7 @@ final class SeusDeferredAdapter implements DeferredOitAdapter {
     @Override
     public Map<String, String> fragments(ProgramSet programs, Map<ContractProgram, ProgramSource> contracts) {
         boolean reversed = programs.getPack().flywheel$nativeDepth();
-        var formats = programs.getPackDirectives().getRenderTargetDirectives().getRenderTargetSettings();
+        var formats = PackTargetSettings.of(programs.getPackDirectives().getRenderTargetDirectives());
         if (formats.get(0).getInternalFormat() != InternalTextureFormat.RGBA8
                 || formats.get(1).getInternalFormat() != InternalTextureFormat.RGBA16
                 || formats.get(2).getInternalFormat() != InternalTextureFormat.RGBA16
@@ -160,7 +161,11 @@ final class SeusDeferredAdapter implements DeferredOitAdapter {
         String vertex = composite[0].getVertexSource().orElseThrow();
         int[] buffers = composite[0].getDirectives().getDrawBuffers();
         result.put("composite_a.csh", SeusRearReflection.pass(fragment, vertex, buffers, true, reversed));
-        result.put("composite_b.csh", SeusRearReflection.pass(fragment, vertex, buffers, false, reversed));
+        String boundaryFilter = SeusRearReflection.boundaryFilter(composite[boundary].getFragmentSource().orElseThrow(),
+                composite[boundary].getVertexSource().orElseThrow(), composite[boundary].getDirectives().getDrawBuffers(),
+                reversed);
+        result.put("composite_b.csh", boundaryFilter != null ? boundaryFilter
+                : SeusRearReflection.pass(fragment, vertex, buffers, false, reversed));
         return Map.copyOf(result);
     }
 

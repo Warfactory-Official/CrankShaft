@@ -66,7 +66,8 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
         parser.setTransformation((tree, root) -> {
             tree.getVersionStatement().version = Version.fromNumber(450);
             root.rename("main", "_flw_lightMain");
-            DeferredSources.earlyFragmentTests(tree, root, parser);
+            if (!DeferredSources.earlyFragmentTests(tree, root, parser) && early)
+                throw DeferredSources.unsupported("native light capture writes gl_FragDepth");
             if (!root.identifierIndex.has("pixelData2D")) tree.parseAndInjectNode(parser,
                     ASTInjectionPoint.BEFORE_DECLARATIONS, "uniform sampler2D pixelData2D;");
             uniform(tree, root, parser, "sampler2D", "depthtex1");

@@ -10,8 +10,7 @@ import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkMeshFor
  * nothing may bake in {@code CompactChunkVertex}. Vertex addressing is pointer arithmetic on the struct size, so a
  * stale stride reads the WRONG VERTEX rather than mis-decoding one.
  * <p>
- * Format-keyed pipeline/program caches hold the {@link VertexFormat} they were built against and drop themselves
- * when {@link #current()} no longer matches.
+ * Pipeline and program caches built against it key on the {@link VertexFormat} (or its stride).
  */
 public final class TerrainVertexFormat {
     private static final int COMPACT_UINTS = 5;

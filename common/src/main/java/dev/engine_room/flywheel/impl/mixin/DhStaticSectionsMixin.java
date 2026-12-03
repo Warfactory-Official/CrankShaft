@@ -5,7 +5,6 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.seibel.distanthorizons.core.dataObjects.render.bufferBuilding.LodBufferContainer;
 import com.seibel.distanthorizons.core.render.QuadTree.LodRenderSection;
 import com.seibel.distanthorizons.core.render.RenderBufferHandler;
-import com.seibel.distanthorizons.core.render.RenderParams;
 import dev.engine_room.flywheel.impl.compat.DhStaticSelection;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongList;
@@ -22,7 +21,7 @@ abstract class DhStaticSectionsMixin implements DhStaticSelection {
     private final LongArrayList flywheel$staticSections = new LongArrayList();
 
     @Inject(method = "buildRenderList", at = @At("HEAD"))
-    private void flywheel$beginSelection(RenderParams params, CallbackInfo ci) {
+    private void flywheel$beginSelection(CallbackInfo ci) {
         flywheel$staticSections.clear();
     }
 

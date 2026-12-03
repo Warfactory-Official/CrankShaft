@@ -2,13 +2,27 @@
 // Copyright (C) 2026 movblock
 package me.mlbv.meshlet.mesh.gl;
 
-import dev.engine_room.flywheel.backend.FlwBackend;
+import dev.engine_room.flywheel.api.backend.Backend;
+import dev.engine_room.flywheel.api.backend.BackendManager;
 import dev.engine_room.flywheel.backend.BackendConfig;
+import dev.engine_room.flywheel.backend.BackendUnavailableException;
+import dev.engine_room.flywheel.backend.Backends;
 import dev.engine_room.flywheel.backend.OitConfig;
-import dev.engine_room.flywheel.backend.compile.*;
+import dev.engine_room.flywheel.backend.TerrainMode;
+import dev.engine_room.flywheel.backend.compile.FlwPrograms;
+import dev.engine_room.flywheel.backend.compile.GlMeshTerrainPrograms;
+import dev.engine_room.flywheel.backend.compile.OitMode;
+import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
+import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
+import dev.engine_room.flywheel.backend.compile.WarmupCache;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainFog;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainMeshDrawStrategy;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainTranslucentMeshDrawStrategy;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainVertexFormat;
 import dev.engine_room.flywheel.backend.gl.shader.MeshGlPrograms;
 import dev.engine_room.flywheel.backend.glsl.SourceComponent;
 import me.mlbv.meshlet.mesh.shared.MeshShaderPrep;
@@ -18,387 +32,362 @@ import org.lwjgl.opengl.GL43C;
 import org.lwjgl.opengl.NVMeshShader;
 
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
 import java.util.function.Consumer;
 
-// Each program is assembled through flywheel's shared Compilation pipeline, then compiled/linked with the raw-GL
-// pattern that mirrors the working MeshHelloTriangle (driver log surfaced verbatim on failure), multi-stage NV.
-public final class GlMeshPipelines {
-    private int terrainProgramSolid = 0;
-    private int terrainProgramCutout = 0;
-    private int commandBuilderProgram = 0;
-    private boolean builderFailed = false;
-    private int lastOpaqueConfigKey = -1;
-    private List<Identifier> lastOverlaySources = List.of();
-    private final Map<OverlayKey, int[]> opaqueVariants = new HashMap<>();
-    private int translucentBuilderProgram = 0;
-    private int translucentGatherProgram = 0;
-    private int translucentProgramDepthRange = 0;
-    private int translucentProgramCoeffs = 0;
-    private int translucentProgramEvaluate = 0;
-    private boolean translucentFailed = false;
-    private boolean translucentWaveletFailed = false;
-    private final int[] translucentMlabPrograms = new int[OitInsertMode.values().length];
-    private boolean translucentMlabFailed = false;
-    private TranslucentKey translucentKey, translucentMlabKey;
-    private final Map<TranslucentKey, int[]> translucentVariants = new HashMap<>(), translucentMlabVariants = new HashMap<>();
+// Programs assemble through flywheel's shared Compilation pipeline and link as raw multi-stage NV GL programs, which
+// the program harness and the native batch do not cover.
+public final class GlMeshPipelines implements GlMeshTerrainPrograms {
+    private static final String TAG = "gl_mesh_shader";
+    private static final String GUEST_TAG = "iris_mesh_shader";
 
-    public GlMeshPipelines() {
+    private final WarmupCache<Globals, Integer> commandBuilders = new WarmupCache<>(_ -> buildCommandBuilder());
+    private final WarmupCache<OpaqueKey, Opaque> opaquePrograms = new WarmupCache<>(GlMeshPipelines::buildOpaque);
+    private final WarmupCache<GatherKey, Gather> gathers = new WarmupCache<>(GlMeshPipelines::buildGather);
+    private final WarmupCache<WaveletKey, Wavelet> wavelets = new WarmupCache<>(GlMeshPipelines::buildWavelet);
+    // The shader-pack guest's command passes, keyed by the vertex stride they address.
+    private final WarmupCache<Integer, Converter> converters = new WarmupCache<>(GlMeshPipelines::buildConverter);
+    private final WarmupCache<Integer, Recovery> recoveries = new WarmupCache<>(GlMeshPipelines::buildRecovery);
+    private final WarmupCache<Integer, Integer> compactors = new WarmupCache<>(GlMeshPipelines::buildCompactor);
+
+    @Override
+    public void warm() {
+        Identifier backend = Backend.REGISTRY.getIdOrThrow(BackendManager.currentBackend());
+        TerrainMode terrain = BackendConfig.INSTANCE.terrainMode();
+        if (Backends.GL_MESH_SHADER_ID.equals(backend)) {
+            warmNative(terrain);
+        } else if (Backends.IRIS_MESH_SHADER_ID.equals(backend)) {
+            warmGuest(terrain);
+        }
     }
 
-    private static Consumer<Compilation> translucentMlabFragDefines(OitInsertMode mode, boolean linear) {
-        return ctx -> {
-            RenderPassShaders.mlabProducerDefines(ctx, mode);
-            if (linear) {
-                ctx.define(TerrainAtlasFilter.LINEAR_DEFINE);
+    private void warmNative(TerrainMode terrain) {
+        Globals globals = Globals.current();
+        List<List<Identifier>> overlays = TerrainOverlayPipelines.warmVariants();
+        if (terrain.ownsOpaque()) {
+            commandBuilders.warm(globals);
+            for (int features : MeshFeatureConfig.warmKeys()) {
+                for (List<Identifier> sources : overlays) opaquePrograms.warm(new OpaqueKey(globals, features, sources));
             }
-        };
+        }
+        // Insert OIT frames draw translucent terrain through the MDI producers.
+        if (terrain.compositesTranslucent() && OitConfig.resolveInsertMode() == null) {
+            boolean linear = TerrainAtlasFilter.linear();
+            for (List<Identifier> sources : overlays) {
+                gathers.warm(new GatherKey(globals, !sources.isEmpty()));
+                wavelets.warm(new WaveletKey(globals, linear, sources));
+            }
+        }
     }
 
-    private static int compileShader(int glType, String path) {
-        return compileShader(glType, path, _ -> {
-        });
+    private void warmGuest(TerrainMode terrain) {
+        int stride = TerrainVertexFormat.strideBytes();
+        converters.warm(stride);
+        if (terrain.ownsOpaque()) {
+            recoveries.warm(stride);
+            if (GuestTerrainGate.CACHE_RECOVERY) compactors.warm(stride);
+        }
     }
 
-    // Assemble via flywheel's Compilation pipeline: #version + config-global defines + this call's extras, then
-    // meshlet's include-resolved body (its own #version stripped -- Compilation emits it).
-    private static int compileShader(int glType, String path, Consumer<Compilation> extraDefines) {
-        return compileShader(glType, path, extraDefines, List.of());
+    @Override
+    public TerrainMeshDrawStrategy opaqueStrategy() {
+        return new GlPrimaryTerrainRasterizer(this);
     }
 
-    private static int compileShader(int glType, String path, Consumer<Compilation> extraDefines,
-                                     List<SourceComponent> tail) {
-        var roots = new ArrayList<SourceComponent>();
-        var overlays = TerrainOverlayDraw.sources();
-        boolean overlay = path.startsWith("terrain/gl/translucent_") && !overlays.isEmpty();
-        if (overlay && glType == GL20C.GL_FRAGMENT_SHADER)
-            roots.addAll(TerrainOverlayPipelines.prelude(overlays, "0.1"));
-        roots.add(FlwPrograms.SOURCES.get(meshletId(path)));
-        roots.addAll(tail);
-        String src = ShaderAssembly.assemble(ctx -> {
-            MeshShaderPrep.applyGlobalDefines(ctx);
+    @Override
+    public TerrainTranslucentMeshDrawStrategy translucentStrategy() {
+        return new GlTranslucentTerrainRasterizer(this);
+    }
+
+    @Override
+    public TerrainMeshDrawStrategy guestStrategy() {
+        return new IrisTerrainRasterizer(this);
+    }
+
+    int commandBuilder() {
+        return commandBuilders.get(Globals.current());
+    }
+
+    Opaque opaque() {
+        return opaquePrograms.get(new OpaqueKey(Globals.current(), MeshFeatureConfig.currentKey(),
+                TerrainOverlayDraw.sources()));
+    }
+
+    Gather gather() {
+        return gathers.get(new GatherKey(Globals.current(), !TerrainOverlayDraw.isEmpty()));
+    }
+
+    Wavelet wavelet() {
+        return wavelets.get(new WaveletKey(Globals.current(), TerrainAtlasFilter.linear(), TerrainOverlayDraw.sources()));
+    }
+
+    Converter converter() {
+        return converters.get(TerrainVertexFormat.strideBytes());
+    }
+
+    Recovery recovery() {
+        return recoveries.get(TerrainVertexFormat.strideBytes());
+    }
+
+    int compactor() {
+        return compactors.get(TerrainVertexFormat.strideBytes());
+    }
+
+    private static int buildCommandBuilder() {
+        int shader = compile(GL43C.GL_COMPUTE_SHADER, "terrain/gl/command_buffer_builder.comp", ShaderAssembly.NO_EXTRA);
+        try {
+            return link(TAG, "command_builder", shader);
+        } finally {
+            GL20C.glDeleteShader(shader);
+        }
+    }
+
+    private static Opaque buildOpaque(OpaqueKey key) {
+        int features = key.features();
+        List<Identifier> overlays = key.overlays();
+        boolean overlay = !overlays.isEmpty();
+        Consumer<Compilation> stages = ctx -> {
+            MeshFeatureConfig.applyFeatureDefines(ctx, features);
             if (overlay) {
                 ctx.define("_FLW_TERRAIN_OVERLAY");
-                ctx.define("_FLW_TERRAIN_RECEIVER_DATA");
                 ctx.define("_FLW_TERRAIN_EXPLICIT_VARYINGS");
             }
-            extraDefines.accept(ctx);
+        };
+        Consumer<Compilation> fragment = stages.andThen(ctx -> {
+            MeshFeatureConfig.applyFragExtensions(ctx, features);
+            if (overlay) {
+                ctx.define("main", "_flw_terrainBase");
+                ctx.define("_FLW_TERRAIN_BLOCK_INPUT");
+                ctx.define("_flw_terrainPosition", "v_in.terrainPosition");
+                ctx.define("_flw_terrainReceiver", "v_in.terrainReceiver");
+            }
+        });
+        List<SourceComponent> tail = overlay ? TerrainOverlayPipelines.tail(overlays) : List.of();
+        int task = 0, mesh = 0, solidFragment = 0, cutoutFragment = 0, solid = 0;
+        try {
+            task = compile(NVMeshShader.GL_TASK_SHADER_NV, "terrain/gl/task.task", stages);
+            mesh = compile(NVMeshShader.GL_MESH_SHADER_NV, "terrain/gl/mesh.mesh", stages);
+            solidFragment = compile(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/frag.frag",
+                    fragment.andThen(ctx -> ctx.define("MESHLET_SOLID_PASS")), List.of(), tail);
+            cutoutFragment = compile(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/frag.frag", fragment, List.of(), tail);
+            solid = link(TAG, "terrain_solid", task, mesh, solidFragment);
+            return new Opaque(solid, link(TAG, "terrain_cutout", task, mesh, cutoutFragment));
+        } catch (Throwable failure) {
+            deletePrograms(solid);
+            throw failure;
+        } finally {
+            deleteShaders(task, mesh, solidFragment, cutoutFragment);
+        }
+    }
+
+    private static Gather buildGather(GatherKey key) {
+        Consumer<Compilation> defines = receiverDefines(key.receivers());
+        int builder = 0, gather = 0, builderProgram = 0;
+        try {
+            builder = compile(GL43C.GL_COMPUTE_SHADER, "terrain/gl/translucent_command_buffer_builder.comp", defines);
+            gather = compile(GL43C.GL_COMPUTE_SHADER, "terrain/gl/translucent_gather.comp", defines);
+            builderProgram = link(TAG, "translucent_command_builder", builder);
+            return new Gather(builderProgram, link(TAG, "translucent_gather", gather));
+        } catch (Throwable failure) {
+            deletePrograms(builderProgram);
+            throw failure;
+        } finally {
+            deleteShaders(builder, gather);
+        }
+    }
+
+    private static Wavelet buildWavelet(WaveletKey key) {
+        boolean receivers = !key.overlays().isEmpty();
+        List<SourceComponent> prelude = receivers ? TerrainOverlayPipelines.prelude(key.overlays(), "0.1") : List.of();
+        int vertex = 0, depthRange = 0, coefficients = 0, evaluate = 0, depthRangeProgram = 0, coefficientsProgram = 0;
+        try {
+            vertex = compile(GL20C.GL_VERTEX_SHADER, "terrain/gl/translucent_pull.vert", receiverDefines(receivers));
+            depthRange = compileWavelet(OitMode.DEPTH_RANGE, key.linear(), receivers, prelude);
+            coefficients = compileWavelet(OitMode.GENERATE_COEFFICIENTS, key.linear(), receivers, prelude);
+            evaluate = compileWavelet(OitMode.EVALUATE, key.linear(), receivers, prelude);
+            depthRangeProgram = link(TAG, "translucent_depth_range", vertex, depthRange);
+            coefficientsProgram = link(TAG, "translucent_coefficients", vertex, coefficients);
+            return new Wavelet(depthRangeProgram, coefficientsProgram,
+                    link(TAG, "translucent_evaluate", vertex, evaluate));
+        } catch (Throwable failure) {
+            deletePrograms(depthRangeProgram, coefficientsProgram);
+            throw failure;
+        } finally {
+            deleteShaders(vertex, depthRange, coefficients, evaluate);
+        }
+    }
+
+    private static int compileWavelet(OitMode mode, boolean linear, boolean receivers, List<SourceComponent> prelude) {
+        return compile(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/translucent_frag.frag",
+                receiverDefines(receivers).andThen(ctx -> {
+                    ctx.define(mode.define);
+                    if (OitConfig.coefficientArray()) {
+                        ctx.define("_FLW_COEFF_ARRAY");
+                    }
+                    if (linear) {
+                        ctx.define(TerrainAtlasFilter.LINEAR_DEFINE);
+                    }
+                }), prelude, List.of());
+    }
+
+    // Overlay receiver data rides every translucent stage, from the gather through the vertex pull to the fragment.
+    private static Consumer<Compilation> receiverDefines(boolean receivers) {
+        return receivers ? ctx -> {
+            ctx.define("_FLW_TERRAIN_OVERLAY");
+            ctx.define("_FLW_TERRAIN_RECEIVER_DATA");
+            ctx.define("_FLW_TERRAIN_EXPLICIT_VARYINGS");
+        } : ShaderAssembly.NO_EXTRA;
+    }
+
+    private static Converter buildConverter(int stride) {
+        int program = guestProgram("iris/terrain/convert.comp", "convert terrain commands", stride, false);
+        return new Converter(program, GL20C.glGetUniformLocation(program, "_flw_quadsPerTask"));
+    }
+
+    private static Recovery buildRecovery(int stride) {
+        int program = guestProgram(GuestTerrainGate.CACHE_RECOVERY ? "iris/terrain/recovery_cached.comp"
+                : "iris/terrain/recovery.comp", "filter terrain recovery", stride, true);
+        return new Recovery(program, GL20C.glGetUniformLocation(program, "_flw_quadsPerTask"),
+                GL20C.glGetUniformLocation(program, "_flw_runIndex"),
+                GL20C.glGetUniformLocation(program, "_flw_taskDepth"));
+    }
+
+    private static int buildCompactor(int stride) {
+        return guestProgram("iris/terrain/compact.comp", "compact terrain recovery", stride, true);
+    }
+
+    private static int guestProgram(String path, String name, int stride, boolean subgroups) {
+        String source = ShaderAssembly.assemble(ctx -> {
+            ctx.requireExtension("GL_NV_gpu_shader5");
+            ctx.requireExtension("GL_NV_shader_buffer_load");
+            if (subgroups) {
+                ctx.requireExtension("GL_KHR_shader_subgroup_basic");
+                ctx.requireExtension("GL_KHR_shader_subgroup_arithmetic");
+            }
+            ctx.define("_FLW_VERTEX_WORDS", Integer.toString(stride / Integer.BYTES));
+            if (GuestTerrainGate.CACHE_RECOVERY) ctx.define("_FLW_CACHE_RECOVERY");
+        }, List.of(FlwPrograms.SOURCES.get(meshletId(path))));
+        int shader = compile(GUEST_TAG, GL43C.GL_COMPUTE_SHADER, name, source);
+        try {
+            int program = link(GUEST_TAG, name, shader);
+            GL20C.glDetachShader(program, shader);
+            return program;
+        } finally {
+            GL20C.glDeleteShader(shader);
+        }
+    }
+
+    private static int compile(int glType, String path, Consumer<Compilation> defines) {
+        return compile(glType, path, defines, List.of(), List.of());
+    }
+
+    // Assembles #version, config-global defines and this stage's defines ahead of meshlet's include-resolved body
+    // (its own #version stripped -- Compilation emits it).
+    private static int compile(int glType, String path, Consumer<Compilation> defines, List<SourceComponent> prelude,
+                               List<SourceComponent> tail) {
+        var roots = new ArrayList<>(prelude);
+        roots.add(FlwPrograms.SOURCES.get(meshletId(path)));
+        roots.addAll(tail);
+        String source = ShaderAssembly.assemble(ctx -> {
+            MeshShaderPrep.applyGlobalDefines(ctx);
+            defines.accept(ctx);
         }, roots);
-        return MeshGlPrograms.compileShader("gl_mesh_shader", glType, path, src);
+        return compile(TAG, glType, path, source);
+    }
+
+    private static int compile(String tag, int glType, String name, String source) {
+        int shader = MeshGlPrograms.compileShader(tag, glType, name, source);
+        if (shader == 0) throw new BackendUnavailableException("[" + tag + "] " + name + " did not compile");
+        return shader;
+    }
+
+    private static int link(String tag, String name, int... shaders) {
+        int program = MeshGlPrograms.linkProgram(tag, name, shaders);
+        if (program == 0) throw new BackendUnavailableException("[" + tag + "] " + name + " did not link");
+        return program;
+    }
+
+    // A zero name is ignored.
+    private static void deleteShaders(int... shaders) {
+        for (int shader : shaders) GL20C.glDeleteShader(shader);
+    }
+
+    // A failed build rejects its feature while the program set lives on, so it releases the programs it linked. A zero
+    // name is ignored.
+    private static void deletePrograms(int... programs) {
+        for (int program : programs) GL20C.glDeleteProgram(program);
     }
 
     private static Identifier meshletId(String path) {
         return Identifier.fromNamespaceAndPath("meshlet", path);
     }
 
-    private static Consumer<Compilation> translucentFragDefines(OitMode mode, boolean linear) {
-        return ctx -> {
-            ctx.define(mode.define);
-            if (OitConfig.coefficientArray()) {
-                ctx.define("_FLW_COEFF_ARRAY");
-            }
-            if (linear) {
-                ctx.define(TerrainAtlasFilter.LINEAR_DEFINE);
-            }
-        };
+    @Override
+    public void delete() {
+        commandBuilders.delete(GL20C::glDeleteProgram);
+        opaquePrograms.delete(Opaque::delete);
+        gathers.delete(Gather::delete);
+        wavelets.delete(Wavelet::delete);
+        converters.delete(converter -> GL20C.glDeleteProgram(converter.program()));
+        recoveries.delete(recovery -> GL20C.glDeleteProgram(recovery.program()));
+        compactors.delete(GL20C::glDeleteProgram);
     }
 
-    private static void deleteIfPresent(int... shaders) {
-        for (int s : shaders) {
-            if (s != 0) {
-                GL20C.glDeleteShader(s);
-            }
-        }
-    }
-
-    private static void deleteProgramIfPresent(int... programs) {
-        for (int p : programs) {
-            if (p != 0) {
-                GL20C.glDeleteProgram(p);
-            }
+    // MeshShaderPrep's global defines: the arena's vertex layout and the fog shape.
+    private record Globals(boolean extendedVertex, boolean sphericalFog) {
+        static Globals current() {
+            return new Globals(TerrainVertexFormat.extended(), TerrainFog.spherical());
         }
     }
 
-    public void warmUp() {
-        var terrain = BackendConfig.INSTANCE.terrainMode();
-        if (terrain.ownsOpaque()) ensureCompiled(MeshFeatureConfig.currentKey());
-        if (terrain.compositesTranslucent()) warmTranslucent();
+    private record OpaqueKey(Globals globals, int features, List<Identifier> overlays) {
     }
 
-    public void warmTranslucent() {
-        boolean linear = TerrainAtlasFilter.linear();
-        OitInsertMode mode = OitConfig.resolveInsertMode();
-        if (mode == null) {
-            ensureTranslucentCompiled(linear);
-        } else if (ensureTranslucentInfrastructure(linear)) {
-            ensureTranslucentMlabCompiled(mode, linear);
+    private record GatherKey(Globals globals, boolean receivers) {
+    }
+
+    private record WaveletKey(Globals globals, boolean linear, List<Identifier> overlays) {
+    }
+
+    record Opaque(int solid, int cutout) {
+        int program(boolean cutout) {
+            return cutout ? this.cutout : solid;
+        }
+
+        private void delete() {
+            GL20C.glDeleteProgram(solid);
+            GL20C.glDeleteProgram(cutout);
         }
     }
 
-    public int terrainProgram(boolean cutout) {
-        return cutout ? terrainProgramCutout : terrainProgramSolid;
+    record Gather(int builder, int gather) {
+        private void delete() {
+            GL20C.glDeleteProgram(builder);
+            GL20C.glDeleteProgram(gather);
+        }
     }
 
-    public int commandBuilderProgram() {
-        return commandBuilderProgram;
+    record Wavelet(int depthRange, int coefficients, int evaluate) {
+        int program(OitMode mode) {
+            return switch (mode) {
+                case DEPTH_RANGE -> depthRange;
+                case GENERATE_COEFFICIENTS -> coefficients;
+                case EVALUATE -> evaluate;
+                case OFF -> throw new IllegalArgumentException("No wavelet producer for " + mode);
+            };
+        }
+
+        private void delete() {
+            GL20C.glDeleteProgram(depthRange);
+            GL20C.glDeleteProgram(coefficients);
+            GL20C.glDeleteProgram(evaluate);
+        }
     }
 
-    public boolean ensureCompiled(int configKey) {
-        if (commandBuilderProgram == 0 && !builderFailed) {
-            int comp = compileShader(GL43C.GL_COMPUTE_SHADER, "terrain/gl/command_buffer_builder.comp");
-            int builder = comp != 0 ? MeshGlPrograms.linkProgram("gl_mesh_shader", "command_builder", comp) : 0;
-            deleteIfPresent(comp);
-            if (builder == 0) {
-                builderFailed = true;
-            } else {
-                commandBuilderProgram = builder;
-            }
-        }
-        var overlays = TerrainOverlayDraw.sources();
-        if (configKey != lastOpaqueConfigKey || !overlays.equals(lastOverlaySources)) {
-            // First call or a video-settings change: rebuild with this key's #define block. A failing config
-            // compiles ONCE (key recorded); flipping keys retries, so a buggy variant never strands a good one.
-            lastOpaqueConfigKey = configKey;
-            lastOverlaySources = overlays;
-            recompileTerrainProgram(configKey);
-        }
-        return terrainProgramSolid != 0 && terrainProgramCutout != 0 && commandBuilderProgram != 0;
+    // Uniform locations beside each program.
+    record Converter(int program, int quadsPerTask) {
     }
 
-    private void recompileTerrainProgram(int configKey) {
-        var key = new OverlayKey(configKey, lastOverlaySources);
-        var cached = opaqueVariants.get(key);
-        if (cached != null) {
-            terrainProgramSolid = cached[0];
-            terrainProgramCutout = cached[1];
-            return;
-        }
-        terrainProgramSolid = terrainProgramCutout = 0;
-        Consumer<Compilation> features = ctx -> MeshFeatureConfig.applyFeatureDefines(ctx, configKey);
-        if (!lastOverlaySources.isEmpty()) features = features.andThen(ctx -> {
-            ctx.define("_FLW_TERRAIN_OVERLAY");
-            ctx.define("_FLW_TERRAIN_EXPLICIT_VARYINGS");
-        });
-        Consumer<Compilation> fragExtras = features.andThen(
-                ctx -> MeshFeatureConfig.applyFragExtensions(ctx, configKey));
-        var tail = lastOverlaySources.isEmpty() ? List.<SourceComponent>of() : TerrainOverlayPipelines.tail(
-                lastOverlaySources);
-        if (!tail.isEmpty()) fragExtras = fragExtras.andThen(ctx -> {
-            ctx.define("main", "_flw_terrainBase");
-            ctx.define("_FLW_TERRAIN_BLOCK_INPUT");
-            ctx.define("_flw_terrainPosition", "v_in.terrainPosition");
-            ctx.define("_flw_terrainReceiver", "v_in.terrainReceiver");
-        });
-        int task = compileShader(NVMeshShader.GL_TASK_SHADER_NV, "terrain/gl/task.task", features);
-        int mesh = compileShader(NVMeshShader.GL_MESH_SHADER_NV, "terrain/gl/mesh.mesh", features);
-        int fragSolid = compileShader(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/frag.frag",
-                fragExtras.andThen(ctx -> ctx.define("MESHLET_SOLID_PASS")), tail);
-        int fragCutout = compileShader(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/frag.frag", fragExtras, tail);
-        if (task == 0 || mesh == 0 || fragSolid == 0 || fragCutout == 0) {
-            deleteIfPresent(task, mesh, fragSolid, fragCutout);
-            return;
-        }
-        int solid = MeshGlPrograms.linkProgram("gl_mesh_shader", "terrain_solid", task, mesh, fragSolid);
-        int cutout = MeshGlPrograms.linkProgram("gl_mesh_shader", "terrain_cutout", task, mesh, fragCutout);
-        deleteIfPresent(task, mesh, fragSolid, fragCutout);
-        if (solid == 0 || cutout == 0) {
-            deleteProgramIfPresent(solid, cutout);
-            return;
-        }
-        terrainProgramSolid = solid;
-        terrainProgramCutout = cutout;
-        opaqueVariants.put(key, new int[]{solid, cutout});
-        FlwBackend.LOGGER.info("[gl_mesh_shader] terrain programs linked (solid={} cutout={} configKey={})",
-                solid, cutout, configKey);
-    }
-
-    public int translucentBuilderProgram() {
-        return translucentBuilderProgram;
-    }
-
-    public int translucentGatherProgram() {
-        return translucentGatherProgram;
-    }
-
-    public int translucentProgram(OitMode mode) {
-        return switch (mode) {
-            case DEPTH_RANGE -> translucentProgramDepthRange;
-            case GENERATE_COEFFICIENTS -> translucentProgramCoeffs;
-            case EVALUATE -> translucentProgramEvaluate;
-            default -> 0;
-        };
-    }
-
-    public boolean ensureTranslucentInfrastructure(boolean linear) {
-        var sources = TerrainOverlayDraw.sources();
-        if (translucentKey == null || translucentKey.linear() != linear || !translucentKey.sources().equals(sources)) {
-            translucentKey = new TranslucentKey(linear, sources);
-            translucentProgramDepthRange = 0;
-            translucentProgramCoeffs = 0;
-            translucentProgramEvaluate = 0;
-            translucentBuilderProgram = 0;
-            translucentGatherProgram = 0;
-            translucentFailed = false;
-            translucentWaveletFailed = false;
-            var cached = translucentVariants.get(translucentKey);
-            if (cached != null) {
-                translucentProgramDepthRange = cached[0];
-                translucentProgramCoeffs = cached[1];
-                translucentProgramEvaluate = cached[2];
-                translucentBuilderProgram = cached[3];
-                translucentGatherProgram = cached[4];
-            }
-        }
-        if (translucentFailed) {
-            return false;
-        }
-        if (translucentBuilderProgram != 0 && translucentGatherProgram != 0) return true;
-
-        int gather = compileShader(GL43C.GL_COMPUTE_SHADER, "terrain/gl/translucent_gather.comp");
-        int comp = compileShader(GL43C.GL_COMPUTE_SHADER, "terrain/gl/translucent_command_buffer_builder.comp");
-        if (gather == 0 || comp == 0) {
-            deleteIfPresent(gather, comp);
-            translucentFailed = true;
-            return false;
-        }
-        int builder = MeshGlPrograms.linkProgram("gl_mesh_shader", "translucent_command_builder", comp);
-        int gatherProg = MeshGlPrograms.linkProgram("gl_mesh_shader", "translucent_gather", gather);
-        deleteIfPresent(gather, comp);
-        if (builder == 0 || gatherProg == 0) {
-            deleteProgramIfPresent(builder, gatherProg);
-            translucentFailed = true;
-            return false;
-        }
-        translucentBuilderProgram = builder;
-        translucentGatherProgram = gatherProg;
-        var cached = translucentVariants.computeIfAbsent(translucentKey, _ -> new int[5]);
-        cached[3] = builder;
-        cached[4] = gatherProg;
-        return true;
-    }
-
-    public boolean ensureTranslucentCompiled(boolean linear) {
-        if (!ensureTranslucentInfrastructure(linear) || translucentWaveletFailed) return false;
-        if (translucentProgramDepthRange != 0 && translucentProgramCoeffs != 0
-                && translucentProgramEvaluate != 0) return true;
-
-        int vert = compileShader(GL20C.GL_VERTEX_SHADER, "terrain/gl/translucent_pull.vert");
-        int fragDepthRange = compileShader(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/translucent_frag.frag",
-                translucentFragDefines(OitMode.DEPTH_RANGE, linear));
-        int fragCoeffs = compileShader(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/translucent_frag.frag",
-                translucentFragDefines(OitMode.GENERATE_COEFFICIENTS, linear));
-        int fragEvaluate = compileShader(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/translucent_frag.frag",
-                translucentFragDefines(OitMode.EVALUATE, linear));
-
-        if (vert == 0 || fragDepthRange == 0 || fragCoeffs == 0 || fragEvaluate == 0) {
-            deleteIfPresent(vert, fragDepthRange, fragCoeffs, fragEvaluate);
-            translucentWaveletFailed = true;
-            return false;
-        }
-
-        int progDepthRange = MeshGlPrograms.linkProgram("gl_mesh_shader", "translucent_depth_range", vert,
-                fragDepthRange);
-        int progCoeffs = MeshGlPrograms.linkProgram("gl_mesh_shader", "translucent_coefficients", vert, fragCoeffs);
-        int progEvaluate = MeshGlPrograms.linkProgram("gl_mesh_shader", "translucent_evaluate", vert, fragEvaluate);
-        deleteIfPresent(vert, fragDepthRange, fragCoeffs, fragEvaluate);
-
-        if (progDepthRange == 0 || progCoeffs == 0 || progEvaluate == 0) {
-            deleteProgramIfPresent(progDepthRange, progCoeffs, progEvaluate);
-            translucentWaveletFailed = true;
-            return false;
-        }
-
-        translucentProgramDepthRange = progDepthRange;
-        translucentProgramCoeffs = progCoeffs;
-        translucentProgramEvaluate = progEvaluate;
-        var cached = translucentVariants.get(translucentKey);
-        cached[0] = progDepthRange;
-        cached[1] = progCoeffs;
-        cached[2] = progEvaluate;
-        FlwBackend.LOGGER.info("[gl_mesh_shader] translucent programs linked (depth_range={} coefficients={} "
-                        + "evaluate={} command_builder={} gather={})", progDepthRange, progCoeffs, progEvaluate,
-                translucentBuilderProgram, translucentGatherProgram);
-        return true;
-    }
-
-    public int translucentMlabProgram(OitInsertMode mode) {
-        return translucentMlabPrograms[mode.ordinal()];
-    }
-
-    public boolean ensureTranslucentMlabCompiled(OitInsertMode mode, boolean linear) {
-        var sources = TerrainOverlayDraw.sources();
-        if (translucentMlabKey == null || translucentMlabKey.linear() != linear || !translucentMlabKey.sources()
-                                                                                                      .equals(sources)) {
-            translucentMlabKey = new TranslucentKey(linear, sources);
-            Arrays.fill(translucentMlabPrograms, 0);
-            translucentMlabFailed = false;
-            var cached = translucentMlabVariants.computeIfAbsent(translucentMlabKey,
-                    _ -> new int[OitInsertMode.values().length]);
-            System.arraycopy(cached, 0, translucentMlabPrograms, 0, cached.length);
-        }
-        if (translucentMlabFailed) {
-            return false;
-        }
-        int idx = mode.ordinal();
-        if (translucentMlabPrograms[idx] != 0) {
-            return true;
-        }
-        int vert = compileShader(GL20C.GL_VERTEX_SHADER, "terrain/gl/translucent_pull.vert");
-        int frag = compileShader(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/translucent_frag.frag",
-                translucentMlabFragDefines(mode, linear));
-        if (vert == 0 || frag == 0) {
-            deleteIfPresent(vert, frag);
-            translucentMlabFailed = true;
-            return false;
-        }
-        int prog = MeshGlPrograms.linkProgram("gl_mesh_shader",
-                "translucent_mlab_" + mode.name().toLowerCase(Locale.ROOT), vert, frag);
-        deleteIfPresent(vert, frag);
-        if (prog == 0) {
-            translucentMlabFailed = true;
-            return false;
-        }
-        translucentMlabPrograms[idx] = prog;
-        translucentMlabVariants.get(translucentMlabKey)[idx] = prog;
-        FlwBackend.LOGGER.info("[gl_mesh_shader] translucent mlab program linked (mode={} handle={})", mode, prog);
-        return true;
-    }
-
-    public void destroy() {
-        for (var programs : opaqueVariants.values()) deleteProgramIfPresent(programs);
-        opaqueVariants.clear();
-        terrainProgramSolid = terrainProgramCutout = 0;
-        lastOverlaySources = List.of();
-        if (commandBuilderProgram != 0) {
-            GL20C.glDeleteProgram(commandBuilderProgram);
-            commandBuilderProgram = 0;
-        }
-        for (var variant : translucentVariants.values()) deleteProgramIfPresent(variant);
-        translucentVariants.clear();
-        translucentKey = null;
-        translucentProgramDepthRange = 0;
-        translucentProgramCoeffs = 0;
-        translucentProgramEvaluate = 0;
-        translucentBuilderProgram = 0;
-        translucentGatherProgram = 0;
-        for (var variant : translucentMlabVariants.values()) deleteProgramIfPresent(variant);
-        translucentMlabVariants.clear();
-        translucentMlabKey = null;
-        Arrays.fill(translucentMlabPrograms, 0);
-        translucentMlabFailed = false;
-        builderFailed = false;
-        lastOpaqueConfigKey = -1;
-        translucentFailed = false;
-        translucentWaveletFailed = false;
-    }
-
-    private record OverlayKey(int config, List<Identifier> sources) {
-    }
-
-    private record TranslucentKey(boolean linear, List<Identifier> sources) {
+    record Recovery(int program, int quadsPerTask, int runIndex, int taskDepth) {
     }
 }

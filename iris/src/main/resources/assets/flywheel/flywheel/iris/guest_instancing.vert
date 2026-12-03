@@ -8,7 +8,7 @@ layout(std140) uniform _FlwEmbed {
 };
 #endif
 
-#ifdef _FLW_GUEST_PREV_INSTANCES
+#if defined(_FLW_GUEST_PREV_INSTANCES) && !defined(_FLW_GUEST_STORAGE_HISTORY)
 uniform usamplerBuffer _flw_movedInstances;
 #endif
 
@@ -62,25 +62,36 @@ void _flw_guestVertex() {
     #endif
 
     #ifdef _FLW_GUEST_PREV_INSTANCES
-    // Unwritten under an unchanged pose, an instance stood last frame where it stands now, unless its type animates
-    // from time.
+    // Unwritten under an unchanged pose, an instance stood last frame where it stands now, unless its type or material
+    // animates it from time.
+    #ifdef _FLW_GUEST_STORAGE_HISTORY
+    bool moved = _flw_instanceMoved(instanceOffset);
+    #else
     int movedWord = instanceSlot >> 5;
     bool moved = movedWord < textureSize(_flw_movedInstances)
             && (texelFetch(_flw_movedInstances, movedWord).x & 1u << uint(instanceSlot & 31)) != 0u;
-    #ifdef FLW_EMBEDDED
-    moved = moved || _flw_embedPosePrev != _flw_embedPose;
     #endif
     #ifdef _FLW_GUEST_TIME_ANIMATED
     bool previousPass = true;
     #else
     bool previousPass = moved;
+    #ifdef FLW_EMBEDDED
+    previousPass = previousPass || _flw_embedPosePrev != _flw_embedPose;
+    #endif
+    #endif
+    #ifdef _FLW_GUEST_STORAGE_HISTORY
+    previousPass = previousPass && _flw_hasPreviousFrame;
     #endif
     vec4 previousPos;
     if (previousPass) {
         _flw_guestTime(true);
         _flw_meshLayout();
         if (moved) {
+            #ifdef _FLW_GUEST_STORAGE_HISTORY
+            flw_instanceVertex(_flw_unpackPrevInstance(instanceOffset));
+            #else
             flw_instanceVertex(_flw_unpackPrevInstance(instanceSlot));
+            #endif
         } else {
             flw_instanceVertex(instance);
         }

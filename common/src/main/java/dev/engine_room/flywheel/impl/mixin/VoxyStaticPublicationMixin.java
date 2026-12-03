@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.mixin;
 
-#if MC >= 26.3
-
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import dev.engine_room.flywheel.impl.far.VoxyStaticSyncPayload;
@@ -62,5 +60,3 @@ abstract class VoxyStaticPublicationMixin {
         }
     }
 }
-
-#endif

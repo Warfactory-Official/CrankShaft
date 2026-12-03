@@ -31,6 +31,7 @@ import dev.engine_room.flywheel.backend.engine.BerFamily;
 import dev.engine_room.flywheel.backend.engine.OitTransparency;
 import dev.engine_room.flywheel.backend.engine.instancing.InstancingDrawSelector;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainFog;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainVertexFormat;
 import dev.engine_room.flywheel.backend.engine.uniform.DebugMode;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
@@ -82,9 +83,7 @@ public final class OitPipelines {
     private static final Map<Identifier, VertexAssembly> VERTEX_ASSEMBLY = new HashMap<>();
     private static final Identifier CHUNK_VERTEX = ResourceUtil.rl("codegen/oit/chunk");
     private static final Map<Identifier, ChunkFragmentKey> CHUNK_FRAGMENT_KEY = new HashMap<>();
-    private static final Identifier CHUNK_SODIUM_VERTEX = ResourceUtil.rl("codegen/oit/chunk_sodium");
-    private static final Identifier CHUNK_SODIUM_VERTEX_MDI = ResourceUtil.rl("codegen/oit/chunk_sodium_mdi");
-    private static final Identifier CHUNK_SODIUM_VERTEX_MDI_FADE = ResourceUtil.rl("codegen/oit/chunk_sodium_mdi_fade");
+    private static final Map<Identifier, ChunkVertex> SODIUM_VERTEX = new HashMap<>();
     private static final Consumer<Compilation> DRAW_PARAMETERS = ctx -> ctx.requireExtension(
             "GL_ARB_shader_draw_parameters");
     private static final Identifier[] BER_VERTEX = new Identifier[BerFamily.VALUES.length];
@@ -104,14 +103,9 @@ public final class OitPipelines {
             if (id.equals(CHUNK_VERTEX)) {
                 yield RenderPassShaders.assembleChunkOitVertex();
             }
-            if (id.equals(CHUNK_SODIUM_VERTEX)) {
-                yield RenderPassShaders.assembleSodiumChunkOitVertex(false, false);
-            }
-            if (id.equals(CHUNK_SODIUM_VERTEX_MDI)) {
-                yield RenderPassShaders.assembleSodiumChunkOitVertex(true, false, DRAW_PARAMETERS);
-            }
-            if (id.equals(CHUNK_SODIUM_VERTEX_MDI_FADE)) {
-                yield RenderPassShaders.assembleSodiumChunkOitVertex(true, true, DRAW_PARAMETERS);
+            ChunkVertex sodiumVertex = SODIUM_VERTEX.get(id);
+            if (sodiumVertex != null) {
+                yield sodiumVertex.assembleSodium(List.of());
             }
             BerFamily berFamily = BER_VERTEX_FAMILY.get(id);
             if (berFamily != null) {
@@ -201,14 +195,8 @@ public final class OitPipelines {
     private static final StatePipelines<ProducersKey, ProducerState> PRODUCERS = new StatePipelines<>(
             (key, state, _) -> buildProducers(key, state),
             (_, pipeline) -> RenderPipelineCompiler.request(pipeline, SHADER_SOURCE, null));
-    private static final Map<ChunkFragmentKey, RenderPipeline> CHUNK_CACHE = new HashMap<>();
-    #if MC >= 26.3
-    private static final Map<ChunkFragmentKey, RenderPipeline> CHUNK_MULTIDRAW_CACHE = new HashMap<>();
-    private static final Map<ChunkMlabKey, RenderPipeline> CHUNK_MULTIDRAW_MLAB_CACHE = new HashMap<>();
-    #endif
-    private static final Map<ChunkFragmentKey, RenderPipeline> CHUNK_SODIUM_CACHE = new HashMap<>();
-    private static final Map<ChunkFragmentKey, RenderPipeline> CHUNK_SODIUM_SETTLED_CACHE = new HashMap<>();
-    private static final Map<ChunkFragmentKey, RenderPipeline> CHUNK_SODIUM_FADING_CACHE = new HashMap<>();
+    // Superseded variants (Iris's chunk vertex type, Sodium's fog shape and pixel filter) stay cached.
+    private static final Map<ChunkKey, RenderPipeline> CHUNKS = new HashMap<>();
     private static final Map<BerKey, RenderPipeline> BER_CACHE = new HashMap<>();
     private static final StatePipelines<UberProducersKey, ProducerState> UBER_PRODUCERS = new StatePipelines<>(
             OitPipelines::buildUberProducers,
@@ -217,8 +205,10 @@ public final class OitPipelines {
             BlendFactor.ONE_MINUS_SRC_ALPHA, BlendFactor.ONE, BlendFactor.ONE_MINUS_SRC_ALPHA);
     static final ColorTargetState MLAB_NO_COLOR = new ColorTargetState(Optional.empty(), GpuFormat.RGBA8_UNORM,
             ColorTargetState.WRITE_NONE);
+    #if MC < 26.3
     static final List<String> MLAB_LAYER_SAMPLERS = List.of("_flw_layerColor", "_flw_layerDepth", "_flw_layerColor1",
             "_flw_layerDepth1", "_flw_layerColor2", "_flw_layerDepth2", "_flw_layerColor3", "_flw_layerDepth3");
+    #endif
     private static final StatePipelines<MlabUberKey, ProducerState> UBER_MLAB = new StatePipelines<>(
             (key, state, generation) -> new RenderPipeline[]{buildUberMlab(key, state, generation)},
             (key, pipeline) -> RenderPipelineCompiler.request(pipeline, SHADER_SOURCE,
@@ -227,10 +217,8 @@ public final class OitPipelines {
             (key, state, _) -> new RenderPipeline[]{buildInstancedMlab(key, state)},
             (key, pipeline) -> RenderPipelineCompiler.request(pipeline, SHADER_SOURCE,
                     ProgramAvailability.insert(key.fragment().mode())));
-    private static final Map<ChunkMlabKey, RenderPipeline> CHUNK_MLAB_CACHE = new HashMap<>();
     private static final Map<MlabResolveKey, RenderPipeline> MLAB_RESOLVE_CACHE = new HashMap<>();
     private static final Map<BerMlabKey, RenderPipeline> BER_MLAB_CACHE = new HashMap<>();
-    private static final Map<ChunkSodiumMlabKey, RenderPipeline> CHUNK_SODIUM_MLAB_CACHE = new HashMap<>();
 
     static {
         for (BerFamily family : BerFamily.VALUES) {
@@ -251,8 +239,6 @@ public final class OitPipelines {
     private static RenderPipeline emissionPipeline;
     private static RenderPipeline depthPipeline;
     private static RenderPipeline boundsMergePipeline;
-    // Sodium-arena producers read the live chunk vertex layout; Iris swaps it, invalidating every cached pipeline.
-    private static @Nullable VertexFormat sodiumBuiltFor;
 
     private OitPipelines() {
     }
@@ -420,85 +406,183 @@ public final class OitPipelines {
     }
 
     public static RenderPipeline chunkProducer(OitMode mode) {
-        ChunkFragmentKey key = new ChunkFragmentKey(mode, TerrainAtlasFilter.linear());
-        RenderPipeline pipeline = CHUNK_CACHE.computeIfAbsent(key, OitPipelines::buildChunkProducer);
-        return surfaceProducer(pipeline);
+        return chunk(ChunkVertex.VANILLA, new Wavelet(mode));
     }
 
-    private static RenderPipeline surfaceProducer(RenderPipeline base) {
+    #if MC >= 26.3
+    public static RenderPipeline chunkProducer(OitMode mode, boolean multidraw) {
+        return chunk(multidraw ? ChunkVertex.VANILLA_MULTIDRAW : ChunkVertex.VANILLA, new Wavelet(mode));
+    }
+    #endif
+
+    public static RenderPipeline chunkSodiumProducer(OitMode mode) {
+        return chunk(ChunkVertex.SODIUM, new Wavelet(mode));
+    }
+
+    public static RenderPipeline chunkSodiumProducer(OitMode mode, boolean fading) {
+        return chunk(fading ? ChunkVertex.SODIUM_FADING : ChunkVertex.SODIUM_SETTLED, new Wavelet(mode));
+    }
+
+    public static RenderPipeline chunkMlab(OitInsertMode mode) {
+        return chunk(ChunkVertex.VANILLA, new Insert(mode));
+    }
+
+    #if MC >= 26.3
+    public static RenderPipeline chunkMlab(OitInsertMode mode, boolean multidraw) {
+        return chunk(multidraw ? ChunkVertex.VANILLA_MULTIDRAW : ChunkVertex.VANILLA, new Insert(mode));
+    }
+    #endif
+
+    public static RenderPipeline chunkSodiumMlab(OitInsertMode mode, boolean fading) {
+        return chunk(fading ? ChunkVertex.SODIUM_FADING : ChunkVertex.SODIUM_SETTLED, new Insert(mode));
+    }
+
+    /**
+     * The per-section twin of {@link #chunkSodiumMlab(OitInsertMode, boolean)}, as {@link #chunkSodiumProducer(OitMode)}.
+     */
+    public static RenderPipeline chunkSodiumMlab(OitInsertMode mode) {
+        return chunk(ChunkVertex.SODIUM, new Insert(mode));
+    }
+
+    /**
+     * Warm-up: vanilla's translucent chunk producers of {@code mode}, with their terrain overlay variants.
+     */
+    public static void warmChunkProducers(OitMode mode) {
+        warmChunk(ChunkVertex.VANILLA, new Wavelet(mode));
+        #if MC >= 26.3
+        warmChunk(ChunkVertex.VANILLA_MULTIDRAW, new Wavelet(mode));
+        #endif
+    }
+
+    /**
+     * Warm-up on a GL host: the Sodium-arena producers of {@code mode} (per section and, with GPU terrain, multi-draw
+     * settled and fading), with their terrain overlay variants.
+     */
+    public static void warmSodiumChunkProducers(OitMode mode) {
+        warmSodiumChunks(new Wavelet(mode));
+    }
+
+    /**
+     * {@link #warmChunkProducers}'s insert twin.
+     */
+    public static void warmChunkMlab(OitInsertMode mode) {
+        warmChunk(ChunkVertex.VANILLA, new Insert(mode));
+        #if MC >= 26.3
+        warmChunk(ChunkVertex.VANILLA_MULTIDRAW, new Insert(mode));
+        #endif
+    }
+
+    /**
+     * {@link #warmSodiumChunkProducers}'s insert twin.
+     */
+    public static void warmSodiumChunkMlab(OitInsertMode mode) {
+        warmSodiumChunks(new Insert(mode));
+    }
+
+    private static void warmSodiumChunks(ChunkStage stage) {
+        warmChunk(ChunkVertex.SODIUM, stage);
+        if (GlCompat.SUPPORTS_TERRAIN) {
+            warmChunk(ChunkVertex.SODIUM_SETTLED, stage);
+            warmChunk(ChunkVertex.SODIUM_FADING, stage);
+        }
+    }
+
+    private static void warmChunk(ChunkVertex vertex, ChunkStage stage) {
+        var base = chunkBase(vertex, stage);
+        RenderPipelineCompiler.precompile(base, SHADER_SOURCE);
+        TerrainOverlayPipelines.warmProducer(base, overlays -> chunkOverlaySource(base, overlays));
+    }
+
+    private static RenderPipeline chunk(ChunkVertex vertex, ChunkStage stage) {
+        var base = chunkBase(vertex, stage);
         var overlays = TerrainOverlayDraw.sources();
         if (overlays.isEmpty()) {
             RenderPipelineCompiler.precompile(base, SHADER_SOURCE);
             return base;
         }
-        return TerrainOverlayPipelines.producer(base, (_, type) -> {
-            #if MC >= 26.3
-            var id = base.getShaders().get(type);
-            #else
-            var id = type == ShaderType.VERTEX ? base.getVertexShader() : base.getFragmentShader();
-            #endif
-            return switch (type) {
-                case VERTEX -> {
-                    if (id.equals(CHUNK_VERTEX)) yield RenderPassShaders.assembleChunkOitVertex(
-                            base.getShaderDefines().flags().contains("MULTIDRAW_TERRAIN"), overlays);
-                    boolean mdi = id.equals(CHUNK_SODIUM_VERTEX_MDI) || id.equals(CHUNK_SODIUM_VERTEX_MDI_FADE);
-                    if (!mdi && !id.equals(CHUNK_SODIUM_VERTEX))
-                        throw new IllegalStateException("Unknown terrain OIT vertex: " + id);
-                    yield RenderPassShaders.assembleSodiumChunkOitVertex(mdi, id.equals(CHUNK_SODIUM_VERTEX_MDI_FADE),
-                            mdi ? DRAW_PARAMETERS : ShaderAssembly.NO_EXTRA, overlays);
-                }
-                case FRAGMENT -> {
-                    var wavelet = CHUNK_FRAGMENT_KEY.get(id);
-                    if (wavelet != null)
-                        yield RenderPassShaders.assembleChunkOitFragment(wavelet.mode(), wavelet.linear(),
-                                ShaderAssembly.NO_EXTRA, overlays);
-                    var insert = CHUNK_MLAB_KEY.get(id);
-                    if (insert == null) throw new IllegalStateException("Unknown terrain OIT fragment: " + id);
-                    yield RenderPassShaders.assembleChunkMlabFragment(insert.mode(), insert.linear(),
-                            ShaderAssembly.NO_EXTRA, overlays);
-                }
-            };
-        });
+        return TerrainOverlayPipelines.producer(base, chunkOverlaySource(base, overlays));
     }
 
-    private static RenderPipeline buildChunkProducer(ChunkFragmentKey key) {
-        return buildChunkProducer(key, false);
+    private static RenderPipeline chunkBase(ChunkVertex vertex, ChunkStage stage) {
+        boolean sodium = vertex.sodium();
+        return CHUNKS.computeIfAbsent(new ChunkKey(vertex, stage, TerrainAtlasFilter.linear(),
+                sodium ? TerrainVertexFormat.current() : DefaultVertexFormat.BLOCK, sodium && TerrainFog.spherical()),
+                OitPipelines::buildChunk);
     }
 
-    #if MC >= 26.3
-    public static RenderPipeline chunkProducer(OitMode mode, boolean multidraw) {
-        if (!multidraw) return chunkProducer(mode);
-        ChunkFragmentKey key = new ChunkFragmentKey(mode, TerrainAtlasFilter.linear());
-        RenderPipeline pipeline = CHUNK_MULTIDRAW_CACHE.computeIfAbsent(key, value -> buildChunkProducer(value, true));
-        return surfaceProducer(pipeline);
-    }
-    #endif
-
-    private static RenderPipeline buildChunkProducer(ChunkFragmentKey key, boolean multidraw) {
-        OitMode mode = key.mode();
+    // Built from the state the key was taken from, which the Sodium vertex assembly reads.
+    private static RenderPipeline buildChunk(ChunkKey key) {
+        ChunkVertex vertex = key.vertex();
+        boolean sodium = vertex.sodium();
+        String variant = sodium ? (TerrainVertexFormat.extended() ? "_ext" : "") + TerrainFog.suffix() : "";
+        String stage = switch (key.stage()) {
+            case Wavelet(OitMode mode) -> vertex.path + mode.name;
+            case Insert(OitInsertMode mode) -> "mlab/" + vertex.path + "_" + mode.name().toLowerCase(Locale.ROOT);
+        };
+        Identifier fragment = switch (key.stage()) {
+            case Wavelet(OitMode mode) -> chunkFragmentId(mode, key.linear());
+            case Insert(OitInsertMode mode) -> chunkMlabFragmentId(mode, key.linear());
+        };
+        Identifier vertexShader = CHUNK_VERTEX;
+        if (sodium) {
+            // Layout and fog shape ride the vertex shader: variants differing in either must not share a module.
+            vertexShader = ResourceUtil.rl("codegen/oit/" + vertex.path + variant);
+            SODIUM_VERTEX.putIfAbsent(vertexShader, vertex);
+        }
         RenderPipeline.Builder builder = RenderPipeline.builder()
-                                                       .withLocation(ResourceUtil.rl(
-                                                               "pipeline/oit/chunk" + mode.name
-                                                                       + (key.linear() ? "_linear" : "")
-                                                                       + (multidraw ? "_multidraw" : "")))
-                                                       .withVertexShader(CHUNK_VERTEX)
-                                                       .withFragmentShader(chunkFragmentId(mode, key.linear()))
-                                                       .withVertexBinding(0, DefaultVertexFormat.BLOCK)
-                                                       .withPrimitiveTopology(PrimitiveTopology.QUADS)
+                                                       .withLocation(ResourceUtil.rl("pipeline/oit/" + stage
+                                                               + (key.linear() ? "_linear" : "")
+                                                               + (vertex == ChunkVertex.VANILLA_MULTIDRAW
+                                                               ? "_multidraw" : "") + variant))
+                                                       .withVertexShader(vertexShader)
+                                                       .withFragmentShader(fragment)
+                                                       .withVertexBinding(0, key.format())
+                                                       .withPrimitiveTopology(sodium ? PrimitiveTopology.TRIANGLES
+                                                               : PrimitiveTopology.QUADS)
                                                        .withDepthStencilState(OIT_PRODUCER_DEPTH_STATE)
                                                        .withCull(true)
                                                        .withBindGroupLayout(BindGroupLayouts.GLOBALS)
                                                        .withBindGroupLayout(BindGroupLayouts.FOG)
                                                        .withBindGroupLayout(BindGroupLayouts.SAMPLER0_SAMPLER2)
                                                        .withBindGroupLayout(BindGroupLayouts.PROJECTION);
-        withChunkSectionLayout(builder, multidraw);
-
-        BindGroupLayout oitSamplers = chunkOitSamplers(mode);
-        if (oitSamplers != null) {
-            builder.withBindGroupLayout(oitSamplers);
+        if (sodium) builder.withBindGroupLayout(BindGroupLayouts.CHUNK_SECTION);
+        else withChunkSectionLayout(builder, vertex == ChunkVertex.VANILLA_MULTIDRAW);
+        switch (key.stage()) {
+            case Wavelet(OitMode mode) -> {
+                BindGroupLayout oitSamplers = chunkOitSamplers(mode);
+                if (oitSamplers != null) {
+                    builder.withBindGroupLayout(oitSamplers);
+                }
+                withOitColorTargets(builder, mode, sodium ? "Sodium chunk-OIT" : "Chunk-OIT");
+            }
+            case Insert _ -> builder.withColorTargetState(0, MLAB_NO_COLOR);
         }
+        return builder.build();
+    }
 
-        return withOitColorTargets(builder, mode, "Chunk-OIT").build();
+    private static PipelineShaderSource chunkOverlaySource(RenderPipeline base, List<Identifier> overlays) {
+        return (_, type) -> {
+            #if MC >= 26.3
+            var id = base.getShaders().get(type);
+            #else
+            var id = type == ShaderType.VERTEX ? base.getVertexShader() : base.getFragmentShader();
+            #endif
+            return switch (type) {
+                case VERTEX -> id.equals(CHUNK_VERTEX)
+                        ? RenderPassShaders.assembleChunkOitVertex(
+                        base.getShaderDefines().flags().contains("MULTIDRAW_TERRAIN"), overlays)
+                        : SODIUM_VERTEX.get(id).assembleSodium(overlays);
+                case FRAGMENT -> {
+                    var wavelet = CHUNK_FRAGMENT_KEY.get(id);
+                    if (wavelet != null)
+                        yield RenderPassShaders.assembleChunkOitFragment(wavelet.mode(), wavelet.linear(),
+                                ShaderAssembly.NO_EXTRA, overlays);
+                    var insert = CHUNK_MLAB_KEY.get(id);
+                    yield RenderPassShaders.assembleChunkMlabFragment(insert.mode(), insert.linear(),
+                            ShaderAssembly.NO_EXTRA, overlays);
+                }
+            };
+        };
     }
 
     private static void withChunkSectionLayout(RenderPipeline.Builder builder, boolean multidraw) {
@@ -513,63 +597,6 @@ public final class OitPipelines {
         #else
         builder.withBindGroupLayout(BindGroupLayouts.CHUNK_SECTION);
         #endif
-    }
-
-    private static void dropSodiumOnFormatChange() {
-        VertexFormat format = TerrainVertexFormat.current();
-        if (sodiumBuiltFor == format) {
-            return;
-        }
-        sodiumBuiltFor = format;
-        CHUNK_SODIUM_CACHE.clear();
-        CHUNK_SODIUM_SETTLED_CACHE.clear();
-        CHUNK_SODIUM_FADING_CACHE.clear();
-        CHUNK_SODIUM_MLAB_CACHE.clear();
-    }
-
-    public static RenderPipeline chunkSodiumProducer(OitMode mode) {
-        dropSodiumOnFormatChange();
-        ChunkFragmentKey key = new ChunkFragmentKey(mode, TerrainAtlasFilter.linear());
-        RenderPipeline pipeline = CHUNK_SODIUM_CACHE.computeIfAbsent(key,
-                k -> buildChunkSodiumProducer(k, CHUNK_SODIUM_VERTEX, "chunk_sodium"));
-        return surfaceProducer(pipeline);
-    }
-
-    public static RenderPipeline chunkSodiumProducer(OitMode mode, boolean fading) {
-        dropSodiumOnFormatChange();
-        ChunkFragmentKey key = new ChunkFragmentKey(mode, TerrainAtlasFilter.linear());
-        Map<ChunkFragmentKey, RenderPipeline> cache = fading ? CHUNK_SODIUM_FADING_CACHE : CHUNK_SODIUM_SETTLED_CACHE;
-        Identifier vsh = fading ? CHUNK_SODIUM_VERTEX_MDI_FADE : CHUNK_SODIUM_VERTEX_MDI;
-        String nameSuffix = fading ? "chunk_sodium_mdi_fade" : "chunk_sodium_mdi";
-        RenderPipeline pipeline = cache.computeIfAbsent(key, k -> buildChunkSodiumProducer(k, vsh, nameSuffix));
-        return surfaceProducer(pipeline);
-    }
-
-    private static RenderPipeline buildChunkSodiumProducer(ChunkFragmentKey key, Identifier vertexId,
-                                                           String nameSuffix) {
-        OitMode mode = key.mode();
-        RenderPipeline.Builder builder = RenderPipeline.builder()
-                                                       .withLocation(ResourceUtil.rl(
-                                                               "pipeline/oit/" + nameSuffix + mode.name + (key.linear() ? "_linear" : "")
-                                                                       + (TerrainVertexFormat.extended() ? "_ext" : "")))
-                                                       .withVertexShader(vertexId)
-                                                       .withFragmentShader(chunkFragmentId(mode, key.linear()))
-                                                       .withVertexBinding(0, TerrainVertexFormat.current())
-                                                       .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
-                                                       .withDepthStencilState(OIT_PRODUCER_DEPTH_STATE)
-                                                       .withCull(true)
-                                                       .withBindGroupLayout(BindGroupLayouts.GLOBALS)
-                                                       .withBindGroupLayout(BindGroupLayouts.FOG)
-                                                       .withBindGroupLayout(BindGroupLayouts.SAMPLER0_SAMPLER2)
-                                                       .withBindGroupLayout(BindGroupLayouts.PROJECTION)
-                                                       .withBindGroupLayout(BindGroupLayouts.CHUNK_SECTION);
-
-        BindGroupLayout oitSamplers = chunkOitSamplers(mode);
-        if (oitSamplers != null) {
-            builder.withBindGroupLayout(oitSamplers);
-        }
-
-        return withOitColorTargets(builder, mode, "Sodium chunk-OIT").build();
     }
 
     private static BindGroupLayout.Builder withCoefficientSamplers(BindGroupLayout.Builder b) {
@@ -864,9 +891,11 @@ public final class OitPipelines {
         b.withImageSampler("Sampler1")
          .withImageSampler("Sampler2")
          .withUniform("_FlwRenderOrigin", UniformType.UNIFORM_BUFFER);
+        #if MC < 26.3
         if (emission) {
             withLayerSamplers(b);
         }
+        #endif
         return b.build();
     }
 
@@ -901,9 +930,11 @@ public final class OitPipelines {
         if (key.embedded()) {
             bindings.withUniform("_FlwEmbed", UniformType.UNIFORM_BUFFER);
         }
+        #if MC < 26.3
         if (fragment.emission()) {
             withLayerSamplers(bindings);
         }
+        #endif
         RenderPipeline.Builder builder = RenderPipeline.builder(RenderPipelines.MATRICES_FOG_LIGHT_DIR_SNIPPET)
                                                        .withLocation(ResourceUtil.rl("pipeline/oit/mlab/"
                                                                + key.cacheName() + state.cacheName()))
@@ -928,53 +959,14 @@ public final class OitPipelines {
         return builder.build();
     }
 
+    #if MC < 26.3
     private static BindGroupLayout.Builder withLayerSamplers(BindGroupLayout.Builder b) {
         for (String name : MLAB_LAYER_SAMPLERS) {
             b.withImageSampler(name);
         }
         return b;
     }
-
-    public static RenderPipeline chunkMlab(OitInsertMode mode) {
-        ChunkMlabKey key = new ChunkMlabKey(mode, TerrainAtlasFilter.linear());
-        RenderPipeline pipeline = CHUNK_MLAB_CACHE.computeIfAbsent(key, OitPipelines::buildChunkMlab);
-        return surfaceProducer(pipeline);
-    }
-
-    private static RenderPipeline buildChunkMlab(ChunkMlabKey key) {
-        return buildChunkMlab(key, false);
-    }
-
-    #if MC >= 26.3
-    public static RenderPipeline chunkMlab(OitInsertMode mode, boolean multidraw) {
-        if (!multidraw) return chunkMlab(mode);
-        ChunkMlabKey key = new ChunkMlabKey(mode, TerrainAtlasFilter.linear());
-        RenderPipeline pipeline = CHUNK_MULTIDRAW_MLAB_CACHE.computeIfAbsent(key, value -> buildChunkMlab(value, true));
-        return surfaceProducer(pipeline);
-    }
     #endif
-
-    private static RenderPipeline buildChunkMlab(ChunkMlabKey key, boolean multidraw) {
-        RenderPipeline.Builder builder = RenderPipeline.builder()
-                                                       .withLocation(ResourceUtil.rl(
-                                                               "pipeline/oit/mlab/chunk_" + key.mode().name()
-                                                                                               .toLowerCase(
-                                                                                                       Locale.ROOT) + (key.linear() ? "_linear" : "") + (multidraw ? "_multidraw" : "")))
-                                                       .withVertexShader(CHUNK_VERTEX)
-                                                       .withFragmentShader(
-                                                               chunkMlabFragmentId(key.mode(), key.linear()))
-                                                       .withVertexBinding(0, DefaultVertexFormat.BLOCK)
-                                                       .withPrimitiveTopology(PrimitiveTopology.QUADS)
-                                                       .withDepthStencilState(OIT_PRODUCER_DEPTH_STATE)
-                                                       .withCull(true)
-                                                       .withBindGroupLayout(BindGroupLayouts.GLOBALS)
-                                                       .withBindGroupLayout(BindGroupLayouts.FOG)
-                                                       .withBindGroupLayout(BindGroupLayouts.SAMPLER0_SAMPLER2)
-                                                       .withBindGroupLayout(BindGroupLayouts.PROJECTION)
-                                                       .withColorTargetState(0, MLAB_NO_COLOR);
-        withChunkSectionLayout(builder, multidraw);
-        return builder.build();
-    }
 
     /**
      * {@code emission}: frames with {@code ORDER_INDEPENDENT_ADDITIVE} producers; adds {@code _flw_emission} inside the
@@ -1052,7 +1044,10 @@ public final class OitPipelines {
     }
 
     private static RenderPipeline buildMlabResolve(MlabResolveKey key) {
-        BindGroupLayout.Builder samplers = withLayerSamplers(BindGroupLayout.builder());
+        BindGroupLayout.Builder samplers = BindGroupLayout.builder();
+        #if MC < 26.3
+        withLayerSamplers(samplers);
+        #endif
         if (key.emission()) {
             samplers.withImageSampler("_flw_emission");
         }
@@ -1122,47 +1117,6 @@ public final class OitPipelines {
                              .build();
     }
 
-    public static RenderPipeline chunkSodiumMlab(OitInsertMode mode, boolean fading) {
-        return chunkSodiumMlab(new ChunkSodiumMlabKey(mode, fading ? CHUNK_SODIUM_VERTEX_MDI_FADE
-                : CHUNK_SODIUM_VERTEX_MDI, TerrainAtlasFilter.linear()));
-    }
-
-    /**
-     * The per-section twin of {@link #chunkSodiumMlab(OitInsertMode, boolean)}, as {@link #chunkSodiumProducer(OitMode)}.
-     */
-    public static RenderPipeline chunkSodiumMlab(OitInsertMode mode) {
-        return chunkSodiumMlab(new ChunkSodiumMlabKey(mode, CHUNK_SODIUM_VERTEX, TerrainAtlasFilter.linear()));
-    }
-
-    private static RenderPipeline chunkSodiumMlab(ChunkSodiumMlabKey key) {
-        dropSodiumOnFormatChange();
-        RenderPipeline pipeline = CHUNK_SODIUM_MLAB_CACHE.computeIfAbsent(key, OitPipelines::buildChunkSodiumMlab);
-        return surfaceProducer(pipeline);
-    }
-
-    private static RenderPipeline buildChunkSodiumMlab(ChunkSodiumMlabKey key) {
-        return RenderPipeline.builder()
-                             .withLocation(
-                                     ResourceUtil.rl("pipeline/oit/mlab/" + key.vertex().getPath()
-                                                                               .substring("codegen/oit/".length())
-                                             + "_" + key.mode().name()
-                                                        .toLowerCase(Locale.ROOT) + (key.linear() ? "_linear" : "")
-                                             + (TerrainVertexFormat.extended() ? "_ext" : "")))
-                             .withVertexShader(key.vertex())
-                             .withFragmentShader(chunkMlabFragmentId(key.mode(), key.linear()))
-                             .withVertexBinding(0, TerrainVertexFormat.current())
-                             .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
-                             .withDepthStencilState(OIT_PRODUCER_DEPTH_STATE)
-                             .withCull(true)
-                             .withBindGroupLayout(BindGroupLayouts.GLOBALS)
-                             .withBindGroupLayout(BindGroupLayouts.FOG)
-                             .withBindGroupLayout(BindGroupLayouts.SAMPLER0_SAMPLER2)
-                             .withBindGroupLayout(BindGroupLayouts.PROJECTION)
-                             .withBindGroupLayout(BindGroupLayouts.CHUNK_SECTION)
-                             .withColorTargetState(0, MLAB_NO_COLOR)
-                             .build();
-    }
-
     private record ProducerFragmentKey(OitMode mode, LightShader light, boolean indirect, MaterialShaders material,
                                        LightSmoothness smoothness, CutoutShader cutout, FogShader fog,
                                        DebugMode debug, boolean emission, boolean embedded) {
@@ -1224,13 +1178,45 @@ public final class OitPipelines {
     private record ChunkMlabKey(OitInsertMode mode, boolean linear) {
     }
 
+    private enum ChunkVertex {
+        VANILLA("chunk"), VANILLA_MULTIDRAW("chunk"), SODIUM("chunk_sodium"), SODIUM_SETTLED("chunk_sodium_mdi"),
+        SODIUM_FADING("chunk_sodium_mdi_fade");
+
+        private final String path;
+
+        ChunkVertex(String path) {
+            this.path = path;
+        }
+
+        boolean sodium() {
+            return this == SODIUM || this == SODIUM_SETTLED || this == SODIUM_FADING;
+        }
+
+        String assembleSodium(List<Identifier> overlays) {
+            boolean mdi = this != SODIUM;
+            return RenderPassShaders.assembleSodiumChunkOitVertex(mdi, this == SODIUM_FADING,
+                    mdi ? DRAW_PARAMETERS : ShaderAssembly.NO_EXTRA, overlays);
+        }
+    }
+
+    private sealed interface ChunkStage permits Wavelet, Insert {
+    }
+
+    private record Wavelet(OitMode mode) implements ChunkStage {
+    }
+
+    private record Insert(OitInsertMode mode) implements ChunkStage {
+    }
+
+    // Sodium-arena producers read the live chunk vertex layout, which Iris swaps, and Sodium's fog shape.
+    private record ChunkKey(ChunkVertex vertex, ChunkStage stage, boolean linear, VertexFormat format,
+                            boolean spherical) {
+    }
+
     private record MlabResolveKey(OitInsertMode mode, boolean emission) {
     }
 
     private record BerMlabKey(BerFamily family, OitInsertMode mode) {
-    }
-
-    private record ChunkSodiumMlabKey(OitInsertMode mode, Identifier vertex, boolean linear) {
     }
 
     private record InstancedMlabFragmentKey(OitInsertMode mode, boolean emission, LightShader light,

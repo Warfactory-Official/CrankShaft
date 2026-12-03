@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.iris.compile;
 
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
 import io.github.douira.glsl_transformer.ast.node.declaration.TypeAndInitDeclaration;
@@ -106,7 +107,8 @@ public final class FarDhShaders {
         });
         FRAGMENT.setTransformation((tree, root) -> {
             var farReferences = root.nodeIndex.getStream(ReferenceExpression.class)
-                                              .filter(reference -> reference.getIdentifier().getName().equals("far"))
+                                              .filter(reference -> reference.getIdentifier().getName().equals("far")
+                                                      && GlslScopes.global(reference))
                                               .toList();
             var comparisons = List.<Class<? extends BinaryExpression>>of(LessThanExpression.class,
                                           LessThanEqualExpression.class, GreaterThanExpression.class, GreaterThanEqualExpression.class)
@@ -157,7 +159,7 @@ public final class FarDhShaders {
 
     private static void injectLibrary(SingleASTTransformer<JobParameters> parser, TranslationUnit target,
                                       ASTInjectionPoint point, Compilation source) {
-        source.version(GuestShaders.glslVersion());
+        source.version(ShaderAssembly.glslVersion());
         var library = parser.parseTranslationUnit(target.getRoot(), source.assembledSource());
         target.injectNodes(point,
                 library.getChildren().stream().map(node -> node.cloneInto(target.getRoot())).toList());

@@ -9,6 +9,7 @@ import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainReceiverBuffers;
+import dev.engine_room.flywheel.backend.gl.buffer.GlDeviceAddressRetirement;
 import dev.engine_room.flywheel.backend.gl.GlTextureLevelState;
 import org.lwjgl.opengl.*;
 
@@ -43,6 +44,7 @@ final class GlMeshUtil {
         GL15C.glBindBuffer(GL31C.GL_COPY_READ_BUFFER, handle);
         if (!NVShaderBufferLoad.glIsBufferResidentNV(GL31C.GL_COPY_READ_BUFFER)) {
             NVShaderBufferLoad.glMakeBufferResidentNV(GL31C.GL_COPY_READ_BUFFER, GL15C.GL_READ_ONLY);
+            GlDeviceAddressRetirement.foreign(handle);
         }
         return NVShaderBufferLoad.glGetBufferParameterui64NV(GL31C.GL_COPY_READ_BUFFER,
                 NVShaderBufferLoad.GL_BUFFER_GPU_ADDRESS_NV);

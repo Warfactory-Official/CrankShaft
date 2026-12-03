@@ -18,6 +18,8 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.function.Supplier;
+
 @Mixin(MDICSectionRenderer.class)
 abstract class VoxyWaterRenderMixin {
     @Shadow
@@ -45,7 +47,7 @@ abstract class VoxyWaterRenderMixin {
     @WrapMethod(method = "renderTranslucent(Lme/cortex/voxy/client/core/rendering/section/backend/mdic/MDICViewport;)V")
     private void flywheel$water(MDICViewport viewport, Operation<Void> original) {
         if (pipeline instanceof NormalRenderPipeline normal) {
-            var target = new FarHost(((VoxyWaterTargetAccessor) normal).flywheel$waterColor().id,
+            Supplier<FarHost> target = () -> new FarHost(((VoxyWaterTargetAccessor) normal).flywheel$waterColor().id,
                     pipeline.fb.getDepthTex().id, viewport.width, viewport.height, viewport.projection,
                     pipeline.properties.isZero2One(), pipeline.properties.isReverseZ(), 1);
             boolean drawn = NativeLodWater.render(target, new NativeWaterReplay() {

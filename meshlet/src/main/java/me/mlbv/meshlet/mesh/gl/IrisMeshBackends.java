@@ -2,11 +2,13 @@
 // Copyright (C) 2026 movblock
 package me.mlbv.meshlet.mesh.gl;
 
-import dev.engine_room.flywheel.api.Flywheel;
 import dev.engine_room.flywheel.api.backend.Backend;
+import dev.engine_room.flywheel.backend.Backends;
 import dev.engine_room.flywheel.backend.compile.IndirectPrograms;
+import dev.engine_room.flywheel.backend.compile.ProgramAvailability;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDrawDispatcher;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainMeshDrawStrategy;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.iris.IrisRuntime;
@@ -15,7 +17,6 @@ import dev.engine_room.flywheel.iris.engine.GuestIndirectDrawManager;
 import dev.engine_room.flywheel.lib.backend.SimpleBackend;
 import net.irisshaders.iris.Iris;
 import net.minecraft.client.Minecraft;
-import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.LevelAccessor;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.opengl.GL;
@@ -32,6 +33,7 @@ final class IrisMeshBackends {
                                              .supported(
                                                      () -> !IrisRuntime.EXPERIMENTAL && GuestTerrainGate.meshEnabled() && !VkContext.isVulkanHost()
                                                              && GlCompat.SUPPORTS_TERRAIN_MESH && GL.getCapabilities().glMultiDrawMeshTasksIndirectCountNV != 0
+                                                             && ProgramAvailability.allows(ProgramAvailability.Feature.MESH)
                                                              && GL.getCapabilities().GL_KHR_shader_subgroup && GlCompat.SUBGROUP_SIZE == 32
                                                              && (GL11C.glGetInteger(
                                                              KHRShaderSubgroup.GL_SUBGROUP_SUPPORTED_FEATURES_KHR)
@@ -40,35 +42,31 @@ final class IrisMeshBackends {
                                                              KHRShaderSubgroup.GL_SUBGROUP_SUPPORTED_STAGES_KHR)
                                                              & NVMeshShader.GL_TASK_SHADER_BIT_NV) != 0
                                                              && IndirectPrograms.allLoaded() && Iris.isPackInUseQuick())
-                                             .register(
-                                                     Identifier.fromNamespaceAndPath(Flywheel.ID, "iris_mesh_shader"));
+                                             .register(Backends.IRIS_MESH_SHADER_ID);
 
     static void init() {
     }
 
     private static final class MeshGuest extends GuestEngine {
-        private static @Nullable MeshGuest terrainOwner;
-        private final @Nullable IrisTerrainRasterizer terrain;
+        private final @Nullable TerrainMeshDrawStrategy terrain;
 
         MeshGuest(LevelAccessor level) {
-            super(level, new GuestIndirectDrawManager(IndirectPrograms.get()));
+            this(level, IndirectPrograms.get());
+        }
+
+        private MeshGuest(LevelAccessor level, IndirectPrograms programs) {
+            super(level, new GuestIndirectDrawManager(programs));
             // Auxiliary VisualizationLevels own visuals, not Sodium's main-world terrain arena.
-            terrain = level == Minecraft.getInstance().level ? new IrisTerrainRasterizer() : null;
-            if (terrain != null) {
-                terrainOwner = this;
-                TerrainDrawDispatcher.setMeshDrawStrategy(terrain::draw);
-                GuestTerrainGate.meshActive = true;
-            }
+            terrain = level == Minecraft.getInstance().level ? programs.meshTerrain().guestStrategy() : null;
+            if (terrain != null) TerrainDrawDispatcher.installGuestMeshDrawStrategy(terrain);
         }
 
         @Override
         public void delete() {
-            if (terrainOwner == this) {
-                terrainOwner = null;
-                GuestTerrainGate.meshActive = false;
-                TerrainDrawDispatcher.setMeshDrawStrategy(null);
+            if (terrain != null) {
+                TerrainDrawDispatcher.releaseMeshDrawStrategies(terrain);
+                terrain.delete();
             }
-            if (terrain != null) terrain.delete();
             super.delete();
         }
     }

@@ -12,17 +12,14 @@
 layout(local_size_x = 64) in;
 layout(triangles, max_vertices = 64, max_primitives = 32) out;
 
+#include "flywheel:internal/terrain_fog.glsl"
 #include "meshlet:terrain/vk/translucent/cache.glsl"
 
 layout(set = 0, binding = 2, std430) readonly buffer CachedVerts {
     CachedVert cachedVerts[];
 };
 layout(set = 0, binding = 3, std430) readonly buffer QuadFade {
-#ifdef _FLW_TERRAIN_RECEIVER_DATA
-    uvec2 quadData[];
-#else
     float quadFade[];
-#endif
 };
 layout(set = 0, binding = 4, std430) readonly buffer DrawCommand {
     uint groupCountX;
@@ -57,6 +54,9 @@ const uint TEXTURE_MAX_COORD = 1u << 15u;
 const uint TEXTURE_MAX_VALUE = TEXTURE_MAX_COORD - 1u;
 
 #ifdef _FLW_TERRAIN_OVERLAY
+layout(set = 0, binding = 19, std430) readonly buffer QuadReceiver {
+    uint quadReceiver[];
+};
 layout(location=6) out vec3 _flw_terrainPosition[];
 layout(location=7) flat out uint _flw_terrainReceiver[];
 #endif
@@ -77,7 +77,7 @@ void main() {
         gl_MeshVerticesEXT[i].gl_Position = ProjMat * viewPos;
 #ifdef _FLW_TERRAIN_OVERLAY
         _flw_terrainPosition[i]=pos;
-        _flw_terrainReceiver[i]=quadData[quad].y;
+        _flw_terrainReceiver[i]=quadReceiver[quad];
 #endif
         flw_oitViewZ[i] = viewPos.z;
         texCoord0[i] = vec2(uvec2(cv.uv, cv.uv >> 16u) & TEXTURE_MAX_VALUE) / float(TEXTURE_MAX_COORD);
@@ -86,12 +86,8 @@ void main() {
 #else
         vertexColor[i] = vec4(unpackHalf2x16(cv.colorRG), unpackHalf2x16(cv.colorBA));
         sphericalVertexDistance[i] = length(pos);
-        cylindricalVertexDistance[i] = max(length(pos.xz), abs(pos.y));
-#ifdef _FLW_TERRAIN_RECEIVER_DATA
-        flw_chunkVisibility[i] = uintBitsToFloat(quadData[quad].x);
-#else
+        cylindricalVertexDistance[i] = flw_terrainRenderFogDistance(pos);
         flw_chunkVisibility[i] = quadFade[quad];
-#endif
 #endif
     }
 

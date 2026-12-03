@@ -35,6 +35,15 @@ public final class MeshFeatureConfig {
         return key;
     }
 
+    /**
+     * Every key a draw can select until the next configuration warm-up: vanilla's texture filtering changes without
+     * one.
+     */
+    public static int[] warmKeys() {
+        int key = currentKey();
+        return (key & BIT_LINEAR) != 0 ? new int[]{key} : new int[]{key & ~BIT_RGSS, key | BIT_RGSS};
+    }
+
     public static void applyFeatureDefines(Compilation ctx, int key) {
         if ((key & BIT_RGSS) != 0) {
             ctx.define("MESHLET_RGSS");

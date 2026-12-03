@@ -9,7 +9,7 @@ import java.util.Set;
 
 public final class IrisMixinPlugin implements IMixinConfigPlugin {
     private static final Set<String> SHARED_MIXINS = Set.of(
-            "BlendModeOverrideAccessor", "CommonUniformsMixin", "ComputeSourceMixin", "EntityConversionMixin",
+            "BlendModeOverrideAccessor", "ComputeSourceMixin", "EntityConversionMixin",
             "IncludeGraphMixin",
             "IrisRenderingPipelineAccessor", "NativeDepthTransformerMixin", "NativeDhUniformsMixin",
             "NativeMatrixUniformsMixin", "NativeReverseZApiMixin", "NativeShadowClearMixin",
@@ -26,9 +26,15 @@ public final class IrisMixinPlugin implements IMixinConfigPlugin {
     private static final boolean DH_PRESENT = IrisMixinPlugin.class.getClassLoader()
                                                                    .getResource(
                                                                            "com/seibel/distanthorizons/api/DhApi.class") != null;
+    // Compat with DH 3.3.5 beside mainline Iris (NeoForge declares no incompatibility): its terrain seam changed.
+    private static final boolean DH_RENDER_DEFINITIONS = IrisMixinPlugin.class.getClassLoader()
+            .getResource("com/seibel/distanthorizons/core/render/RenderParam.class") != null;
 
     @Override
     public boolean shouldApplyMixin(String _, String mixinClassName) {
+        if (mixinClassName.endsWith(".FarDhWaterMixin") && DH_RENDER_DEFINITIONS) {
+            return false;
+        }
         if (mixinClassName.endsWith(".FarVoxyPipelineMixin") || mixinClassName.endsWith(".VoxyShaderPatchMixin")
                 || mixinClassName.endsWith(".FarVoxyWaterMixin")) {
             #if MC < 26.3

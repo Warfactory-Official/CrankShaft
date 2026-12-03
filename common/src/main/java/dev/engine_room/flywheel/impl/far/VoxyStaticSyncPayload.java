@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.far;
 
-#if MC >= 26.3
-
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
 
 /**
@@ -12,5 +10,3 @@ public interface VoxyStaticSyncPayload {
 
     Long2LongMap flywheel$takeStaticRevisions();
 }
-
-#endif

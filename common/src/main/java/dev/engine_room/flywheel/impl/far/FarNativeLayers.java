@@ -8,6 +8,7 @@ import com.mojang.renderpearl.backend.opengl.GlTextureView;
 import dev.engine_room.flywheel.api.material.LightShader;
 import dev.engine_room.flywheel.api.material.Material;
 import dev.engine_room.flywheel.api.material.MaterialShaders;
+import dev.engine_room.flywheel.api.material.Transparency;
 import dev.engine_room.flywheel.backend.BackendConfig;
 import dev.engine_room.flywheel.backend.compile.*;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
@@ -28,7 +29,8 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Native shading of each retained hit, before the selected shared transparency resolve. Render thread.
+ * Native shading of each retained hit, before the selected shared transparency resolve: source-over layers in the
+ * occluding passes, emissive ones in the emission window. Render thread.
  */
 final class FarNativeLayers implements AutoCloseable {
     private static final OitMode[] WAVELET = {OitMode.DEPTH_RANGE, OitMode.GENERATE_COEFFICIENTS, OitMode.EVALUATE};
@@ -49,9 +51,13 @@ final class FarNativeLayers implements AutoCloseable {
             close();
             sources = FlwPrograms.SOURCES;
         }
-        var output = new Output(mode);
+        var output = new Output(mode, false);
         var box = boxes.computeIfAbsent(output, this::boxPrograms);
         boolean[] ready = {AsyncGlProgram.GROUP.state(box) == ProgramVersions.State.PUBLISHED};
+        if (store.hasEmissiveLayers()) {
+            var emission = boxes.computeIfAbsent(new Output(mode, true), this::boxPrograms);
+            ready[0] &= AsyncGlProgram.GROUP.state(emission) == ProgramVersions.State.PUBLISHED;
+        }
         store.forEachTranslucentMaterial(material -> {
             var versions = meshVersions(material, output);
             var programs = versions.select(ProgramGeneration.current(), key(material, output), this::meshPrograms);
@@ -61,9 +67,10 @@ final class FarNativeLayers implements AutoCloseable {
     }
 
     void draw(FarStore store, FarLayerView view, RawOitPass pass, float radius, boolean main) {
-        var output = new Output(pass.insert());
-        int stage = pass.insert() != null ? 0 : pass.wavelet().ordinal() - 1;
+        var output = new Output(pass.insert(), pass.emission());
+        int stage = pass.insert() != null || pass.emission() ? 0 : pass.wavelet().ordinal() - 1;
         store.forEachTranslucentMesh(batch -> {
+            if ((FarStore.layerClass(batch.material()) == FarStore.LayerClass.EMISSIVE) != pass.emission()) return;
             var versions = meshVersions(batch.material(), output);
             var programs = versions.select(ProgramGeneration.current(), key(batch.material(), output),
                     this::meshPrograms);
@@ -74,6 +81,8 @@ final class FarNativeLayers implements AutoCloseable {
             store.bindTranslucentMesh(program, batch, view);
             bind(program, view, pass, radius, main);
             bindMaterial(program, batch.material());
+            if (pass.emission()) program.setBool("_flw_farRawEmissionAlpha",
+                    batch.material().transparency() != Transparency.ADDITIVE);
             if (batch.material().backfaceCulling()) GlStateManager._enableCull();
             else GlStateManager._disableCull();
             GL43C.glMultiDrawElementsIndirect(GL11C.GL_TRIANGLES, GL11C.GL_UNSIGNED_INT,
@@ -92,18 +101,20 @@ final class FarNativeLayers implements AutoCloseable {
         return meshes.computeIfAbsent(key(material, output), _ -> new ProgramVersions<>(AsyncGlProgram.GROUP));
     }
 
+    // A material draws in the occluding passes or the emission window, never both.
     private static MeshKey key(Material material, Output output) {
-        return new MeshKey(material.light(), material.shaders(), BackendConfig.INSTANCE.lightSmoothness(), output);
+        var emissive = new Output(output.insert, FarStore.layerClass(material) == FarStore.LayerClass.EMISSIVE);
+        return new MeshKey(material.light(), material.shaders(), BackendConfig.INSTANCE.lightSmoothness(), emissive);
     }
 
     private AsyncGlProgram[] meshPrograms(MeshKey key) {
-        var programs = new AsyncGlProgram[key.output.insert == null ? 3 : 1];
+        var programs = new AsyncGlProgram[key.output.stages()];
         for (int i = 0; i < programs.length; i++) {
             var vertex = RenderPassShaders.farLayerMeshVertex(key.material, ShaderAssembly.NO_EXTRA);
             var fragment = RenderPassShaders.farLayerMeshFragment(key.light, key.material, key.smoothness,
-                    ShaderAssembly.NO_EXTRA);
-            RawOitShaders.appendProducer(fragment, key.output.insert == null ? WAVELET[i] : null,
-                    key.output.insert, true);
+                    key.output.emission ? compilation -> compilation.define("_FLW_FAR_RAW_EMISSION")
+                            : ShaderAssembly.NO_EXTRA);
+            key.output.appendProducer(fragment, i, true);
             fragment.appendComponent(new RawSource("far native acceptance", KEEP));
             programs[i] = AsyncGlProgram.graphics("far/native_mesh/" + key.output + "/" + i,
                     vertex, fragment, FarStore::setupTranslucentMeshProgram);
@@ -112,7 +123,7 @@ final class FarNativeLayers implements AutoCloseable {
     }
 
     private AsyncGlProgram[] boxPrograms(Output output) {
-        var programs = new AsyncGlProgram[output.insert == null ? 3 : 1];
+        var programs = new AsyncGlProgram[output.stages()];
         for (int i = 0; i < programs.length; i++) {
             var vertex = new Compilation();
             vertex.version(GlslVersion.V430);
@@ -121,8 +132,12 @@ final class FarNativeLayers implements AutoCloseable {
             var fragment = new Compilation();
             fragment.version(GlslVersion.V430);
             fragment.define("_FLW_FAR_NO_ROWS");
+            fragment.define("_FLW_FAR_LAYER_EMISSIVE", Integer.toUnsignedString(FarStore.LAYER_EMISSIVE) + "u");
+            fragment.define("_FLW_FAR_LAYER_EMISSION_ALPHA",
+                    Integer.toUnsignedString(FarStore.LAYER_EMISSION_ALPHA) + "u");
+            if (output.emission) fragment.define("_FLW_FAR_RAW_EMISSION");
             RawOitShaders.append(fragment, "internal/far/layer_sample.glsl");
-            RawOitShaders.appendProducer(fragment, output.insert == null ? WAVELET[i] : null, output.insert, false);
+            output.appendProducer(fragment, i, false);
             fragment.appendComponent(new RawSource("far native acceptance", KEEP));
             fragment.appendComponent(new RawSource("far native layered shading", """
                     flat in uint _flw_farLayerPartSlot;
@@ -135,13 +150,24 @@ final class FarNativeLayers implements AutoCloseable {
                         FarLayerHit hit;
                         _flw_rawLock();
                         while(_flw_farNextHit(ray,hit)) {
+                            uint flags=hit.identity.z;
+                            #ifdef _FLW_FAR_RAW_EMISSION
+                            if((flags&_FLW_FAR_LAYER_EMISSIVE)==0u) continue;
+                            #else
+                            if((flags&_FLW_FAR_LAYER_EMISSIVE)!=0u) continue;
+                            #endif
                             if(!_flw_farRawKeep(hit.positionDepth.xyz,hit.positionDepth.w)) continue;
                             vec2 uv=clamp(hit.lightCoverage.xy+0.5/16.0,vec2(0.5/16.0),vec2(15.5/16.0));
                             vec3 light=mix(texture(Sampler2,uv).rgb,vec3(1.0),hit.lightCoverage.z);
-                            vec4 color=vec4(hit.albedo.rgb*light*hit.normalDiffuse.w,
-                                    hit.albedo.a*hit.lightCoverage.w);
-                            _flw_rawEmit(color,_flw_rawLinearDepth(hit.positionDepth.w),
-                                    _flw_rawDeviceDepth(hit.positionDepth.w));
+                            vec3 rgb=hit.albedo.rgb*light*hit.normalDiffuse.w;
+                            #ifdef _FLW_FAR_RAW_EMISSION
+                            float weight=(flags&_FLW_FAR_LAYER_EMISSION_ALPHA)!=0u?hit.albedo.a:1.0;
+                            _flw_rawEmitAdditive(rgb*weight*hit.lightCoverage.w,
+                                    _flw_rawLinearDepth(hit.positionDepth.w),_flw_rawDeviceDepth(hit.positionDepth.w));
+                            #else
+                            _flw_rawEmit(vec4(rgb,hit.albedo.a*hit.lightCoverage.w),
+                                    _flw_rawLinearDepth(hit.positionDepth.w),_flw_rawDeviceDepth(hit.positionDepth.w));
+                            #endif
                         }
                         _flw_rawUnlock();
                     }
@@ -194,7 +220,17 @@ final class FarNativeLayers implements AutoCloseable {
         sources = null;
     }
 
-    private record Output(@Nullable OitInsertMode insert) {
+    // Wavelet (insert null): one program per pass; inserts and the emission window: one.
+    private record Output(@Nullable OitInsertMode insert, boolean emission) {
+        int stages() {
+            return insert == null && !emission ? WAVELET.length : 1;
+        }
+
+        void appendProducer(Compilation fragment, int stage, boolean externalFirstOutput) {
+            if (emission) RawOitShaders.appendEmission(fragment, insert, externalFirstOutput);
+            else RawOitShaders.appendProducer(fragment, insert == null ? WAVELET[stage] : null, insert,
+                    externalFirstOutput);
+        }
     }
 
     private record MeshKey(LightShader light, MaterialShaders material, LightSmoothness smoothness, Output output) {

@@ -1,7 +1,9 @@
 package dev.engine_room.flywheel.iris.engine;
 
 import dev.engine_room.flywheel.api.backend.RenderContext;
+import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.Backends;
+import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import dev.engine_room.flywheel.backend.engine.EngineImpl;
 import dev.engine_room.flywheel.backend.engine.embed.TaggedEnvironment;
 import dev.engine_room.flywheel.backend.engine.uniform.Uniforms;
@@ -64,9 +66,13 @@ public final class ExperimentalEngine extends EngineImpl {
         VisualizationManagerImpl manager = VisualizationManagerImpl.get(Minecraft.getInstance().level);
         if (manager != null && manager.getEngineImpl() instanceof ExperimentalEngine engine
                 && engine.translucentShadowView != null) {
-            engine.guest.draw(engine.translucentShadowView, true, true, engine.shadowEntities,
-                    engine.shadowBlockEntities);
+            var view = engine.translucentShadowView;
             engine.translucentShadowView = null;
+            try {
+                engine.guest.draw(view, true, true, engine.shadowEntities, engine.shadowBlockEntities);
+            } catch (BackendUnavailableException failure) {
+                engine.recoverFailure(failure);
+            }
         }
     }
 
@@ -94,21 +100,35 @@ public final class ExperimentalEngine extends EngineImpl {
 
     @Override
     public void render(RenderContext context) {
-        if (!prepared) prepare(context);
+        boolean uploaded = prepared;
         prepared = false;
-        guest.draw(originRelative(context.modelView(), context.camera().position()), false, false, true, true);
+        // Released or unwarmed programs (ShaderWarmup.pending), as EngineImpl.render.
+        if (ShaderWarmup.pending()) return;
+        try {
+            if (!uploaded) prepare(context);
+            guest.draw(originRelative(context.modelView(), context.camera().position()), false, false, true, true);
+        } catch (BackendUnavailableException failure) {
+            recoverFailure(failure);
+        }
     }
 
     private void shadow(RenderContext context, Matrix4fc view, Vec3 camera) {
+        translucentShadowView = null;
+        if (ShaderWarmup.pending()) return;
+        try {
+            drawShadow(context, view, camera);
+        } catch (BackendUnavailableException failure) {
+            recoverFailure(failure);
+        }
+    }
+
+    private void drawShadow(RenderContext context, Matrix4fc view, Vec3 camera) {
         prepare(context);
         prepared = true;
         var pipeline = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
         var access = pipeline;
         if (!((IrisRenderingPipelineAccessor) access).flywheel$pack()
-                                                     .flywheel$contractProperties().shadowEnabled()) {
-            translucentShadowView = null;
-            return;
-        }
+                                                     .flywheel$contractProperties().shadowEnabled()) return;
         var directives = ((IrisRenderingPipelineAccessor) access).flywheel$shadowDirectives();
         shadowEntities = directives.shouldRenderEntities();
         shadowBlockEntities = directives.shouldRenderBlockEntities();

@@ -4,6 +4,7 @@ import dev.engine_room.flywheel.iris.compile.ExperimentalFlatten;
 import dev.engine_room.flywheel.iris.compile.ExperimentalOit;
 import dev.engine_room.flywheel.iris.compile.ExperimentalPipelines;
 import dev.engine_room.flywheel.iris.compile.patches.PhotonSharedMemory;
+import dev.engine_room.flywheel.iris.engine.ExperimentalWarmup;
 import net.irisshaders.iris.pipeline.CompositeRenderer;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import org.objectweb.asm.Opcodes;
@@ -40,6 +41,7 @@ abstract class ExperimentalPipelineLifecycleMixin {
         ExperimentalPipelines.release((IrisRenderingPipeline) (Object) this);
         ExperimentalOit.release((IrisRenderingPipeline) (Object) this);
         ExperimentalFlatten.release((IrisRenderingPipeline) (Object) this);
+        ExperimentalWarmup.released((IrisRenderingPipeline) (Object) this);
         PhotonSharedMemory.clear();
     }
 }

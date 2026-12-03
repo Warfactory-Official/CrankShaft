@@ -15,6 +15,7 @@ import com.mojang.renderpearl.backend.opengl.GlSampler;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDrawDispatcher;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainMeshDrawStrategy;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
 
 import dev.engine_room.flywheel.backend.gl.GlStateTracker;
@@ -27,8 +28,8 @@ import java.nio.ByteBuffer;
 import java.util.Optional;
 import java.util.OptionalDouble;
 
-// Opaque glMultiDrawMeshTasksIndirectNV draw, registered via TerrainDrawDispatcher.setMeshDrawStrategy. CrankShaft's cull/HiZ/section-test compute tail has ALREADY run and bound the resident SSBOs at their fixed bindings (0-6, 11), the HiZ UBO (8), and the depth pyramid at T10. Single multidraw (Nvidium's scheme): the emit-half encodes firstTask = slot&lt;&lt;8 per region so the task recovers its region as gl_WorkGroupID.x&gt;&gt;8 and its in-region index as &amp;0xFF -- no per-region GL state change. Reversed-Z: the HiZ pyramid (T10) is MIN-reduced and the cull uses reversed-Z; depth state is owned by the host render pass.
-public final class GlPrimaryTerrainRasterizer {
+// Opaque glMultiDrawMeshTasksIndirectNV draw, installed via TerrainDrawDispatcher.installMeshDrawStrategies. CrankShaft's cull/HiZ/section-test compute tail has ALREADY run and bound the resident SSBOs at their fixed bindings (0-6, 11), the HiZ UBO (8), and the depth pyramid at T10. Single multidraw (Nvidium's scheme): the emit-half encodes firstTask = slot&lt;&lt;8 per region so the task recovers its region as gl_WorkGroupID.x&gt;&gt;8 and its in-region index as &amp;0xFF -- no per-region GL state change. Reversed-Z: the HiZ pyramid (T10) is MIN-reduced and the cull uses reversed-Z; depth state is owned by the host render pass.
+public final class GlPrimaryTerrainRasterizer implements TerrainMeshDrawStrategy {
     private static final int BINDING_TERRAIN_SCENE_UBO = 7;
     private static final long TERRAIN_SCENE_UBO_BYTES = 64L;
     // Engine-safe UBO range 8-12 (above Mojang's managed terrain UBOs), alongside HiZ (8).
@@ -60,7 +61,7 @@ public final class GlPrimaryTerrainRasterizer {
     // sampler turns colour terrain black.
     private int lightmapSamplerObj = 0;
 
-    public GlPrimaryTerrainRasterizer(GlMeshPipelines pipelines) {
+    GlPrimaryTerrainRasterizer(GlMeshPipelines pipelines) {
         this.pipelines = pipelines;
     }
 
@@ -75,15 +76,15 @@ public final class GlPrimaryTerrainRasterizer {
     }
 
     // Read everything synchronously off the dispatcher's public fields -- do not cache the instance (its fields mutate per pass).
+    @Override
     public void draw(TerrainDrawDispatcher d, int passIndex) {
         int regionCount = d.boundBatch.count;
         if (regionCount <= 0) {
             return;
         }
-        int configKey = MeshFeatureConfig.currentKey();
-        if (!pipelines.ensureCompiled(configKey)) {
-            return;
-        }
+        int commandBuilder = pipelines.commandBuilder();
+        // pass 0 = solid (early-Z, no discard), pass 1 = cutout (runtime cutoffId discard, late-Z) -- mirrors VK.
+        int terrainProgram = pipelines.opaque().program(passIndex != 0);
 
         Minecraft mc = Minecraft.getInstance();
         RenderTarget target = mc.gameRenderer.mainRenderTarget();
@@ -95,7 +96,7 @@ public final class GlPrimaryTerrainRasterizer {
 
         ensureCompactSectionsCapacity(regionCount);
 
-        runEmitHalf(d, passIndex, regionCount);
+        runEmitHalf(d, passIndex, regionCount, commandBuilder);
 
         GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT);
 
@@ -109,7 +110,7 @@ public final class GlPrimaryTerrainRasterizer {
             GlMeshUtil.bindTexture(UNIT_ATLAS, atlasView, ((GlSampler) TerrainAtlasFilter.sampler()).getId());
             GlMeshUtil.bindTexture(UNIT_LIGHTMAP, lightmapView, lightmapSamplerObj);
             setupOpaqueState();
-            drawRegions(d, passIndex, regionCount);
+            drawRegions(d, passIndex, regionCount, terrainProgram);
             TerrainOverlayDraw.unbindGl();
             GL33C.glBindSampler(UNIT_ATLAS, 0);
             GL33C.glBindSampler(UNIT_LIGHTMAP, 0);
@@ -125,7 +126,7 @@ public final class GlPrimaryTerrainRasterizer {
         }
     }
 
-    private void runEmitHalf(TerrainDrawDispatcher d, int passIndex, int regionCount) {
+    private void runEmitHalf(TerrainDrawDispatcher d, int passIndex, int regionCount, int commandBuilder) {
         // compactSections is shared by both opaque passes: barrier against the prior pass's draw reads before we
         // overwrite -- a write-after-read hazard the GL pipeline would otherwise overlap.
         GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
@@ -133,7 +134,7 @@ public final class GlPrimaryTerrainRasterizer {
         uploadAndBindSceneUbo(d, passIndex, regionCount);
         GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, BINDING_COMPACT_SECTIONS, compactSectionsBuffer);
 
-        GlStateTracker.useProgram(pipelines.commandBuilderProgram());
+        GlStateTracker.useProgram(commandBuilder);
         GL43C.glDispatchCompute(regionCount, 1, 1);
     }
 
@@ -162,9 +163,7 @@ public final class GlPrimaryTerrainRasterizer {
                 TERRAIN_SCENE_UBO_BYTES);
     }
 
-    private void drawRegions(TerrainDrawDispatcher d, int passIndex, int regionCount) {
-        // pass 0 = solid (early-Z, no discard), pass 1 = cutout (runtime cutoffId discard, late-Z) -- mirrors VK.
-        int terrainProgram = pipelines.terrainProgram(passIndex != 0);
+    private void drawRegions(TerrainDrawDispatcher d, int passIndex, int regionCount, int terrainProgram) {
         GlStateTracker.useProgram(terrainProgram);
         if (!TerrainOverlayDraw.isEmpty()) {
             GlMeshUtil.uploadReceiverPointers(d.boundBatch.geometryBuffers, regionCount, receiverPtrs,
@@ -210,7 +209,8 @@ public final class GlPrimaryTerrainRasterizer {
         compactSectionsCapacityRegions = newCap;
     }
 
-    public void destroy() {
+    @Override
+    public void delete() {
         if (compactSectionsBuffer != 0) {
             GL15C.glDeleteBuffers(compactSectionsBuffer);
             compactSectionsBuffer = 0;

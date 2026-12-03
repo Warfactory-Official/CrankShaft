@@ -23,7 +23,6 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.Collections;
 import java.util.EnumMap;
-import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,10 +43,12 @@ public final class NativeOitPipelines {
     private static final ColorTargetState NO_COLOR = new ColorTargetState(Optional.empty(),
             GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_NONE);
     private static final Map<RenderPipeline, EnumMap<Variant, AdaptedPipeline>> PIPELINES = new IdentityHashMap<>();
-    private static final Map<List<Identifier>, Map<RenderPipeline, EnumMap<Variant, AdaptedPipeline>>> OVERLAY_PIPELINES =
-            new HashMap<>();
     // Foreign owners register their current declarations again after resource invalidation.
     private static final Set<RenderPipeline> REGISTERED = Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final WarmupCache<OverlayKey, AdaptedPipeline> OVERLAY_PIPELINES = new WarmupCache<>(key -> {
+        REGISTERED.add(key.base());
+        return new AdaptedPipeline(key.base(), key.variant(), key.overlays());
+    });
 
     private NativeOitPipelines() {
     }
@@ -112,10 +113,11 @@ public final class NativeOitPipelines {
                 }
             }
             RenderPipelineCompiler.feature(ProgramAvailability.insert(insert), () -> {
-                Variant variant = Variant.insert(insert);
                 for (RenderPipeline pipeline : REGISTERED) {
                     if (NativeOitProducers.stage(pipeline.getShaderDefines()) == OitMode.EVALUATE) {
-                        precompile(pipeline, variant);
+                        precompile(pipeline, Variant.insert(insert, false));
+                        // The additive emission replay; its ordinary draws discard, as wavelet's.
+                        precompile(pipeline, Variant.insert(insert, true));
                     }
                 }
             });
@@ -125,29 +127,42 @@ public final class NativeOitPipelines {
     private static void precompile(RenderPipeline base, Variant variant) {
         AdaptedPipeline pipeline = adapted(base, variant);
         RenderPipelineCompiler.precompile(pipeline, pipeline.source);
+        if (!terrain(base)) return;
+        for (var overlays : TerrainOverlayPipelines.warmSources()) {
+            AdaptedPipeline overlay = OVERLAY_PIPELINES.warm(new OverlayKey(base, variant, overlays));
+            RenderPipelineCompiler.precompile(overlay, overlay.source);
+        }
+    }
+
+    /**
+     * A terrain producer: the only kind {@link TerrainOverlayPipelines#nativeCompiled} requests with overlays.
+     */
+    static boolean terrain(RenderPipeline base) {
+        var vertex = base.getShaders().get(ShaderType.VERTEX);
+        return vertex.getNamespace().equals("sodium")
+                || vertex.getNamespace().equals("minecraft") && vertex.getPath().equals("core/terrain");
     }
 
     static @Nullable CompiledRenderPipeline select(NativeOitScope scope, RenderPipeline pipeline) {
         if (!NativeOitProducers.isProducer(pipeline.getShaderDefines())) return null;
         scope.variant.requireStage(pipeline);
         NativeOitScope.selected(NativeOitProducers.defined(pipeline.getShaderDefines(), NativeOitProducers.ADDITIVE));
-        AdaptedPipeline adapted = adapted(pipeline, scope.variant);
+        var overlays = TerrainOverlayPipelines.requestedSources();
+        AdaptedPipeline adapted = overlays.isEmpty() ? adapted(pipeline, scope.variant)
+                : OVERLAY_PIPELINES.get(new OverlayKey(pipeline, scope.variant, overlays));
         return RenderPipelineCompiler.compile(adapted, adapted.source);
     }
 
     private static AdaptedPipeline adapted(RenderPipeline pipeline, Variant variant) {
-        var overlays = TerrainOverlayPipelines.requestedSources();
-        var pipelines = overlays.isEmpty() ? PIPELINES
-                : OVERLAY_PIPELINES.computeIfAbsent(overlays, _ -> new IdentityHashMap<>());
-        var variants = pipelines.get(pipeline);
+        var variants = PIPELINES.get(pipeline);
         if (variants == null) {
             REGISTERED.add(pipeline);
             variants = new EnumMap<>(Variant.class);
-            pipelines.put(pipeline, variants);
+            PIPELINES.put(pipeline, variants);
         }
         var adapted = variants.get(variant);
         if (adapted == null) {
-            adapted = new AdaptedPipeline(pipeline, variant, overlays);
+            adapted = new AdaptedPipeline(pipeline, variant, List.of());
             variants.put(variant, adapted);
         }
         return adapted;
@@ -158,7 +173,8 @@ public final class NativeOitPipelines {
      */
     public static void reset() {
         PIPELINES.clear();
-        OVERLAY_PIPELINES.clear();
+        OVERLAY_PIPELINES.delete(_ -> {
+        });
         REGISTERED.clear();
         NativeOitProducers.reset();
     }
@@ -185,7 +201,8 @@ public final class NativeOitPipelines {
         return switch (variant) {
             case DEPTH -> new ColorTargetState[]{DEPTH};
             case COEFFICIENTS -> new ColorTargetState[]{ADDITIVE, ADDITIVE, ADDITIVE, ADDITIVE};
-            case ACCUMULATE, EMISSION -> new ColorTargetState[]{ADDITIVE};
+            case ACCUMULATE, EMISSION, KBUFFER_EMISSION, MLAB_EMISSION, ABUFFER_EMISSION ->
+                    new ColorTargetState[]{ADDITIVE};
             case KBUFFER, MLAB, ABUFFER -> new ColorTargetState[]{NO_COLOR};
             case ORIGINAL -> throw new IllegalArgumentException("GL adapts native producers only");
         };
@@ -217,6 +234,9 @@ public final class NativeOitPipelines {
                 new ShaderAssembly.RawSource(id.toString(), NativeOitProducers.rawShader(id, type)));
         if (!overlays.isEmpty()) ShaderAssembly.appendComponents(compilation, TerrainOverlayPipelines.vertexTail());
         return compilation.assembledSource();
+    }
+
+    private record OverlayKey(RenderPipeline base, Variant variant, List<Identifier> overlays) {
     }
 
     private static final class AdaptedPipeline extends RenderPipeline implements GlPipelineProgram {

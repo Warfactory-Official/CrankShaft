@@ -18,20 +18,31 @@ import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.material.DepthTest;
 import dev.engine_room.flywheel.api.material.Material;
 import dev.engine_room.flywheel.api.material.Transparency;
+import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.FlwBackend;
 import dev.engine_room.flywheel.backend.NoiseTextures;
+import dev.engine_room.flywheel.backend.compile.FlwPrograms;
 import dev.engine_room.flywheel.backend.compile.NativeShaderPreprocessor;
+import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
+import dev.engine_room.flywheel.backend.compile.component.InstanceStructComponent;
+import dev.engine_room.flywheel.backend.compile.component.SsboInstanceComponent;
+import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.CrumblingPipelines;
 import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
 import dev.engine_room.flywheel.backend.engine.instancing.InstancingPipeline;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainVertexFormat;
+import dev.engine_room.flywheel.backend.glsl.SourceComponent;
+import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.VkContext;
+import dev.engine_room.flywheel.iris.experimental.GuestProgramSamplers;
 import dev.engine_room.flywheel.iris.mixin.IrisRenderingPipelineAccessor;
+import dev.engine_room.flywheel.iris.mixin.ProgramFallbackResolverAccessor;
 import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
 import net.irisshaders.iris.Iris;
+import net.irisshaders.iris.backend.ComputePipeline;
 import net.irisshaders.iris.backend.FramebufferDescription;
 import net.irisshaders.iris.backend.GraphicsPipeline;
 import net.irisshaders.iris.backend.GraphicsShader;
@@ -44,17 +55,15 @@ import net.irisshaders.iris.gl.blending.BlendModeOverride;
 import net.irisshaders.iris.gl.blending.BufferBlendInformation;
 import net.irisshaders.iris.gl.sampler.GlSampler;
 import net.irisshaders.iris.gl.sampler.SamplerHolder.TextureBinding;
-import net.irisshaders.iris.gl.state.FogMode;
 import net.irisshaders.iris.gl.texture.InternalTextureFormat;
 import net.irisshaders.iris.gl.uniform.UniformUpdateFrequency;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.irisshaders.iris.pipeline.transform.PatchShaderType;
 import net.irisshaders.iris.pipeline.transform.PatchedShader;
 import net.irisshaders.iris.pipeline.transform.ShaderResourceLayout;
-import net.irisshaders.iris.pipeline.transform.TransformPatcher;
 import net.irisshaders.iris.pipeline.transform.WorldShaderTransformer;
 import net.irisshaders.iris.pipeline.transform.vulkan.VulkanShaderPatcher;
-import net.irisshaders.iris.samplers.ProgramResources;
+import net.irisshaders.iris.samplers.ProgramSamplers;
 import net.irisshaders.iris.shaderpack.loading.ProgramId;
 import net.irisshaders.iris.shaderpack.programs.ProgramSource;
 import net.irisshaders.iris.targets.ColorAttachmentPlan;
@@ -63,12 +72,13 @@ import net.irisshaders.iris.targets.WorldRenderTargets.Phase;
 import net.irisshaders.iris.uniforms.CapturedRenderingState;
 import net.irisshaders.iris.uniforms.CommonUniforms;
 import net.irisshaders.iris.uniforms.SystemTimeUniforms;
-import net.irisshaders.iris.uniforms.buffer.BufferUniformHolder;
+import net.irisshaders.iris.uniforms.buffer.DrawUniforms;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
 import org.joml.Vector2i;
 import org.joml.Vector3f;
 import org.joml.Vector3i;
+import org.jspecify.annotations.Nullable;
 import org.lwjgl.util.shaderc.Shaderc;
 
 import java.nio.ByteBuffer;
@@ -77,6 +87,7 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -84,7 +95,8 @@ import java.util.Set;
 import java.util.stream.IntStream;
 
 /**
- * Pipeline-owned guest shaders and retirement on Iris's selected backend.
+ * Pipeline-owned guest shaders and retirement on Iris's selected backend. Draw states of one resolved program share
+ * its shader through their own Iris pipelines.
  */
 public final class ExperimentalPipelines {
     /**
@@ -109,8 +121,19 @@ public final class ExperimentalPipelines {
     private static final List<VertexFormat> FORMATS = List.of(VERTICES, EXTRAS);
     private static final Material TERRAIN_MATERIAL = SimpleMaterial.builder().build();
     private static final Map<Key, Program> PROGRAMS = new HashMap<>();
+    private static final Map<ShaderKey, Shader> SHADERS = new HashMap<>();
+    private static final Map<ComputeKey, Compute> COMPUTES = new HashMap<>();
+    private static final Set<String> EXTERNAL_STORAGE = Set.of("InstanceBuffer", "_FlwVisibleInstances",
+            "_flw_RegionInputBuf", "_flw_RegionTimeBuf", "TargetBuffer", "DrawBuffer", "MatrixBuffer", "LightLut",
+            "LightSections", "_FlwTextureHandles", "_FlwGuestTextureInfo", "_FlwPrevInstanceBuffer",
+            "_FlwPrevMatrixBuffer", "_FlwPrevMovedBuffer");
     private static IrisRenderingPipeline owner;
     private static boolean overlayCapWarned;
+    private static boolean velocityDemanded;
+
+    public static boolean velocityDemanded() {
+        return velocityDemanded && owner == Iris.getPipelineManager().getPipelineNullable();
+    }
 
     private ExperimentalPipelines() {
     }
@@ -132,13 +155,8 @@ public final class ExperimentalPipelines {
 
     public static Program get(PackRole role, Material material, InstanceType<?> type, boolean embedded,
                               boolean indirect, Phase phase, OitPass pass) {
-        var pipeline = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
-        if (owner != pipeline) {
-            release();
-            owner = pipeline;
-        }
-        var key = key(role, material, type, embedded, indirect, phase, null, pass);
-        return PROGRAMS.computeIfAbsent(key, _ -> new Program(pipeline, key));
+        var parent = parent();
+        return program(parent, key(role, material, type, embedded, indirect, phase, null, pass));
     }
 
     /**
@@ -146,15 +164,8 @@ public final class ExperimentalPipelines {
      */
     public static Program depthFill(PackRole role, Material material, InstanceType<?> type, boolean embedded,
                                     boolean indirect) {
-        var pipeline = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
-        if (owner != pipeline) {
-            release();
-            owner = pipeline;
-        }
-        var colour = key(role, material, type, embedded, indirect, Phase.TRANSLUCENT, null, null);
-        var key = new Key(colour.program(), colour.transparency(), colour.depthTest(), true, false, colour.cull(),
-                colour.offset(), colour.phase(), null);
-        return PROGRAMS.computeIfAbsent(key, _ -> new Program(pipeline, key));
+        var parent = parent();
+        return program(parent, depthFillKey(role, material, type, embedded, indirect));
     }
 
     public static Program terrain(boolean cutout, boolean translucent, boolean shadow) {
@@ -162,35 +173,118 @@ public final class ExperimentalPipelines {
     }
 
     public static Program terrain(boolean cutout, boolean translucent, boolean shadow, OitPass pass) {
-        var parent = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
-        if (owner != parent) {
-            release();
-            owner = parent;
-        }
-        var phase = shadow ? Phase.SHADOW : translucent ? Phase.TRANSLUCENT : Phase.OPAQUE;
-        var role = shadow ? PackRole.SHADOW : translucent ? PackRole.TERRAIN_TRANSLUCENT : PackRole.TERRAIN;
+        var parent = parent();
         var overlays = TerrainOverlayDraw.sources();
-        if (overlays.size() > MAX_OVERLAYS) {
-            if (!overlayCapWarned) {
-                overlayCapWarned = true;
-                FlwBackend.LOGGER.warn("{} terrain overlays exceed the experimental Iris guest's {}; terrain draws "
-                        + "without them", overlays.size(), MAX_OVERLAYS);
-            }
-            overlays = List.of();
+        if (overlays.size() > MAX_OVERLAYS && !overlayCapWarned) {
+            overlayCapWarned = true;
+            FlwBackend.LOGGER.warn("{} terrain overlays exceed the experimental Iris guest's {}; terrain draws "
+                    + "without them", overlays.size(), MAX_OVERLAYS);
         }
-        var key = key(role, TERRAIN_MATERIAL, null, false, false, phase,
-                new Terrain(cutout, translucent, TerrainVertexFormat.current(), overlays), pass);
-        return PROGRAMS.computeIfAbsent(key, _ -> new Program(parent, key));
+        return program(parent, terrainKey(cutout, translucent, shadow, pass, overlays));
+    }
+
+    /**
+     * Warm-up: the program a draw of this request takes, and for a light-capturing one the shaders of the other depth
+     * classes its variant may draw. Requests no pack program resolves would fail their draws too; they build nothing.
+     */
+    public static void warm(PackRole role, Material material, @Nullable InstanceType<?> type, boolean embedded,
+                            boolean indirect, Phase phase, @Nullable OitPass pass) {
+        var parent = parent();
+        var key = key(role, material, type, embedded, indirect, phase, null, pass);
+        var program = PROGRAMS.get(key);
+        if (program == null) {
+            if (!available(parent, key.program())) return;
+            program = program(parent, key);
+        }
+        if (!program.shader.capturesLight) return;
+        // One shader per depth class (GuestShaders.capture); their pipelines build at first draw.
+        for (var state : GuestShaders.depthStates(material)) {
+            shader(parent, key(role, state, type, embedded, indirect, phase, null, pass));
+        }
+    }
+
+    /**
+     * Warm-up: {@link #depthFill}, as {@link #warm}.
+     */
+    public static void warmDepthFill(PackRole role, Material material, @Nullable InstanceType<?> type,
+                                     boolean embedded, boolean indirect) {
+        var parent = parent();
+        var key = depthFillKey(role, material, type, embedded, indirect);
+        var program = PROGRAMS.get(key);
+        if (program == null) {
+            if (!available(parent, key.program())) return;
+            program = program(parent, key);
+        }
+        if (!program.shader.capturesLight) return;
+        for (var state : GuestShaders.depthStates(material)) {
+            shader(parent, depthFillKey(role, state, type, embedded, indirect));
+        }
+    }
+
+    /**
+     * Warm-up: {@link #terrain} drawing {@code overlays}, which are unfused past {@link #MAX_OVERLAYS}.
+     */
+    public static void warmTerrain(boolean cutout, boolean translucent, boolean shadow, @Nullable OitPass pass,
+                                   List<Identifier> overlays) {
+        var parent = parent();
+        program(parent, terrainKey(cutout, translucent, shadow, pass, overlays));
+    }
+
+    /**
+     * The current pipeline's compute kernel {@code source}, after {@code type}'s instance struct and cull shader when
+     * given; {@code storage} names the engine blocks its dispatches bind.
+     */
+    public static Compute compute(Identifier source, @Nullable InstanceType<?> type, Set<String> storage) {
+        var parent = parent();
+        return COMPUTES.computeIfAbsent(new ComputeKey(source, type), key -> new Compute(parent, key, storage));
+    }
+
+    /**
+     * Whether the pack's deferred OIT captures terrain.
+     */
+    public static boolean deferredCapture(IrisRenderingPipeline pipeline) {
+        return GuestProgramResolver.deferredCapture(((ProgramFallbackResolverAccessor) ((IrisRenderingPipelineAccessor)
+                pipeline).flywheel$resolver()).flywheel$programs());
     }
 
     public static void release() {
         PROGRAMS.values().forEach(Program::close);
         PROGRAMS.clear();
+        SHADERS.values().forEach(Shader::close);
+        SHADERS.clear();
+        COMPUTES.values().forEach(Compute::close);
+        COMPUTES.clear();
+        GuestShaders.clearTransformMemos();
         owner = null;
+        velocityDemanded = false;
     }
 
     public static void release(IrisRenderingPipeline pipeline) {
         if (owner == pipeline) release();
+    }
+
+    private static IrisRenderingPipeline parent() {
+        var pipeline = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
+        if (owner != pipeline) {
+            release();
+            owner = pipeline;
+        }
+        return pipeline;
+    }
+
+    private static Program program(IrisRenderingPipeline parent, Key key) {
+        return PROGRAMS.computeIfAbsent(key, _ -> new Program(parent, key));
+    }
+
+    private static Shader shader(IrisRenderingPipeline parent, Key key) {
+        var source = Source.of(parent, key);
+        return SHADERS.computeIfAbsent(source.key(), _ -> new Shader(parent, source));
+    }
+
+    private static boolean available(IrisRenderingPipeline parent, ProgramKey key) {
+        return GuestProgramResolver.contractSource(parent, key) != null || key.oit() == null
+                && ((IrisRenderingPipelineAccessor) parent).flywheel$resolver()
+                                                           .resolveNullable(key.role().programId) != null;
     }
 
     private static Key key(PackRole role, Material material, InstanceType<?> type, boolean embedded,
@@ -206,6 +300,27 @@ public final class ExperimentalPipelines {
                 !role.shadow && material.polygonOffset(), phase, terrain);
     }
 
+    private static Key depthFillKey(PackRole role, Material material, InstanceType<?> type, boolean embedded,
+                                    boolean indirect) {
+        var colour = key(role, material, type, embedded, indirect, Phase.TRANSLUCENT, null, null);
+        return new Key(colour.program(), colour.transparency(), colour.depthTest(), true, false, colour.cull(),
+                colour.offset(), colour.phase(), null);
+    }
+
+    private static Key terrainKey(boolean cutout, boolean translucent, boolean shadow, OitPass pass,
+                                  List<Identifier> overlays) {
+        var phase = shadow ? Phase.SHADOW : translucent ? Phase.TRANSLUCENT : Phase.OPAQUE;
+        var role = shadow ? PackRole.SHADOW : translucent ? PackRole.TERRAIN_TRANSLUCENT : PackRole.TERRAIN;
+        return key(role, TERRAIN_MATERIAL, null, false, false, phase, new Terrain(cutout, translucent,
+                TerrainVertexFormat.current(), overlays.size() > MAX_OVERLAYS ? List.of() : overlays), pass);
+    }
+
+    private static ProgramId nativeId(Terrain terrain, boolean shadow) {
+        return terrain.translucent() ? ProgramId.Water : shadow
+                ? (terrain.cutout() ? ProgramId.ShadowCutout : ProgramId.ShadowSolid)
+                : terrain.cutout() ? ProgramId.TerrainCutout : ProgramId.TerrainSolid;
+    }
+
     private record Key(ProgramKey program, Transparency transparency,
                        DepthTest depthTest, boolean depthWrite,
                        boolean colorWrite,
@@ -215,78 +330,258 @@ public final class ExperimentalPipelines {
     private record Terrain(boolean cutout, boolean translucent, VertexFormat format, List<Identifier> overlays) {
     }
 
+    // program: resolved, with the velocity input outside shadows; terrain keeps its own key.
+    private record ShaderKey(ProgramKey program, @Nullable ContractProgram contract, GuestShaders.Capture capture,
+                             Phase phase, @Nullable Terrain terrain) {
+    }
+
+    private record Source(ShaderKey key, ProgramSource source) {
+        static Source of(IrisRenderingPipeline parent, Key key) {
+            var terrain = key.terrain();
+            if (terrain != null) {
+                boolean shadow = key.program().role().shadow;
+                var nativeSource = ((IrisRenderingPipelineAccessor) parent).flywheel$resolver()
+                                                                           .resolve(nativeId(terrain, shadow))
+                                                                           .orElseThrow();
+                var forward = ForwardOit.get(parent);
+                return new Source(new ShaderKey(key.program(), null, GuestShaders.Capture.EARLY, key.phase(), terrain),
+                        key.program().oit() != null && !shadow && forward != null ? forward.source(nativeSource)
+                                : nativeSource);
+            }
+            var resolved = GuestProgramResolver.resolve(parent, key.program());
+            var program = resolved.program();
+            if (!program.role().shadow) program = program.withVelocity();
+            var capture = GuestShaders.capture(resolved.source(), program, key.depthWrite(),
+                    key.depthTest().compareOp != CompareOp.ALWAYS_PASS, "experimental/" + program.cacheName());
+            return new Source(new ShaderKey(program, resolved.contract(), capture, key.phase(), null),
+                    resolved.source());
+        }
+    }
+
+    private record ComputeKey(Identifier source, @Nullable InstanceType<?> type) {
+    }
+
+    /**
+     * One draw state of a resolved program's shader.
+     */
     public static final class Program {
-        private final IrisRenderingPipeline parent;
-        private final GraphicsShader shader;
-        private final GraphicsPipeline pipeline;
-        private final BufferUniformHolder uniforms;
-        private final RenderFramebuffer framebuffer;
+        private final Shader shader;
         private final BlendMode blend;
+        private final GraphicsPipeline pipeline;
+
+        private Program(IrisRenderingPipeline parent, Key key) {
+            shader = shader(parent, key);
+            var stateBuilder = (key.program().crumbling() ? CrumblingPipelines.stateBuilder(key.depthTest(), key.cull(),
+                    false)
+                    : InstancingPipeline.stateBuilder(key.transparency(), key.depthTest(),
+                    shader.oit == null && key.depthWrite(), key.colorWrite(), key.cull(),
+                    key.offset(), key.program().embedded())).withLocation(ResourceUtil.rl(shader.name))
+                                                            .withVertexShader(ResourceUtil.rl("iris/guest"))
+                                                            .withFragmentShader(ResourceUtil.rl("iris/guest"))
+                                                            .withVertexBinding(0, shader.formats.getFirst());
+            if (key.terrain() == null) stateBuilder.withVertexBinding(1, EXTRAS);
+            if (shader.oit != null) stateBuilder.withColorTargetState(new ColorTargetState(Optional.of(
+                    shader.oitPass == OitPass.DEPTH_RANGE ? BlendFunction.MAX : BlendFunction.ADDITIVE),
+                    GpuFormat.RGBA32_FLOAT, ColorTargetState.WRITE_ALL));
+            RenderPipeline state = stateBuilder.build();
+            BlendMode inheritedBlend = null;
+            if (!state.getColorTargetStates().isEmpty() && state.getColorTargetStates().getFirst().blendFunction()
+                                                                .isPresent()) {
+                var function = state.getColorTargetStates().getFirst().blendFunction().get();
+                inheritedBlend = new BlendMode(GlConst.toGl(function.color().sourceFactor()),
+                        GlConst.toGl(function.color().destFactor()),
+                        GlConst.toGl(function.alpha().sourceFactor()), GlConst.toGl(function.alpha().destFactor()));
+            }
+            blend = shader.blendOverride == null ? inheritedBlend : shader.blendOverride.blendMode();
+            pipeline = shader.pipeline(state, blends(blend, shader.bufferBlends, shader.drawBuffers));
+        }
+
+        public IrisRenderPass open() {
+            return shader.open();
+        }
+
+        public void bind(IrisRenderPass pass, Map<String, List<GpuBufferSlice>> buffers, Map<String, Long> texels,
+                         GpuTextureView albedo, GpuSampler sampler) {
+            shader.bind(pass, pipeline, blend, buffers, texels, albedo, sampler);
+        }
+
+        /**
+         * Albedo from the draw command's slot: batches may mix textures.
+         */
+        public boolean bindless() {
+            return shader.bindless;
+        }
+
+        public boolean velocity() {
+            return shader.velocity;
+        }
+
+        /**
+         * {@link GuestShaders.Stages#clipDistances}: OpenGL draws enable them ({@link GuestClipDistances}).
+         */
+        public int clipDistances() {
+            return shader.clipDistances;
+        }
+
+        public void crumblingTexture(GpuTextureView texture) {
+            shader.crumbling = texture;
+        }
+
+        private void close() {
+            Iris.getRenderBackend().retire(pipeline::close);
+        }
+    }
+
+    private static final class Shader {
+        private final IrisRenderingPipeline parent;
+        private final String name;
+        private final List<VertexFormat> formats;
+        private final GraphicsShader shader;
+        private final DrawUniforms uniforms;
+        private final ColorAttachmentPlan.Program outputs;
+        private final RenderFramebuffer framebuffer;
+        private final FramebufferDescription description;
+        private final int[] drawBuffers;
+        private final BlendModeOverride blendOverride;
+        private final List<BufferBlendInformation> bufferBlends;
         private final AlphaTest alpha;
+        private final List<PipelineState.Attribute> attributes;
         private final GpuBuffer zeroVertices;
+        private final boolean shadow;
+        private final boolean velocity;
         private final ExperimentalOit oit;
         private final OitPass oitPass;
         private final boolean flatten;
         private final boolean bindless;
+        private final int clipDistances;
+        private final boolean capturesLight;
         private final Map<String, List<GpuBufferSlice>> buffers = new HashMap<>();
         private Map<String, Long> texels = Map.of();
         private GpuTextureView albedo;
         private GpuSampler sampler;
         private GpuTextureView crumbling;
 
-        private Program(IrisRenderingPipeline parent, Key key) {
+        private Shader(IrisRenderingPipeline parent, Source source) {
             this.parent = parent;
             var access = parent;
+            var key = source.key();
             var terrain = key.terrain();
+            var programKey = terrain == null ? key.program() : key.program().forNative();
+            shadow = key.program().role().shadow;
             oitPass = key.program().oit();
-            oit = oitPass == null ? null : Objects.requireNonNull(
-                    ExperimentalOit.get(parent, key.program().role().shadow));
-            List<VertexFormat> formats = terrain == null ? FORMATS : List.of(terrain.format());
-            ContractProgram contract = null;
-            ProgramSource source;
-            ProgramId nativeId = terrain == null ? key.program()
-                                                      .role().programId : terrain.translucent() ? ProgramId.Water
-                    : key.program().role().shadow ? (terrain.cutout() ? ProgramId.ShadowCutout : ProgramId.ShadowSolid)
-                    : terrain.cutout() ? ProgramId.TerrainCutout : ProgramId.TerrainSolid;
-            var programKey = key.program();
-            if (terrain == null) {
-                var resolved = GuestProgramResolver.resolve(parent, programKey);
-                programKey = resolved.program();
-                contract = resolved.contract();
-                source = resolved.source();
-            } else {
-                programKey = programKey.forNative();
-                var nativeSource = ((IrisRenderingPipelineAccessor) access).flywheel$resolver().resolve(nativeId)
-                                                                           .orElseThrow();
-                var forward = ForwardOit.get(parent);
-                source = oit != null && !key.program().role().shadow && forward != null ? forward.source(
-                        nativeSource) : nativeSource;
-            }
-            boolean authored = contract != null;
-            var packState = terrain == null ? GuestProgramResolver.state(parent, programKey, contract, source) : null;
+            oit = oitPass == null ? null : Objects.requireNonNull(ExperimentalOit.get(parent, shadow));
+            formats = terrain == null ? FORMATS : List.of(terrain.format());
+            var packSource = source.source();
+            capturesLight = terrain == null && GuestShaders.capturesLight(packSource);
+            boolean authored = key.contract() != null;
+            var packState = terrain == null ? GuestProgramResolver.state(parent, programKey, key.contract(),
+                    packSource) : null;
             AlphaTest fallbackAlpha = terrain == null ? programKey.alphaTest()
                     // Iris (SHADOW_)SODIUM_TERRAIN_* alpha tests.
-                    : terrain.translucent() ? (key.program().role().shadow ? AlphaTests.ONE_TENTH_ALPHA
+                    : terrain.translucent() ? (shadow ? AlphaTests.ONE_TENTH_ALPHA
                     : AlphaTests.NON_ZERO_ALPHA) : terrain.cutout() ? AlphaTests.HALF_ALPHA : AlphaTests.OFF;
-            alpha = terrain != null && oit != null && !key.program().role().shadow
+            alpha = terrain != null && oit != null && !shadow
                     && oit.spec(oitPass).oit().forward() != null ? AlphaTests.OFF
-                    : terrain == null ? packState.alpha() : source.getDirectives().getAlphaTestOverride()
-                                                                  .orElse(fallbackAlpha);
-            GuestShaders.Stages stages;
-            if (terrain == null) {
-                stages = GuestShaders.build(parent, source, alpha, programKey, authored,
-                        oit == null ? null : oit.spec(oitPass), false, false,
-                        GuestShaders.capture(source, programKey, key.depthWrite(),
-                                key.depthTest().compareOp != CompareOp.ALWAYS_PASS,
-                                "experimental/" + programKey.cacheName()));
-            } else {
-                var terrainStages = oit == null ? GuestTerrainShaders.build(parent, source, alpha,
-                        key.program().role().shadow, terrain.overlays(), terrain.translucent())
-                        : GuestTerrainShaders.buildOit(parent, source, alpha, source.getDirectives().getDrawBuffers(),
-                        oit.spec(oitPass), terrain.overlays());
+                    : terrain == null ? packState.alpha() : packSource.getDirectives().getAlphaTestOverride()
+                                                                      .orElse(fallbackAlpha);
+            GuestShaders.OitSpec oitSpec = oit == null ? null : oit.spec(oitPass);
+            boolean glyph = packState != null && packState.grayscale();
+            // The texture table variant, else Iris's albedo binding.
+            GuestShaders.Stages stages = terrain == null && programKey.indirect() && !programKey.crumbling()
+                    && ExperimentalBindless.available() ? GuestShaders.build(parent, packSource, alpha,
+                    programKey.withBindless(), authored, oitSpec, glyph, key.capture()) : null;
+            boolean table = stages != null;
+            if (terrain != null) {
+                var terrainStages = oit == null ? GuestTerrainShaders.build(parent, packSource, alpha,
+                        shadow, terrain.overlays(), terrain.translucent())
+                        : GuestTerrainShaders.buildOit(parent, packSource, alpha,
+                        packSource.getDirectives().getDrawBuffers(), oitSpec, terrain.overlays());
                 stages = new GuestShaders.Stages(terrainStages.vertex(), terrainStages.geometry(), null, null,
                         terrainStages.fragment());
+            } else if (stages == null) {
+                stages = Objects.requireNonNull(GuestShaders.build(parent, packSource, alpha, programKey, authored,
+                        oitSpec, glyph, key.capture()));
             }
+
+            name = "flywheel_" + programKey.cacheName() + (terrain == null ? "" : "_terrain_" + terrain.cutout() + "_" + terrain.translucent());
+            clipDistances = stages.clipDistances();
+            if (clipDistances > 0 && VkContext.isVulkanHost() && !VkCaps.SHADER_CLIP_DISTANCE_NEGOTIATED) {
+                throw new BackendUnavailableException(name + " writes clip distances; the device lacks "
+                        + "shaderClipDistance");
+            }
+            var oitDescription = oit == null ? null : oit.description(oitPass);
+            int[] drawBuffers = packSource.getDirectives().getDrawBuffers();
+            if (oit != null) drawBuffers = IntStream.range(0, oitDescription.colorAttachmentCount()).toArray();
+            this.drawBuffers = drawBuffers;
+            var attachmentBuilder = new ColorAttachmentPlan.Builder();
+            attachmentBuilder.program(name, drawBuffers, parent.getWorldTargets().getFlippedBuffers(key.phase()));
+            var attachmentPlan = attachmentBuilder.buildGroups(
+                                                          RenderSystem.getDevice().getDeviceInfo().limits().maxColorAttachments())
+                                                  .stream().filter(plan -> plan.programNames().contains(name))
+                                                  .findFirst().orElseThrow();
+            outputs = attachmentPlan.program(name);
+            // The dump tells capture variants apart; they share the Iris shader name.
+            String dumpName = key.capture() == GuestShaders.Capture.EARLY ? name
+                    : name + "_" + key.capture().name().toLowerCase(Locale.ROOT);
+            var prepared = prepare(parent, key, preprocessed(dumpName, stages), name, outputs);
+            if (table && VkContext.isVulkanHost()
+                    && !ExperimentalBindless.admits(prepared.shader(), outputs.attachmentCount())) {
+                // Reject only the table variant, before GPU compilation; ordinary texture runs keep the same material.
+                table = false;
+                prepared.uniforms().close();
+                prepared = prepare(parent, key, preprocessed(dumpName, Objects.requireNonNull(GuestShaders.build(parent,
+                        packSource, alpha, programKey, authored, oitSpec, glyph, key.capture()))), name, outputs);
+            }
+            bindless = table;
+            uniforms = prepared.uniforms();
+            var resources = prepared.resources();
+            var patched = prepared.shader();
+            if (bindless && VkContext.isVulkanHost()) patched = ExperimentalBindless.declareTable(patched);
+            flatten = key.program().role() == PackRole.PARTICLES_FLATTEN;
+            framebuffer = oit != null || flatten ? null : shadow
+                    ? ((IrisRenderingPipelineAccessor) access).flywheel$shadowTargets().get()
+                                                              .createMergedFramebuffer(attachmentPlan)
+                    : ((IrisRenderingPipelineAccessor) access).flywheel$renderTargets()
+                                                              .createMergedFramebuffer(attachmentPlan, true);
+            // Formats only: OIT and flatten targets are allocated by the passes that draw into them.
+            description = flatten ? ExperimentalFlatten.description(parent) : oit != null ? oitDescription
+                    : new FramebufferDescription(framebuffer.getColorViews(), framebuffer.getDepthView() == null
+                    ? null : framebuffer.getDepthView().texture().getFormat());
+            if (oit != null) {
+                blendOverride = null;
+                bufferBlends = List.of();
+            } else if (terrain == null) {
+                blendOverride = packState.blend();
+                bufferBlends = flatten ? GuestParticleFlatten.BUFFER_BLENDS : packState.bufferBlends();
+            } else {
+                blendOverride = packSource.getDirectives().getBlendModeOverride()
+                                          .orElse(nativeId(terrain, shadow).getBlendModeOverride());
+                bufferBlends = packSource.getDirectives().getBufferBlendOverrides();
+            }
+            GpuBuffer fallback = null;
+            if (bindless) ExperimentalBindless.prepareTable();
+            shader = Iris.getRenderBackend().createGraphicsShader(name, patched, resources, uniforms);
+            try {
+                var layout = shader.getSource().layout();
+                velocity = layout.descriptors().stream().anyMatch(d -> d.name().equals("_FlwGuestMotion"));
+                uniforms.resolveLayout(layout);
+                attributes = WorldShaderTransformer.attributes(
+                        shader.getSource().sources().get(PatchShaderType.VERTEX), formats);
+                int fallbackBinding = WorldShaderTransformer.fallbackVertexBinding(formats);
+                fallback = attributes.stream().anyMatch(attribute -> attribute.binding() == fallbackBinding)
+                        ? RenderSystem.getDevice().createBuffer(() -> "flywheel guest zero vertex attributes",
+                        GpuBuffer.USAGE_VERTEX, ByteBuffer.allocateDirect(32)) : null;
+                zeroVertices = fallback;
+                velocityDemanded |= velocity;
+            } catch (RuntimeException failure) {
+                if (fallback != null) fallback.close();
+                shader.close();
+                uniforms.close();
+                throw failure;
+            }
+        }
+
+        private static Map<PatchShaderType, String> preprocessed(String name, GuestShaders.Stages stages) {
             var sources = new EnumMap<PatchShaderType, String>(PatchShaderType.class);
             sources.put(PatchShaderType.VERTEX, stages.vertex());
             sources.put(PatchShaderType.FRAGMENT, stages.fragment());
@@ -302,107 +597,19 @@ public final class ExperimentalPipelines {
                         case TESS_EVAL -> Shaderc.shaderc_tess_evaluation_shader;
                         case COMPUTE -> Shaderc.shaderc_compute_shader;
                     }, Map.of()));
-
-            if (packState != null && packState.grayscale())
-                sources.replaceAll((_, text) -> GuestGlyphAlbedo.patch(text));
-            var converted = terrain == null && programKey.indirect() && !programKey.crumbling()
-                    && ExperimentalBindless.available() ? ExperimentalBindless.convert(sources) : null;
-
-            String name = "flywheel_" + programKey.cacheName() + (terrain == null ? "" : "_terrain_" + terrain.cutout() + "_" + terrain.translucent());
-            int[] drawBuffers = source.getDirectives().getDrawBuffers();
-            if (oit != null) drawBuffers = IntStream.range(0, oit.colors(oitPass).size()).toArray();
-            var attachmentBuilder = new ColorAttachmentPlan.Builder();
-            attachmentBuilder.program(name, drawBuffers, parent.getWorldTargets().getFlippedBuffers(key.phase()));
-            var attachmentPlan = attachmentBuilder.buildGroups(
-                                                          RenderSystem.getDevice().getDeviceInfo().limits().maxColorAttachments())
-                                                  .stream().filter(plan -> plan.programNames().contains(name))
-                                                  .findFirst().orElseThrow();
-            var outputs = attachmentPlan.program(name);
-            var prepared = prepare(parent, key, converted == null ? sources : converted, name, outputs);
-            if (converted != null && VkContext.isVulkanHost()
-                    && !ExperimentalBindless.admits(prepared.shader(), prepared.uniforms().frameLayout(),
-                    outputs.attachmentCount())) {
-                // Reject only the table variant, before GPU compilation; ordinary texture runs keep the same material.
-                converted = null;
-                prepared = prepare(parent, key, sources, name, outputs);
+            if (Compilation.DUMP_SHADER_SOURCE) {
+                GuestPipelines.dump("flywheel:iris/" + name, new GuestShaders.Stages(sources.get(PatchShaderType.VERTEX),
+                        sources.get(PatchShaderType.GEOMETRY), null, null, sources.get(PatchShaderType.FRAGMENT)));
             }
-            bindless = converted != null;
-            uniforms = prepared.uniforms();
-            var resources = prepared.resources();
-            var patched = prepared.shader();
-            if (bindless && VkContext.isVulkanHost()) patched = ExperimentalBindless.declareTable(patched);
-            flatten = key.program().role() == PackRole.PARTICLES_FLATTEN;
-            framebuffer = oit != null || flatten ? null : key.program()
-                                                  .role().shadow ? ((IrisRenderingPipelineAccessor) access).flywheel$shadowTargets()
-                                                                                                           .get()
-                                                                                                           .createMergedFramebuffer(
-                                                                                                                   attachmentPlan)
-                    : ((IrisRenderingPipelineAccessor) access).flywheel$renderTargets()
-                                                              .createMergedFramebuffer(attachmentPlan, true);
-            var colors = flatten ? ExperimentalFlatten.colors(parent)
-                    : oit == null ? framebuffer.getColorViews() : oit.colors(oitPass);
-            var depth = flatten ? ExperimentalFlatten.depth(parent)
-                    : oit == null ? framebuffer.getDepthView() : oit.depth();
-            var stateBuilder = (key.program().crumbling() ? CrumblingPipelines.stateBuilder(key.depthTest(), key.cull(),
-                    false)
-                    : InstancingPipeline.stateBuilder(key.transparency(), key.depthTest(),
-                    oit == null && key.depthWrite(), key.colorWrite(), key.cull(),
-                    key.offset(), key.program().embedded())).withLocation(ResourceUtil.rl(name))
-                                                            .withVertexShader(ResourceUtil.rl("iris/guest"))
-                                                            .withFragmentShader(ResourceUtil.rl("iris/guest"))
-                                                            .withVertexBinding(0, formats.getFirst());
-            if (terrain == null) stateBuilder.withVertexBinding(1, EXTRAS);
-            if (oit != null) stateBuilder.withColorTargetState(new ColorTargetState(Optional.of(
-                    oitPass == OitPass.DEPTH_RANGE ? BlendFunction.MAX : BlendFunction.ADDITIVE),
-                    GpuFormat.RGBA32_FLOAT, ColorTargetState.WRITE_ALL));
-            RenderPipeline state = stateBuilder.build();
-            BlendModeOverride blendOverride;
-            List<BufferBlendInformation> bufferBlends;
-            if (oit != null) {
-                blendOverride = null;
-                bufferBlends = List.of();
-            } else if (terrain == null) {
-                blendOverride = packState.blend();
-                bufferBlends = flatten ? GuestParticleFlatten.BUFFER_BLENDS : packState.bufferBlends();
-            } else {
-                blendOverride = source.getDirectives().getBlendModeOverride().orElse(nativeId.getBlendModeOverride());
-                bufferBlends = source.getDirectives().getBufferBlendOverrides();
-            }
-            BlendMode inheritedBlend = null;
-            if (!state.getColorTargetStates().isEmpty() && state.getColorTargetStates().getFirst().blendFunction()
-                                                                .isPresent()) {
-                var function = state.getColorTargetStates().getFirst().blendFunction().get();
-                inheritedBlend = new BlendMode(GlConst.toGl(function.color().sourceFactor()),
-                        GlConst.toGl(function.color().destFactor()),
-                        GlConst.toGl(function.alpha().sourceFactor()), GlConst.toGl(function.alpha().destFactor()));
-            }
-            blend = blendOverride == null ? inheritedBlend : blendOverride.blendMode();
-            List<BlendMode> blends = blends(blend, bufferBlends, drawBuffers);
-            GpuBuffer fallback = null;
-            if (bindless) ExperimentalBindless.prepareTable();
-            shader = Iris.getRenderBackend().createGraphicsShader(name, patched, resources, uniforms);
-            try {
-                uniforms.resolveLayout(shader.getSource().layout());
-                var attributes = WorldShaderTransformer.attributes(
-                        shader.getSource().sources().get(PatchShaderType.VERTEX), formats);
-                int fallbackBinding = WorldShaderTransformer.fallbackVertexBinding(formats);
-                fallback = attributes.stream().anyMatch(attribute -> attribute.binding() == fallbackBinding)
-                        ? RenderSystem.getDevice().createBuffer(() -> "flywheel guest zero vertex attributes",
-                        GpuBuffer.USAGE_VERTEX, ByteBuffer.allocateDirect(32)) : null;
-                pipeline = shader.createPipeline(new PipelineState(new FramebufferDescription(
-                        colors.stream().map(v -> v.texture().getFormat()).toList(),
-                        depth == null ? null : depth.texture().getFormat()),
-                        outputs.remapBlends(blends), attributes, 0, state, key.program().role().shadow, fallback,
-                        formats));
-                zeroVertices = fallback;
-            } catch (RuntimeException failure) {
-                if (fallback != null) fallback.close();
-                shader.close();
-                throw failure;
-            }
+            return sources;
         }
 
-        private static void addOverlaySamplers(ProgramResources resources, int count) {
+        private GraphicsPipeline pipeline(RenderPipeline state, List<BlendMode> blends) {
+            return shader.createPipeline(new PipelineState(description, outputs.remapBlends(blends), attributes, 0,
+                    state, shadow, zeroVertices, formats));
+        }
+
+        private static void addOverlaySamplers(ProgramSamplers resources, int count) {
             var samplers = RenderSystem.getSamplerCache();
             resources.addDrawTextureSampler(new TextureBinding("flywheel/terrain_overlay/lightmap",
                     () -> Minecraft.getInstance().gameRenderer.lightmap(), () -> GlSampler.LINEAR,
@@ -419,14 +626,16 @@ public final class ExperimentalPipelines {
             }
         }
 
-        private PreparedShader prepare(IrisRenderingPipeline parent, Key key, Map<PatchShaderType, String> sources,
-                                       String name, ColorAttachmentPlan.Program outputs) {
+        private PreparedShader prepare(IrisRenderingPipeline parent, ShaderKey key,
+                                       Map<PatchShaderType, String> sources, String name,
+                                       ColorAttachmentPlan.Program outputs) {
             var terrain = key.terrain();
             var preparedSources = WorldShaderTransformer.patchMatrices(sources, false);
             var layout = VulkanShaderPatcher.discover(preparedSources).layout();
-            var uniforms = new BufferUniformHolder(layout);
+            var uniforms = new DrawUniforms(layout);
             uniforms.useFrameUniforms(parent.getFrameUniforms());
-            CommonUniforms.addDynamicUniforms(uniforms, FogMode.PER_VERTEX);
+            CommonUniforms.addDrawUniforms(uniforms);
+            uniforms.setUniformBuffers(() -> buffers);
             if (terrain != null) {
                 uniforms.uniform3i(UniformUpdateFrequency.PER_FRAME, "_flw_sodiumCameraInt",
                         () -> new Vector3i(GuestTerrainGate.cameraIntX, GuestTerrainGate.cameraIntY,
@@ -435,13 +644,7 @@ public final class ExperimentalPipelines {
                         () -> new Vector3f(GuestTerrainGate.cameraFracX, GuestTerrainGate.cameraFracY,
                                 GuestTerrainGate.cameraFracZ));
             }
-            var resources = new ProgramResources(parent.getPackSamplers(), layout);
-            resources.flywheel$externalStorage(
-                    Set.of("InstanceBuffer", "_FlwVisibleInstances",
-                            "_flw_RegionInputBuf", "_flw_RegionTimeBuf", "TargetBuffer", "DrawBuffer", "MatrixBuffer",
-                            "LightLut", "LightSections", "_FlwTextureHandles", "_FlwGuestTextureInfo"));
-            resources.addStorageBuffers(parent.getStorageBuffers());
-            resources.setUniformBuffers(() -> buffers);
+            var resources = new GuestProgramSamplers(parent.getPackSamplers(), layout, EXTERNAL_STORAGE);
             resources.setExternalBindings(unit -> switch (unit) {
                 case 0 -> new TextureBinding("world/texture/0", () -> albedo, () -> GlSampler.NEAREST, () -> sampler);
                 case 1 -> new TextureBinding("world/texture/1", () -> Minecraft.getInstance()
@@ -496,23 +699,24 @@ public final class ExperimentalPipelines {
                 }
             }
             resources.finish();
-            var patched = TransformPatcher.patchProgram(name, preparedSources, resources, uniforms, outputs);
+            var patched = resources.patch(name, preparedSources, uniforms, outputs);
             return new PreparedShader(resources, uniforms, patched);
         }
 
-        public IrisRenderPass open() {
+        IrisRenderPass open() {
             var colors = flatten ? ExperimentalFlatten.colors(parent)
                     : oit == null ? framebuffer.getColorViews() : oit.colors(oitPass);
             var depth = flatten ? ExperimentalFlatten.depth(parent)
                     : oit == null ? framebuffer.getDepthView() : oit.depth();
             var size = colors.isEmpty() ? depth.texture() : colors.getFirst().texture();
             return Iris.getRenderBackend()
-                       .createRenderPass("flywheel:iris/guest", pipeline.framebuffer(), colors, depth,
+                       .createRenderPass("flywheel:iris/guest", description, colors, depth,
                                new Vector2i(size.getWidth(0), size.getHeight(0)));
         }
 
-        public void bind(IrisRenderPass pass, Map<String, List<GpuBufferSlice>> buffers, Map<String, Long> texels,
-                         GpuTextureView albedo, GpuSampler sampler) {
+        void bind(IrisRenderPass pass, GraphicsPipeline pipeline, BlendMode blend,
+                  Map<String, List<GpuBufferSlice>> buffers, Map<String, Long> texels, GpuTextureView albedo,
+                  GpuSampler sampler) {
             for (var descriptor : shader.getSource().layout().descriptors()) {
                 if (descriptor.kind() != ShaderResourceLayout.Kind.UNIFORM_BUFFER
                         && descriptor.kind() != ShaderResourceLayout.Kind.STORAGE_BUFFER) continue;
@@ -528,33 +732,66 @@ public final class ExperimentalPipelines {
             CapturedRenderingState.INSTANCE.setCurrentAlphaTest(alpha.reference());
             CapturedRenderingState.INSTANCE.setBlendMode(blend);
             var mc = Minecraft.getInstance();
-            uniforms.update(mc.level.getGameTime(),
-                    SystemTimeUniforms.COUNTER.getAsInt());
+            CommonUniforms.writeDrawUniforms(uniforms);
+            uniforms.evaluateLocalValues(mc.level.getGameTime(), SystemTimeUniforms.COUNTER.getAsInt());
             // Iris resolves draw bindings and prepares storage-image access when binding the pipeline.
             pass.bindPipeline(pipeline);
             // Resource uploads can resume a packed pass at attachment size; restore its native viewport after binding.
             if (oit != null) oit.bindViewport(pass);
         }
 
-        /**
-         * Albedo from the draw command's slot: batches may mix textures.
-         */
-        public boolean bindless() {
-            return bindless;
+        private void close() {
+            if (zeroVertices != null) Iris.getRenderBackend().retire(zeroVertices::close);
+            Iris.getRenderBackend().retire(shader::close);
+            uniforms.close();
         }
 
-        public void crumblingTexture(GpuTextureView texture) {
-            crumbling = texture;
+        private record PreparedShader(ProgramSamplers resources, DrawUniforms uniforms,
+                                      PatchedShader shader) {
+        }
+    }
+
+    /**
+     * A compute kernel; each dispatch binds its caller's blocks.
+     */
+    public static final class Compute {
+        private final ComputePipeline pipeline;
+        private final DrawUniforms uniforms;
+        private Map<String, List<GpuBufferSlice>> buffers = Map.of();
+
+        private Compute(IrisRenderingPipeline parent, ComputeKey key, Set<String> storage) {
+            var type = key.type();
+            var kernel = FlwPrograms.SOURCES.get(key.source());
+            List<SourceComponent> roots = type == null ? List.of(kernel) : List.of(new InstanceStructComponent(type),
+                    new SsboInstanceComponent(type),
+                    InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.cullShader())), kernel);
+            String name = "flywheel_" + ResourceUtil.toDebugFileNameNoExtension(key.source())
+                    + (type == null ? "" : "_" + ResourceUtil.toDebugFileNameNoExtension(type.vertexShader()));
+            var sources = Map.of(PatchShaderType.COMPUTE, NativeShaderPreprocessor.preprocessKind(
+                    ShaderAssembly.assemble(ShaderAssembly.NO_EXTRA, roots), name, Shaderc.shaderc_compute_shader,
+                    Map.of()));
+            var layout = VulkanShaderPatcher.discover(sources).layout();
+            uniforms = new DrawUniforms(layout);
+            uniforms.setUniformBuffers(() -> buffers);
+            try {
+                var resources = new GuestProgramSamplers(parent.getPackSamplers(), layout, storage);
+                resources.finish();
+                pipeline = Iris.getRenderBackend().createComputePipeline(name,
+                        resources.patch(name, sources, uniforms, null), resources, uniforms);
+            } catch (RuntimeException failure) {
+                uniforms.close();
+                throw failure;
+            }
+        }
+
+        public void dispatch(Map<String, List<GpuBufferSlice>> buffers, Vector3i groups) {
+            this.buffers = buffers;
+            pipeline.dispatch(groups, null);
         }
 
         private void close() {
-            if (zeroVertices != null) Iris.getRenderBackend().retire(zeroVertices::close);
             Iris.getRenderBackend().retire(pipeline::close);
-            Iris.getRenderBackend().retire(shader::close);
-        }
-
-        private record PreparedShader(ProgramResources resources, BufferUniformHolder uniforms,
-                                      PatchedShader shader) {
+            uniforms.close();
         }
     }
 }

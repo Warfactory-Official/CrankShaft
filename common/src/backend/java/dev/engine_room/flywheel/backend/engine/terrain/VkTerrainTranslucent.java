@@ -231,10 +231,8 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
             MemoryUtil.memPutInt(slot + 28L, (int) (geoAddr >>> 32));
             MemoryUtil.memPutFloat(slot + 32L, batch.visibility[i]);
             if (receiverData) {
-                var receivers = TerrainReceiverBuffers.find(batch.geometryBuffers[i]);
-                var receiverAddress = receivers == null ? 0L : m.geoDeviceAddress(
-                        ((VulkanGpuBuffer) receivers).vkBuffer());
-                MemoryUtil.memPutLong(slot + 40L, receiverAddress);
+                var receivers = (VulkanGpuBuffer) TerrainReceiverBuffers.find(batch.geometryBuffers[i]);
+                MemoryUtil.memPutLong(slot + 40L, m.geoDeviceAddress(receivers.vkBuffer()));
             }
         }
         b.drawCommand.ensureCapacity((long) n * COMMAND_STRIDE);

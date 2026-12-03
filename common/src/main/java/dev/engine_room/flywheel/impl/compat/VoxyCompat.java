@@ -69,12 +69,20 @@ public final class VoxyCompat {
         #endif
     }
 
-    public static boolean staticVisualsAvailable() {
+    /**
+     * Whether Voxy's targets for this Iris pipeline, which it {@link #drawsInto}, are the pack's viewport-sized region
+     * (its {@code useViewportDims}): texel for texel with the pack's main raster.
+     */
+    public static boolean viewportTargets(Object irisPipeline) {
         #if MC >= 26.3
-        return ACTIVE && VoxyConfig.CONFIG.isRenderingEnabled() && VoxyStaticVisuals.available();
+        return Internals.viewportTargets(irisPipeline);
         #else
-        return false;
+        throw new IllegalStateException("26.2: Voxy draws no LoDs under a shaderpack");
         #endif
+    }
+
+    public static boolean staticVisualsAvailable() {
+        return ACTIVE && VoxyConfig.CONFIG.isRenderingEnabled() && VoxyStaticVisuals.available();
     }
 
     /**
@@ -143,6 +151,10 @@ public final class VoxyCompat {
         static boolean drawsInto(Object irisPipeline) {
             return VoxyConfig.CONFIG.isRenderingEnabled() && IrisUtil.SHADER_SUPPORT
                     && irisPipeline instanceof IGetVoxyPatchData patched && patched.voxy$getPatchData() != null;
+        }
+
+        static boolean viewportTargets(Object irisPipeline) {
+            return ((IGetVoxyPatchData) irisPipeline).voxy$getPatchData().useViewportDims();
         }
         #endif
 

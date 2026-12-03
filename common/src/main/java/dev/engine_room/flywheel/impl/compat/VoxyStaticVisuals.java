@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.compat;
 
-#if MC >= 26.3
-
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticMeshes;
@@ -56,6 +54,14 @@ public final class VoxyStaticVisuals {
     }
 
     /**
+     * Native hosts, after {@link #draw}: geometry intersecting vanilla's radius, before the host's translucent terrain.
+     */
+    public static void drawNear(AbstractRenderPipeline pipeline, MDICViewport viewport) {
+        var sections = current();
+        if (sections != null) sections.drawNear(pipeline, viewport);
+    }
+
+    /**
      * Supplies geometry intersecting vanilla's radius using current main-view hardware depth.
      */
     public static void drawMain(RenderContext context) {
@@ -100,5 +106,3 @@ public final class VoxyStaticVisuals {
         void flywheel$staticRoot(long position, boolean add);
     }
 }
-
-#endif

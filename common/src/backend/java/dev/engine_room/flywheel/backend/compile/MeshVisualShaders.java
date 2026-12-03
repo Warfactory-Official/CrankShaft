@@ -352,6 +352,23 @@ public final class MeshVisualShaders {
 
     public static String assembleMlabOitFragment(OitInsertMode oitMode, LightShader light, Identifier materialFragment,
                                                  LightSmoothness smoothness, Consumer<Compilation> extra) {
+        return assembleMlabFragment(ctx -> RenderPassShaders.mlabProducerDefines(ctx, oitMode), light, materialFragment,
+                smoothness, extra);
+    }
+
+    /**
+     * The {@link RenderPassShaders#assembleUberMlabEmissionFragment} twin.
+     */
+    public static String assembleMlabEmissionFragment(OitInsertMode oitMode, LightShader light,
+                                                      Identifier materialFragment, LightSmoothness smoothness,
+                                                      Consumer<Compilation> extra) {
+        return assembleMlabFragment(ctx -> RenderPassShaders.mlabEmissionDefines(ctx, oitMode), light, materialFragment,
+                smoothness, extra);
+    }
+
+    private static String assembleMlabFragment(Consumer<Compilation> insertDefines, LightShader light,
+                                               Identifier materialFragment, LightSmoothness smoothness,
+                                               Consumer<Compilation> extra) {
         List<SourceComponent> roots = List.of(
                 FlwPrograms.SOURCES.get(RenderPassShaders.MLAB),
                 FlwPrograms.SOURCES.get(MATERIAL),
@@ -366,7 +383,7 @@ public final class MeshVisualShaders {
                 FlwPrograms.SOURCES.get(materialFragment),
                 FlwPrograms.SOURCES.get(MV_OIT_FRAGMENT));
         return assembleFragment(ctx -> {
-            RenderPassShaders.mlabProducerDefines(ctx, oitMode);
+            insertDefines.accept(ctx);
             commonFragTail(ctx, smoothness, extra);
         }, roots);
     }

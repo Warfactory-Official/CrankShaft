@@ -40,6 +40,7 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
     private final long fragmentModule;
     private final long pipeline;
     private final Config config;
+    private final Map<Integer, Long> colorVariants = new HashMap<>();
     // By render-pass compatibility identity (null: dynamic rendering), then baked depth state (null: the config's).
     private final Map<@Nullable Subpass, Map<@Nullable DepthState, Long>> variants = new IdentityHashMap<>();
 
@@ -420,6 +421,13 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
         return pipeline;
     }
 
+    /** Selects a dynamic-rendering variant for the bound first color attachment. */
+    public long handle(int colorFormat) {
+        if (config.colorFormats()[0] == colorFormat) return pipeline;
+        return colorVariants.computeIfAbsent(colorFormat, format ->
+                createPipeline(layout, vertexModule, fragmentModule, config.withFirstColorFormat(format), 0L, 0));
+    }
+
     /** Render thread; the original owner retains the modules, layout and every compatible variant. */
     public long subpassHandle(Subpass subpass) {
         return variant(subpass, null);
@@ -453,7 +461,10 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
         long[] variants = this.variants.values().stream().flatMap(byDepth -> byDepth.values().stream())
                                        .mapToLong(Long::longValue).toArray();
         this.variants.clear();
+        long[] colorVariants = this.colorVariants.values().stream().mapToLong(Long::longValue).toArray();
+        this.colorVariants.clear();
         VkContext.deferDestroy(() -> {
+            for (long variant : colorVariants) VK10.vkDestroyPipeline(VkContext.vkDevice(), variant, null);
             for (long variant : variants) VK10.vkDestroyPipeline(VkContext.vkDevice(), variant, null);
             VK10.vkDestroyPipeline(VkContext.vkDevice(), p, null);
             VK10.vkDestroyShaderModule(VkContext.vkDevice(), vs, null);
@@ -574,6 +585,13 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
             return new Config(colorFormats, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode,
                     depthFormat, depthBiasConstant, depthBiasSlope, attachmentLocations, inputAttachmentIndices,
                     dynamic);
+        }
+
+        Config withFirstColorFormat(int format) {
+            int[] colors = colorFormats.clone();
+            colors[0] = format;
+            return new Config(colors, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode,
+                    depthFormat, depthBiasConstant, depthBiasSlope, attachmentLocations, inputAttachmentIndices, dynamic);
         }
 
         Config baked(DepthState state) {

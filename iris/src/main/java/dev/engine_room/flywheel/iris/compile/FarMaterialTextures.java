@@ -16,6 +16,7 @@ import io.github.douira.glsl_transformer.ast.query.Root;
 import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
 import io.github.douira.glsl_transformer.ast.transform.JobParameters;
 import io.github.douira.glsl_transformer.ast.transform.SingleASTTransformer;
+import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import net.irisshaders.iris.pbr.texture.PBRTextureManager;
@@ -95,7 +96,7 @@ public final class FarMaterialTextures {
      */
     static boolean redirect(SingleASTTransformer<JobParameters> parser, TranslationUnit tree, Root root,
                             @Nullable String uv) {
-        var reachable = FarVoxyNormals.reachable(root, "main");
+        var reachable = GlslScopes.reachable(root, "main");
         var samplers = root.nodeIndex.getStream(DeclarationMember.class)
                                      .filter(member -> !member.hasAncestor(FunctionDefinition.class))
                                      .filter(member -> Set.of("normals", "specular")
@@ -107,8 +108,8 @@ public final class FarMaterialTextures {
         boolean redirected = false;
         for (var reference : root.nodeIndex.getStream(ReferenceExpression.class).toList()) {
             String name = reference.getIdentifier().getName();
-            if (!samplers.contains(name) || !reachable.contains(reference.getAncestor(FunctionDefinition.class)))
-                continue;
+            if (!samplers.contains(name) || !reachable.contains(reference.getAncestor(FunctionDefinition.class))
+                    || !GlslScopes.global(reference)) continue;
             var call = reference.getAncestor(FunctionCallExpression.class);
             if (uv != null && call != null && call.getFunctionName() != null
                     && call.getFunctionName().getName().startsWith("texture") && call.getParameters().size() >= 2) {
@@ -127,7 +128,7 @@ public final class FarMaterialTextures {
             throw new IllegalStateException("Retained material maps require GL_ARB_bindless_texture");
         GuestShaders.preamble(parser, tree, compilation -> compilation.requireExtension("GL_ARB_bindless_texture"));
         var library = new Compilation();
-        library.version(GuestShaders.glslVersion());
+        library.version(ShaderAssembly.glslVersion());
         library.appendComponent(new RawSource("far layer material maps", SHADER));
         var declarations = parser.parseTranslationUnit(root, library.assembledSource());
         tree.injectNodes(ASTInjectionPoint.BEFORE_DECLARATIONS,

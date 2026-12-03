@@ -3,6 +3,7 @@
 #include "flywheel:internal/terrain_region_input.glsl"
 
 #moj_import <minecraft:fog.glsl>
+#include "flywheel:internal/terrain_fog.glsl"
 #moj_import <minecraft:globals.glsl>
 #include "flywheel:terrain/chunk_section.glsl"
 #moj_import <minecraft:projection.glsl>
@@ -139,7 +140,7 @@ void main() {
     flw_oitViewZ = viewPos.z;
 
     sphericalVertexDistance = fog_spherical_distance(pos);
-    cylindricalVertexDistance = fog_cylindrical_distance(pos);
+    cylindricalVertexDistance = flw_terrainRenderFogDistance(pos);
 
     vec2 uv_lightmap = vec2(a_LightAndData.xy) / 256.0;
     vertexColor = a_Color * texture(Sampler2, uv_lightmap);

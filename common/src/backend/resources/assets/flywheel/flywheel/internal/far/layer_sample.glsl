@@ -9,7 +9,7 @@ layout(std430,binding=15) readonly buffer FarLayerParts { FarPart _flw_layerPart
 layout(binding=10) uniform sampler2DArray _flw_layerAlbedo;
 layout(binding=11) uniform sampler2DArray _flw_layerNormals;
 layout(binding=12) uniform sampler2DArray _flw_layerLight;
-layout(binding=13) uniform sampler2DArray _flw_layerDepth;
+layout(binding=13) uniform sampler2DArray _flw_layerDepthInterval;
 layout(binding=14) uniform usampler2DArray _flw_layerMaterials;
 layout(binding=15) uniform usampler2DArray _flw_layerSurface;
 
@@ -405,8 +405,9 @@ bool _flw_farNextHit(inout FarLayerRay ray,out FarLayerHit hit) {
             vec3 worldTangent=normalize(ray.rotation*tangent.xyz);
             hit.material.w=(packSnorm4x8(vec4(worldTangent,0.0))&0xffffffu)|(sampleValue.material.w&0xff000000u);
             hit.tangent=vec4(worldTangent,(sampleValue.material.w&0x01000000u)!=0u?-1.0:1.0);
-            hit.identity=uvec4(selected,ray.partSlot,
-                    _flw_layerSources[tile.source.x+selected-1u].info.x,0u);
+            FarLayerSurface surface=_flw_layerSources[tile.source.x+selected-1u];
+            hit.identity=uvec4(selected,ray.partSlot,surface.info.x,0u);
+            hit.uvJacobian=surface.uvJacobian;
             ray.lastTime=best;ray.lastSource=selected;
             return true;
         }

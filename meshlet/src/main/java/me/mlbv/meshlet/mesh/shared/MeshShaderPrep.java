@@ -4,6 +4,7 @@
 package me.mlbv.meshlet.mesh.shared;
 
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainFog;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainVertexFormat;
 
 public final class MeshShaderPrep {
@@ -13,6 +14,7 @@ public final class MeshShaderPrep {
     public static void applyGlobalDefines(Compilation ctx) {
         // Sizes the arena's Vertex struct; every fetch indexes by it, so it must follow the live chunk format.
         TerrainVertexFormat.appendDefines(ctx);
+        TerrainFog.appendDefines(ctx);
         if (Boolean.getBoolean("meshlet.debug")) {
             ctx.define("DEBUG");
         }

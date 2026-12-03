@@ -25,6 +25,11 @@ abstract class LevelRendererTerrainOverlayMixin {
                 (LevelRenderer) (Object) this, client.level, RenderSystem.getModelViewStack()));
     }
 
+    @Inject(method = "render", at = @At("RETURN"))
+    private void flywheel$endTerrainOverlays(CallbackInfo _) {
+        TerrainOverlayDraw.endFrame();
+    }
+
     @Inject(method = "close", at = @At("HEAD"))
     private void flywheel$closeTerrainOverlays(CallbackInfo _) {
         TerrainOverlayDraw.close();

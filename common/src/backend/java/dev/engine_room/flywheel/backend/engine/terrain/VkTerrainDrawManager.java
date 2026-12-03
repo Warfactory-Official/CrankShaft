@@ -14,6 +14,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuSampler;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import dev.engine_room.flywheel.backend.BackendConfig;
 import dev.engine_room.flywheel.backend.FlwBackend;
+import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import dev.engine_room.flywheel.backend.compile.VkPrograms;
 import dev.engine_room.flywheel.backend.engine.SodiumTerrainOitReplay;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDrawDispatcher.TranslucentBatch;
@@ -41,6 +42,7 @@ import org.joml.Matrix4f;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkBufferDeviceAddressInfo;
@@ -58,7 +60,6 @@ import java.util.OptionalDouble;
 public final class VkTerrainDrawManager implements TerrainDispatcher {
     static final int REGION_SIZE = 256;
     static final int MAX_VISIBLE_REGIONS = 4096;
-    private static final int COLOR_FORMAT = VK10.VK_FORMAT_R8G8B8A8_UNORM;
     private static final int STORAGE = VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     private static final int INDIRECT = VK10.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     private static final int UNIFORM = VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
@@ -75,8 +76,6 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
     private static final long DRAW_DATA_STRIDE = 32;
     private static final int PHASE_1 = 1;
     private static final int PHASE_2 = 2;
-    private static final boolean DISABLE_OPAQUE_MESH = false;
-    private static final boolean DISABLE_TRANSLUCENT_MESH = false;
     @Nullable
     static VkTerrainTranslucentMeshDrawStrategy translucentMeshDrawStrategy;
     private static boolean unsupportedLogged;
@@ -99,7 +98,8 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
     private final CullBuffers[][] cull;
     private final VkBuffer[] chunkSectionUbo;
     /**
-     * The (batch, parity) cursor the registered mesh strategy reads during a drawOpaque call; null between passes.
+     * The (batch, parity, phase) cursor the registered mesh strategy reads during a drawOpaque call; the batch is null
+     * between passes.
      */
     @Nullable
     public VisibleRegionBatch boundBatch;
@@ -140,12 +140,23 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
         return phase == PHASE_2 ? 1 : 0;
     }
 
-    public static void setMeshDrawStrategy(@Nullable VkTerrainMeshDrawStrategy strategy) {
-        meshDrawStrategy = DISABLE_OPAQUE_MESH ? null : strategy;
+    /**
+     * The main level's engine installs its mesh strategies at construction, replacing any installed pair. Render
+     * thread.
+     */
+    public static void installMeshDrawStrategies(VkTerrainMeshDrawStrategy opaque,
+                                                 VkTerrainTranslucentMeshDrawStrategy translucent) {
+        meshDrawStrategy = opaque;
+        translucentMeshDrawStrategy = translucent;
     }
 
-    public static void setTranslucentMeshDrawStrategy(@Nullable VkTerrainTranslucentMeshDrawStrategy strategy) {
-        translucentMeshDrawStrategy = DISABLE_TRANSLUCENT_MESH ? null : strategy;
+    /**
+     * Engine deletion: uninstalls the pair {@code opaque} belongs to unless a later engine replaced it. Render thread.
+     */
+    public static void releaseMeshDrawStrategies(VkTerrainMeshDrawStrategy opaque) {
+        if (meshDrawStrategy != opaque) return;
+        meshDrawStrategy = null;
+        translucentMeshDrawStrategy = null;
     }
 
     public static boolean isSupported() {
@@ -294,7 +305,7 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
         }
         long maxCommands = (long) Math.max(solidBatch.count, cutoutBatch.count) * MAX_COMMANDS_PER_REGION;
         if (meshDrawStrategy == null && maxCommands > VkCaps.MAX_DRAW_INDIRECT_COUNT) {
-            programs.rejectGpuTerrain();
+            ShaderWarmup.configureDeferred(programs::rejectGpuTerrain);
             FlwBackend.LOGGER.warn("Vulkan opaque terrain uses Sodium: indirect draw count {} exceeds {}",
                     maxCommands, VkCaps.MAX_DRAW_INDIRECT_COUNT);
             return false;
@@ -316,10 +327,9 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
                               GpuTextureView colorView, GpuTextureView depthView, int parity, long pyramidSampler,
                               Minecraft mc) {
         boolean mdi = strategy == null;
-        VkCommandBuffer cull1 = VkContext.beginCommands();
-        computeTail(cull1, programs, solidBatch, parity, pyramidSampler, PHASE_1, mdi);
-        computeTail(cull1, programs, cutoutBatch, parity, pyramidSampler, PHASE_1, mdi);
-        VkContext.submitCommands(cull1);
+        packRegions(solidBatch, parity, mdi);
+        packRegions(cutoutBatch, parity, mdi);
+        if (mdi) cullPhase(programs, parity, pyramidSampler, PHASE_1);
         drawPhase(f, strategy, colorView, depthView, parity, mc, PHASE_1);
 
         deferredPhase2 = () -> {
@@ -331,10 +341,7 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
             VkContext.popLabel(regen);
             VkContext.submitCommands(regen);
 
-            VkCommandBuffer cull2 = VkContext.beginCommands();
-            computeTail(cull2, programs, solidBatch, parity, pyramidSampler, PHASE_2, mdi);
-            computeTail(cull2, programs, cutoutBatch, parity, pyramidSampler, PHASE_2, mdi);
-            VkContext.submitCommands(cull2);
+            if (mdi) cullPhase(programs, parity, pyramidSampler, PHASE_2);
             drawPhase(f, strategy, colorView, depthView, parity, mc, PHASE_2);
 
             carriedPyramidView = hiz.pyramid.sampledView();
@@ -424,8 +431,27 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
         }
     }
 
-    private void computeTail(VkCommandBuffer cmd, VkPrograms programs, VisibleRegionBatch visible, int parity,
-                             long pyramidSampler, int phase, boolean buildMdi) {
+    // Both phases read the frame's packing; the mesh strategy's task stage culls from the region inputs alone.
+    private void packRegions(VisibleRegionBatch visible, int parity, boolean mdi) {
+        if (visible.count == 0) {
+            return;
+        }
+        CullBuffers b = cull[visible.passIndex][parity];
+        packRegionInput(visible, b);
+        if (mdi) {
+            packRegionGeo(visible, b, opaqueReceiverData);
+        }
+    }
+
+    private void cullPhase(VkPrograms programs, int parity, long pyramidSampler, int phase) {
+        VkCommandBuffer cmd = VkContext.beginCommands();
+        dispatchCull(cmd, programs, solidBatch, parity, pyramidSampler, phase);
+        dispatchCull(cmd, programs, cutoutBatch, parity, pyramidSampler, phase);
+        VkContext.submitCommands(cmd);
+    }
+
+    private void dispatchCull(VkCommandBuffer cmd, VkPrograms programs, VisibleRegionBatch visible, int parity,
+                              long pyramidSampler, int phase) {
         int pass = visible.passIndex;
         int n = visible.count;
         if (n == 0) {
@@ -433,15 +459,9 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
         }
         int slot = phaseSlot(phase);
         CullBuffers b = cull[pass][parity];
-        packRegionInput(visible, b);
-        if (buildMdi) {
-            packRegionGeo(visible, b, opaqueReceiverData);
-        }
         long rcPtr = b.regionCountUbo[slot].mappedAddress();
         MemoryUtil.memPutInt(rcPtr, n);
         MemoryUtil.memPutInt(rcPtr + 4L, phase);
-        MemoryUtil.memPutInt(rcPtr + 8L, buildMdi ? 0 : 1);
-
         b.command.ensureCapacity((long) n * CMD_BYTES_PER_REGION);
         b.drawData.ensureCapacity((long) n * MAX_COMMANDS_PER_REGION * 2L * DRAW_DATA_STRIDE);
         MemoryUtil.memPutLong(b.count.mappedAddress(), 0L);
@@ -449,7 +469,7 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
         long pyramidView = hiz.pyramid.sampledView();
 
         VkContext.pushLabel(cmd, "flywheel:vk/terrain/cull/" + (pass == PASS_SOLID ? "solid" : "cutout"));
-        VkComputePipeline cull = programs.terrain().cullPipeline(buildMdi && opaqueReceiverData);
+        VkComputePipeline cull = programs.terrain().cullPipeline(opaqueReceiverData);
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, cull.handle());
         writer.storage(0, b.regionInput)
               .storage(1, registry.sectionDataVkBuffer(pass), 0L, registry.sectionDataByteCapacity(pass))
@@ -490,10 +510,8 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
             long addr = geo == null || geo.isClosed() ? 0L : geoDeviceAddress(((VulkanGpuBuffer) geo).vkBuffer());
             MemoryUtil.memPutLong(ptr + i * stride, addr);
             if (receiverData) {
-                var receivers = TerrainReceiverBuffers.find(geo);
-                var receiverAddress = receivers == null ? 0L : geoDeviceAddress(
-                        ((VulkanGpuBuffer) receivers).vkBuffer());
-                MemoryUtil.memPutLong(ptr + i * stride + 8, receiverAddress);
+                var receivers = (VulkanGpuBuffer) TerrainReceiverBuffers.find(geo);
+                MemoryUtil.memPutLong(ptr + i * stride + 8, geoDeviceAddress(receivers.vkBuffer()));
             }
         }
     }
@@ -542,8 +560,9 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
             VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
             VkCmd.setViewportScissor(cmd, width, height);
             VkContext.pushLabel(cmd, "flywheel:vk/terrain/mdi");
-            drawCommandStream(cmd, f, solidBatch, temporal, parity);
-            drawCommandStream(cmd, f, cutoutBatch, temporal, parity);
+            int colorFormat = VkContext.colorFormat(colorView);
+            drawCommandStream(cmd, f, solidBatch, temporal, parity, colorFormat);
+            drawCommandStream(cmd, f, cutoutBatch, temporal, parity, colorFormat);
             VkContext.popLabel(cmd);
         } finally {
             FlwPassBarrier.clear();
@@ -554,14 +573,23 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
                                   GpuTextureView depthView, int parity, Minecraft mc, int phase) {
         boundParity = parity;
         boundPhase = phase;
-        if (solidBatch.count > 0) {
-            boundBatch = solidBatch;
-            strategy.prepareEmit(this, PASS_SOLID);
+        if (phase == PHASE_1) {
+            if (solidBatch.count > 0) {
+                boundBatch = solidBatch;
+                strategy.prepare(this, PASS_SOLID);
+            }
+            if (cutoutBatch.count > 0) {
+                boundBatch = cutoutBatch;
+                strategy.prepare(this, PASS_CUTOUT);
+            }
         }
-        if (cutoutBatch.count > 0) {
-            boundBatch = cutoutBatch;
-            strategy.prepareEmit(this, PASS_CUTOUT);
-        }
+        // Pyramid writes and the previous phase's sectionVis accesses before this phase's task-stage cull.
+        VkCommandBuffer barrier = VkContext.beginCommands();
+        VkCmd.memoryBarrier(barrier,
+                VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | EXTMeshShader.VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT,
+                EXTMeshShader.VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT, VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT);
+        VkContext.submitCommands(barrier);
         int width = mc.gameRenderer.mainRenderTarget().width;
         int height = mc.gameRenderer.mainRenderTarget().height;
         CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
@@ -571,13 +599,14 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
             VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
             VkCmd.setViewportScissor(cmd, width, height);
             VkContext.pushLabel(cmd, "flywheel:vk/terrain/mesh");
+            int colorFormat = VkContext.colorFormat(colorView);
             if (solidBatch.count > 0) {
                 boundBatch = solidBatch;
-                strategy.drawOpaque(this, PASS_SOLID, cmd);
+                strategy.drawOpaque(this, PASS_SOLID, colorFormat, cmd);
             }
             if (cutoutBatch.count > 0) {
                 boundBatch = cutoutBatch;
-                strategy.drawOpaque(this, PASS_CUTOUT, cmd);
+                strategy.drawOpaque(this, PASS_CUTOUT, colorFormat, cmd);
             }
             boundBatch = null;
             VkContext.popLabel(cmd);
@@ -594,28 +623,12 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
         return cull[pass][boundParity].regionInput.sizeBytes();
     }
 
-    public long regionVisVk(int pass) {
-        return cull[pass][boundParity].regionVis.vkBuffer();
-    }
-
-    public long regionVisBytes(int pass) {
-        return cull[pass][boundParity].regionVis.sizeBytes();
-    }
-
     public long hizUboVk() {
         return hiz.ubo(boundParity).vkBuffer();
     }
 
     public long hizUboBytes() {
         return hiz.ubo(boundParity).sizeBytes();
-    }
-
-    public long regionCountUboVk(int pass) {
-        return cull[pass][boundParity].regionCountUbo[phaseSlot(boundPhase)].vkBuffer();
-    }
-
-    public long regionCountUboBytes(int pass) {
-        return cull[pass][boundParity].regionCountUbo[phaseSlot(boundPhase)].sizeBytes();
     }
 
     public long chunkSectionUboVk() {
@@ -647,7 +660,7 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
     }
 
     private void drawCommandStream(VkCommandBuffer cmd, Frame f, VisibleRegionBatch visible, boolean temporal,
-                                   int commandParity) {
+                                   int commandParity, int colorFormat) {
         int pass = visible.passIndex;
         int n = visible.count;
         if (n == 0) {
@@ -656,8 +669,8 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
         CullBuffers b = cull[pass][commandParity];
         var overlays = TerrainOverlayDraw.sources();
         VkGraphicsPipeline pipeline = overlays.isEmpty() ? f.programs().terrain()
-                                                            .drawPipeline(pass == PASS_CUTOUT, COLOR_FORMAT)
-                : f.programs().terrain().overlayPipeline(pass == PASS_CUTOUT, COLOR_FORMAT, overlays);
+                                                            .drawPipeline(pass == PASS_CUTOUT, colorFormat)
+                : f.programs().terrain().overlayPipeline(pass == PASS_CUTOUT, colorFormat, overlays);
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
         VK10.vkCmdBindIndexBuffer(cmd, f.indexVk(), 0L, VK10.VK_INDEX_TYPE_UINT32);
 
@@ -694,7 +707,7 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
 
     void useClassicTranslucent(ChunkRenderMatrices matrices, RenderSectionManager manager, int count) {
         VkPrograms programs = Objects.requireNonNull(VkPrograms.get());
-        programs.rejectGpuTranslucentTerrain();
+        ShaderWarmup.configureDeferred(programs::rejectGpuTranslucentTerrain);
         if (classicTranslucent == null) {
             classicTranslucent = new VkTerrainClassicDrawManager(programs);
         }

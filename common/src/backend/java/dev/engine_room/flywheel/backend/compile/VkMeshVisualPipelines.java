@@ -276,17 +276,18 @@ public final class VkMeshVisualPipelines {
                 entry.generation());
     }
 
-    // Mirrors ShaderWarmup.warmVk: local read folds every mode, plus unfolded split instance bounds.
+    // Mirrors ShaderWarmup.warmVk: additive draws only in the emission pass, which never folds; otherwise local read
+    // folds every mode, plus unfolded split instance bounds.
     private static VkAsyncBuilds.Build<?>[] requestOitGroup(OitGroupKey key) {
         var group = new VkAsyncBuilds.Build<?>[OitMode.values().length * 2];
         for (OitMode mode : OitMode.values()) {
             if (mode == OitMode.OFF) continue;
             for (boolean folded : new boolean[]{false, true}) {
-                boolean drawn = key.localRead() ? folded || mode == OitMode.DEPTH_RANGE
+                boolean drawn = key.additive() ? mode == OitMode.EVALUATE && !folded
+                        : key.localRead() ? folded || mode == OitMode.DEPTH_RANGE
                         && OitFramebuffer.SPLIT_INSTANCE_BOUNDS : !folded;
                 if (drawn) {
-                    group[mode.ordinal() * 2 + (folded ? 1 : 0)] = requestOit(key, mode, folded,
-                            mode == OitMode.EVALUATE && key.additive());
+                    group[mode.ordinal() * 2 + (folded ? 1 : 0)] = requestOit(key, mode, folded, key.additive());
                 }
             }
         }
@@ -360,6 +361,7 @@ public final class VkMeshVisualPipelines {
 
     /**
      * The newest built insert producer, null before the first; builds the current generation's.
+     * {@code ORDER_INDEPENDENT_ADDITIVE} materials take the emission reader drawn after the inserts.
      */
     public @Nullable Selection mlabPipeline(InstanceType<?> type, Material material, boolean embedded,
                                             OitInsertMode oitMode, int depthFormat) {
@@ -375,14 +377,20 @@ public final class VkMeshVisualPipelines {
         boolean bindless = bindless();
         String taskSource = MeshVisualShaders.assembleVkTask(key.mesh().type());
         String meshSource = meshSource(key.mesh(), key.debug(), bindless);
-        String fsGl = MeshVisualShaders.assembleMlabOitFragment(oitMode, key.light(),
-                key.mesh().shaders().fragmentSource(), key.smoothness(),
-                fragmentExtra(key.mesh(), key.debug(), emission, bindless));
+        Consumer<Compilation> extra = fragmentExtra(key.mesh(), key.debug(), false, bindless);
+        String fsGl = emission
+                ? MeshVisualShaders.assembleMlabEmissionFragment(oitMode, key.light(),
+                key.mesh().shaders().fragmentSource(), key.smoothness(), extra)
+                : MeshVisualShaders.assembleMlabOitFragment(oitMode, key.light(),
+                key.mesh().shaders().fragmentSource(), key.smoothness(), extra);
         List<VkDescriptorLayout.Binding> bindings = new ArrayList<>(drawBindings(false, false, key.light(),
                 key.mesh().shaders(), bindless));
         VkOitPipelines.mlabBindings(bindings, oitMode);
+        #if MC < 26.3
+        if (emission) VkOitPipelines.mlabLayerBindings(bindings);
+        #endif
         #if MC >= 26.3
-        List<VkGraphicsPipeline.Subpass> subpasses = VkNativeOitPass.engineSubpasses(oitMode);
+        List<VkGraphicsPipeline.Subpass> subpasses = VkNativeOitPass.engineSubpasses(oitMode, emission);
         #endif
         return build(() -> {
             long task = 0;
@@ -395,8 +403,11 @@ public final class VkMeshVisualPipelines {
                 frag = compileFragment(fsGl, "meshvisual_vk_mlab_" + oitMode + (emission ? "_emission" : "")
                         + (key.debug() == DebugMode.OFF ? "" : "_debug_" + key.debug().getSerializedName()));
                 layout = new VkDescriptorLayout(bindings, PUSH_BYTES, TASK | MESH, bindless);
-                VkMeshPipeline pipeline = new VkMeshPipeline(layout, task, mesh, frag,
-                        producerConfig(new int[0], new VkGraphicsPipeline.Blend[0], mlabKey.depthFormat()));
+                VkMeshPipeline pipeline = new VkMeshPipeline(layout, task, mesh, frag, emission
+                        ? producerConfig(VkOitPipelines.MLAB_EMISSION_COLOR, VkOitPipelines.MLAB_EMISSION_BLEND,
+                        mlabKey.depthFormat())
+                        : producerConfig(VkOitPipelines.MLAB_NO_COLOR, VkOitPipelines.MLAB_NO_BLEND,
+                        mlabKey.depthFormat()));
                 #if MC >= 26.3
                 for (var subpass : subpasses) pipeline.subpassHandle(subpass);
                 #endif

@@ -197,18 +197,21 @@ public class EngineImpl implements Engine {
         environmentStorage.delete();
     }
 
-    private void recoverFailure(BackendUnavailableException failure) {
+    protected void recoverFailure(BackendUnavailableException failure) {
         if (Boolean.getBoolean("crankshaft.shader.strict")) throw failure;
         if (failure instanceof ProgramAvailability.Failure featureFailure
                 && ProgramAvailability.allows(featureFailure.feature())) {
             ProgramAvailability.reject(featureFailure.feature(), featureFailure);
-            if (VkContext.isVulkanHost()) {
-                VkPrograms.rejectFeature(featureFailure.feature());
-            } else {
-                RendererReloadCache.onReloadLevelRenderer();
-                RenderPipelineCompiler.clearCache();
-            }
-            Minecraft.getInstance().levelExtractor.allChanged();
+            // The level-renderer reload warms the replacement program set off this draw's stack.
+            ShaderWarmup.fallingBack(() -> {
+                if (VkContext.isVulkanHost()) {
+                    VkPrograms.rejectFeature(featureFailure.feature());
+                } else {
+                    RendererReloadCache.onReloadLevelRenderer();
+                    RenderPipelineCompiler.clearCache();
+                }
+                Minecraft.getInstance().levelExtractor.allChanged();
+            });
             return;
         }
         BackendRecovery.reject(BackendManager.currentBackend(), failure);

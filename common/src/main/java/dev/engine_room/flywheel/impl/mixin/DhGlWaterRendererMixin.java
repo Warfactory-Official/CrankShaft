@@ -2,7 +2,7 @@ package dev.engine_room.flywheel.impl.mixin;
 
 import com.seibel.distanthorizons.common.render.openGl.GlDhTerrainRenderer;
 import com.seibel.distanthorizons.common.render.openGl.terrain.GlDhTerrainShaderProgram;
-import com.seibel.distanthorizons.core.render.RenderParams;
+import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
 import dev.engine_room.flywheel.impl.compat.NativeWaterRenderer;
 import dev.engine_room.flywheel.impl.compat.NativeWaterShaders;
 import org.spongepowered.asm.mixin.Mixin;
@@ -24,7 +24,7 @@ abstract class DhGlWaterRendererMixin implements NativeWaterRenderer {
     }
 
     @Override
-    public void flywheel$prepareWater(RenderParams params) {
+    public void flywheel$prepareWater(DhApiRenderParam params) {
         getTerrainShaderProgram().flywheel$prepareWater(params);
     }
 

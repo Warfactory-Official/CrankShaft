@@ -4,6 +4,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.backend.vulkan.Destroyable;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.FlwBackend;
+import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.VkPipelineCaches;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkBindlessTable;
 import dev.engine_room.flywheel.backend.vk.shader.VkShaderCompiler;
@@ -93,7 +94,7 @@ public final class VkCompilationTasks {
             }
         } finally {
             cleanup = null;
-            pending.forEach(Destroyable::destroy);
+            pending.forEach(VkContext::deferDestroy);
         }
         if (failure instanceof Error error) throw error;
         if (failure instanceof RuntimeException exception) throw exception;

@@ -7,6 +7,7 @@ import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
+import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
 import org.spongepowered.asm.mixin.Mixin;
@@ -34,7 +35,9 @@ abstract class ChunkSectionsTerrainOverlayMixin {
             target="Lcom/mojang/blaze3d/systems/RenderSystem;getCompiledPipeline(Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;)Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline;"))
     private CompiledRenderPipeline flywheel$fusedTerrain(RenderPipeline base,Operation<CompiledRenderPipeline> original,
                                                           @Local(argsOnly=true)ChunkSectionLayer layer) {
-        if(TerrainOverlayDraw.isEmpty())return original.call(base);
+        // Debug wireframe takes no overlays; warm-ups build none for it.
+        if(TerrainOverlayDraw.isEmpty()||base==RenderPipelines.WIREFRAME||base==RenderPipelines.WIREFRAME_MULTIDRAW)
+            return original.call(base);
         return TerrainOverlayPipelines.nativeCompiled(base,layer.translucent());
     }
     #else
@@ -43,7 +46,9 @@ abstract class ChunkSectionsTerrainOverlayMixin {
     private void flywheel$fusedTerrain(RenderPass pass, RenderPipeline base, Operation<Void> original,
                                        @Local(argsOnly = true) ChunkSectionLayerGroup group) {
         boolean opaque = group == ChunkSectionLayerGroup.OPAQUE;
-        original.call(pass, TerrainOverlayPipelines.nativePipeline(base, !opaque));
+        // Debug wireframe takes no overlays; warm-ups build none for it.
+        original.call(pass, base == RenderPipelines.WIREFRAME ? base
+                : TerrainOverlayPipelines.nativePipeline(base, !opaque));
     }
 
     // TRANSLUCENT groups mix vertex buffers.

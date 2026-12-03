@@ -40,12 +40,19 @@ public final class MainOitHooks {
         boolean ready(@Nullable OitInsertMode mode);
 
         /**
+         * Whether this frame's producers include emissive ones: the chain then runs its emission pass, and
+         * {@link #draw} also receives its emission window.
+         */
+        boolean hasEmission();
+
+        /**
          * Actual main/Fabulous attachments; return the explicit projection/depth conventions for this view.
          */
         RawOitTarget begin(GpuTextureView color, GpuTextureView depth, int width, int height);
 
         /**
-         * The chain's current depth-range/coefficient/evaluation or insert pass, sharing its eventual resolve.
+         * The chain's current depth-range/coefficient/evaluation, insert or emission pass, sharing its eventual
+         * resolve.
          */
         void draw(RawOitPass pass);
     }

@@ -9,6 +9,7 @@ import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.backend.TerrainMode;
 import dev.engine_room.flywheel.backend.compile.LightSmoothness;
 import dev.engine_room.flywheel.backend.compile.ShaderCompilationMode;
+import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.IdentifierException;
 import net.minecraft.resources.Identifier;
@@ -140,14 +141,18 @@ public final class FabricFlwConfig implements FlwConfig {
 
     @Override
     public void setLightSmoothness(LightSmoothness value) {
-        backendConfig.lightSmoothness = value;
-        save();
+        ShaderWarmup.configure(() -> {
+            backendConfig.lightSmoothness = value;
+            save();
+        });
     }
 
     @Override
     public void setTerrainMode(TerrainMode value) {
-        backendConfig.terrainMode = value;
-        save();
+        ShaderWarmup.configure(() -> {
+            backendConfig.terrainMode = value;
+            save();
+        });
     }
 
 

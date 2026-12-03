@@ -19,7 +19,7 @@ import org.lwjgl.opengl.GL45C;
 public final class FarLayerPixels implements AutoCloseable {
     public static final int HIT_BINDING = 24;
     public static final int MAPPING_BINDING = 25;
-    public static final int HIT_BYTES = 112;
+    public static final int HIT_BYTES = 128;
     public static final int HEADER_BYTES = 16;
     static final String RECORD = """
             struct _FlwFarHit {
@@ -30,6 +30,7 @@ public final class FarLayerPixels implements AutoCloseable {
                 vec4 worldDepth;
                 uvec4 address;
                 vec4 tangent;
+                uvec2 uvJacobian;
             };
             """;
     public static final String HITS = RECORD + """

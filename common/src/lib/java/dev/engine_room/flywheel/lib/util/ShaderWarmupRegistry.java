@@ -94,6 +94,31 @@ public final class ShaderWarmupRegistry {
     }
 
     /**
+     * One material per registered variant and draw state (depth test, depth write, backface culling, polygon offset),
+     * for backends whose pipelines bake draw state; a variant registered without a material takes the builder's
+     * default state.
+     */
+    public static synchronized List<Material> materialStates() {
+        Map<DrawState, Material> states = states(MATERIALS);
+        Set<ShaderVariant> covered = new TreeSet<>(ShaderVariant.ORDER);
+        for (Material material : MATERIALS) covered.add(ShaderVariant.of(material));
+        for (ShaderVariant variant : VARIANTS) {
+            if (!covered.contains(variant)) {
+                Material material = new VariantMaterial(variant);
+                states.putIfAbsent(DrawState.of(material), material);
+            }
+        }
+        return List.copyOf(states.values());
+    }
+
+    /**
+     * {@link #materialStates} of the {@link #registerParticlesTranslucent} materials.
+     */
+    public static synchronized List<Material> particlesTranslucentStates() {
+        return List.copyOf(states(PARTICLES_TRANSLUCENT_MATERIALS).values());
+    }
+
+    /**
      * Draw submissions skipped since the last {@link #resetMisses} because their variant or instance type was not
      * registered before the last snapshot; a draw skipped in several passes counts once per pass. Render thread, as
      * every counter below.
@@ -142,6 +167,28 @@ public final class ShaderWarmupRegistry {
     @ApiStatus.Internal
     public static void recordSkip() {
         skips++;
+    }
+
+    private static Map<DrawState, Material> states(Set<Material> materials) {
+        Map<DrawState, Material> states = new TreeMap<>(DrawState.ORDER);
+        for (Material material : materials) {
+            states.putIfAbsent(DrawState.of(material), material);
+        }
+        return states;
+    }
+
+    private record DrawState(ShaderVariant variant, DepthTest depthTest, boolean depthWrite, boolean cull,
+                             boolean offset) {
+        static final Comparator<DrawState> ORDER = Comparator.comparing(DrawState::variant, ShaderVariant.ORDER)
+                                                             .thenComparing(DrawState::depthTest)
+                                                             .thenComparing(DrawState::depthWrite)
+                                                             .thenComparing(DrawState::cull)
+                                                             .thenComparing(DrawState::offset);
+
+        static DrawState of(Material material) {
+            return new DrawState(ShaderVariant.of(material), material.depthTest(), material.writeMask().depth(),
+                    material.backfaceCulling(), material.polygonOffset());
+        }
     }
 
     private static Map<ShaderVariant, Material> variants(Set<Material> materials) {

@@ -167,6 +167,7 @@ public final class FarStaticDraw implements AutoCloseable {
         nativeProgram.setVec2("_flw_staticDepthTransform", scale, offset);
         nativeProgram.setBool("_flw_staticNether", nether);
         nativeProgram.setFloat("_flw_staticMainRadius", 0);
+        nativeProgram.setBool("_flw_staticHostCoverageEnabled", false);
         terrainDepth(null, 13);
         var light0 = LevelUniforms.LIGHT0_DIRECTION;
         var light1 = LevelUniforms.LIGHT1_DIRECTION;
@@ -198,6 +199,19 @@ public final class FarStaticDraw implements AutoCloseable {
      */
     public void mainRadius(float radius) {
         nativeProgram.setFloat("_flw_staticMainRadius", radius);
+    }
+
+    /**
+     * Discards where {@code depth}, a host depth target at this target's resolution, holds the host's own geometry
+     * (strictly between 0 and 1): the host's final composite writes those pixels.
+     */
+    public void hostCoverage(int depth, int unit) {
+        nativeProgram.setBool("_flw_staticHostCoverageEnabled", true);
+        nativeProgram.setSamplerBinding("_flw_staticHostCoverage", unit);
+        GlStateManager._activeTexture(GL13_TEXTURE0 + unit);
+        GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, depth);
+        GL33C.glBindSampler(unit, ((GlSampler) RenderSystem.getSamplerCache()
+                                                           .getClampToEdge(FilterMode.NEAREST)).getId());
     }
 
     /**
@@ -291,9 +305,15 @@ public final class FarStaticDraw implements AutoCloseable {
                 uniform vec3 _flw_staticLight0;
                 uniform vec3 _flw_staticLight1;
                 uniform bool _flw_staticNether;
+                uniform bool _flw_staticHostCoverageEnabled;
+                uniform sampler2D _flw_staticHostCoverage;
                 layout(location=0) out vec4 fragColor;
                 void main() {
                     _flw_staticClip();
+                    if (_flw_staticHostCoverageEnabled) {
+                        float hostDepth = texelFetch(_flw_staticHostCoverage, ivec2(gl_FragCoord.xy), 0).r;
+                        if (hostDepth > 0.0 && hostDepth < 1.0) discard;
+                    }
                     if (_flw_staticTerrainOccluded()) discard;
                     vec4 color = _flw_staticSampleColor(_flw_staticColor);
                     vec3 normal = normalize(_flw_staticNormal);

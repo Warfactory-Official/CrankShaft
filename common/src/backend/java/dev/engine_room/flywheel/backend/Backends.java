@@ -23,6 +23,8 @@ public final class Backends {
     public static final int MAX_ORIGIN_DISTANCE = 256;
     public static final Identifier GL_MESH_SHADER_ID = Identifier.fromNamespaceAndPath(Flywheel.ID, "gl_mesh_shader");
     public static final Identifier VK_MESH_SHADER_ID = Identifier.fromNamespaceAndPath(Flywheel.ID, "vk_mesh_shader");
+    public static final Identifier IRIS_MESH_SHADER_ID = Identifier.fromNamespaceAndPath(Flywheel.ID,
+            "iris_mesh_shader");
 
     /**
      * Use GPU instancing to render everything.

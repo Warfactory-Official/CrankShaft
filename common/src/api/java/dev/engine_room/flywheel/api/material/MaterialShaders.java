@@ -22,4 +22,14 @@ public interface MaterialShaders {
     default boolean preservesPosition() {
         return false;
     }
+
+    /**
+     * Whether the material vertex shader moves vertex positions over time ({@code flw_gameMillis},
+     * {@code flw_partialTick}, {@code flw_renderTicks}, {@code flw_renderSeconds} or {@code flw_systemSeconds}):
+     * shaderpack motion vectors then evaluate every instance drawn with it again at the previous frame's time inputs,
+     * written since or not.
+     */
+    default boolean timeAnimated() {
+        return false;
+    }
 }

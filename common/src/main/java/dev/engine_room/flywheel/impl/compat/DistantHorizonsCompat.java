@@ -56,6 +56,7 @@ import java.util.function.Predicate;
 
 public final class DistantHorizonsCompat {
     public static final boolean ACTIVE = CompatMod.DISTANT_HORIZONS.isLoaded;
+    private static volatile @Nullable Boolean appliedIgnore;
     private static Runnable opaque = () -> {
     };
     #if MC >= 26.3
@@ -87,17 +88,33 @@ public final class DistantHorizonsCompat {
     }
 
     /**
-     * DH's cached render-ignore set excludes containers while the exact static host is available.
+     * DH's cached render-ignore set excludes containers while far visuals draw them under the current renderer.
+     * Called by DH's cache build on any thread; the answer applied is remembered for {@link #syncStaticContainers}.
      */
     public static boolean ignoreStaticContainers() {
-        return ACTIVE && BackendManagerImpl.isBackendOn() && FarVisuals.available();
+        boolean ignore = wantsStaticContainersIgnored();
+        appliedIgnore = ignore;
+        return ignore;
+    }
+
+    private static boolean wantsStaticContainersIgnored() {
+        return ACTIVE && BackendManagerImpl.isBackendOn()
+                && FarVisuals.drawsUnderRenderer(ShadersModHelper.isShaderPackInUse());
     }
 
     /**
-     * On render-thread backend ON/OFF transitions, rebuilds native terrain with the current container exclusions.
+     * Rebuilds DH's render data when its cached render-ignore set no longer matches
+     * {@link #ignoreStaticContainers}: backend ON/OFF, shaderpack and pipeline changes. Render thread, once per frame
+     * and after backend selection.
      */
-    public static void refreshStaticContainers() {
-        if (ACTIVE && FarVisuals.available()) Internals.refreshStaticContainers();
+    public static void syncStaticContainers() {
+        if (!ACTIVE) return;
+        Boolean applied = appliedIgnore;
+        if (applied != null && applied != wantsStaticContainersIgnored()) {
+            // DH's rebuild after the reset records the answer it applies.
+            appliedIgnore = null;
+            Internals.refreshStaticContainers();
+        }
     }
 
     /**
@@ -300,10 +317,13 @@ public final class DistantHorizonsCompat {
         private static void afterOpaque(DhApiRenderParam param) {
             var manager = VisualizationManagerImpl.get(Minecraft.getInstance().level);
             var far = manager == null ? null : manager.farVisuals();
-            if (far == null) return;
+            if (far == null || !FarVisuals.available()) return;
             IDhApiRenderProxy proxy = DhApi.Delayed.renderProxy;
+            var engine = proxy.getRenderingEngine();
+            // Compat with DH 3.3.5: an API render definition (Iris 1.12) owns the terrain textures.
+            if (engine != EDhApiRenderingEngine.OPEN_GL && engine != EDhApiRenderingEngine.BLAZE_3D) return;
             RenderTarget main = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-            int terrainDepth = proxy.getRenderingEngine() == EDhApiRenderingEngine.BLAZE_3D
+            int terrainDepth = engine == EDhApiRenderingEngine.BLAZE_3D
                     ? glId(proxy.getDhDepthTextureBlazeWrapper()) : payload(proxy.getDhDepthTextureGlId());
             Matrix4f terrainProjection = DistantHorizonsFade.joml(param.dhProjectionMatrix)
                                                             .mul(DistantHorizonsFade.joml(param.dhModelViewMatrix))

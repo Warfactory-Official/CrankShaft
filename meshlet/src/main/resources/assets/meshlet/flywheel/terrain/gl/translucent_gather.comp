@@ -108,9 +108,11 @@ void main() {
 
                 uint outQuad = atomicAdd(drawVertexCount, 6u) / 6u;
                 #ifdef _FLW_TERRAIN_RECEIVER_DATA
-                uint receiver = 0u;
                 restrict uint *receivers = terrainReceivers[slot];
-                if (uint64_t(receivers) != uint64_t(0) && quadVertexBase < receivers[0])receiver = receivers[quadVertexBase + 1u];
+                // Every lane loads in range: a false bound test does not stop the load.
+                bool stored = quadVertexBase < receivers[0];
+                uint receiver = receivers[stored ? quadVertexBase + 1u : 0u];
+                receiver = stored ? receiver : 0u;
                 quadData[outQuad] = uvec2(floatBitsToUint(fade), receiver);
                 #else
                 quadFade[outQuad] = fade;

@@ -255,7 +255,7 @@ void _flw_mlabInsert(vec4 color, float deviceZ) { _flw_mlabInsertPremul(color.rg
 
 #endif
 
-#ifndef _FLW_MLAB_PRODUCER
+#if !defined(_FLW_MLAB_PRODUCER) && defined(_FLW_MLAB_LAYERS)
 uniform sampler2D _flw_layerColor;   // clouds (mask bit 0)
 uniform sampler2D _flw_layerDepth;
 uniform sampler2D _flw_layerColor1;  // item-entity layer (mask bit 1)
@@ -269,19 +269,15 @@ uniform sampler2D _flw_layerDepth3;
 #ifdef _FLW_MLAB_EMISSION
 layout(early_fragment_tests) in;
 
-layout(location = 0) out vec4 _flw_mlabEmission;
-
+#ifdef _FLW_MLAB_LAYERS
 float _flw_mlabLayerTransmittance(sampler2D color, sampler2D depth, ivec2 px, float deviceZ) {
     float a = texelFetch(color, px, 0).a;
     return a >= 0.001 && max(texelFetch(depth, px, 0).r, 1e-9) > deviceZ ? 1.0 - a : 1.0;
 }
+#endif
 
-// ORDER_INDEPENDENT_ADDITIVE, drawn after every occluding insert: it occludes nothing, so the samples it reads are
-// final, and it adds its colour times the transmittance of those in front of it.
-void _flw_mlabEmit(vec3 premultiplied, float deviceZ) {
-    if (max(max(premultiplied.r, premultiplied.g), premultiplied.b) <= 0.) {
-        discard;
-    }
+// Transmittance of the finished samples (and layers) in front of deviceZ; 0 behind MLAB's opaque sample.
+float _flw_mlabFrontTransmittance(float deviceZ) {
     uint p = _flw_mlabPixelIndex();
     float t = 1.0;
     #ifdef _FLW_OIT_KBUFFER
@@ -295,7 +291,7 @@ void _flw_mlabEmit(vec3 premultiplied, float deviceZ) {
     #elif defined(_FLW_OIT_MLAB)
     uint state = _flw_mlabCount[p];
     if ((state & _FLW_MLAB_OPAQUE) != 0u && uintBitsToFloat(_flw_mlabData[_flw_mlabOpaqueSlot(p)].x) > deviceZ) {
-        discard;
+        return 0.0;
     }
     uint count = min(state & _FLW_MLAB_COUNT_MASK, _flw_mlabK);
     // Nearest first.
@@ -316,6 +312,7 @@ void _flw_mlabEmit(vec3 premultiplied, float deviceZ) {
         node = rec.z;
     }
     #endif
+    #ifdef _FLW_MLAB_LAYERS
     ivec2 px = ivec2(gl_FragCoord.xy);
     if ((_flw_mlabLayerMask & 1u) != 0u) {
         t *= _flw_mlabLayerTransmittance(_flw_layerColor, _flw_layerDepth, px, deviceZ);
@@ -329,6 +326,28 @@ void _flw_mlabEmit(vec3 premultiplied, float deviceZ) {
     if ((_flw_mlabLayerMask & 8u) != 0u) {
         t *= _flw_mlabLayerTransmittance(_flw_layerColor3, _flw_layerDepth3, px, deviceZ);
     }
-    _flw_mlabEmission = vec4(premultiplied * t, 0.);
+    #endif
+    return t;
 }
+
+// ORDER_INDEPENDENT_ADDITIVE, drawn after every occluding insert: it occludes nothing, so the samples it reads are
+// final, and it adds its colour times the transmittance of those in front of it.
+vec4 _flw_mlabEmissionColor(vec3 premultiplied, float deviceZ) {
+    if (max(max(premultiplied.r, premultiplied.g), premultiplied.b) <= 0.) {
+        discard;
+    }
+    float transmittance = _flw_mlabFrontTransmittance(deviceZ);
+    if (transmittance <= 0.) {
+        discard;
+    }
+    return vec4(premultiplied * transmittance, 0.);
+}
+
+#ifndef _FLW_OIT_OUTPUTS_EXTERNAL
+layout(location = 0) out vec4 _flw_mlabEmission;
+
+void _flw_mlabEmit(vec3 premultiplied, float deviceZ) {
+    _flw_mlabEmission = _flw_mlabEmissionColor(premultiplied, deviceZ);
+}
+#endif
 #endif

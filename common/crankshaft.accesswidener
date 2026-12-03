@@ -59,6 +59,7 @@ accessible class com/mojang/blaze3d/opengl/GlStateManager$TextureState
 accessible field com/mojang/blaze3d/opengl/GlStateManager$TextureState binding I
 accessible field com/mojang/blaze3d/systems/GpuDevice backend Lcom/mojang/blaze3d/systems/GpuDeviceBackend;
 accessible field com/mojang/blaze3d/systems/RenderPass backend Lcom/mojang/blaze3d/systems/RenderPassBackend;
+accessible field com/mojang/blaze3d/systems/RenderPass colorAttachments Ljava/util/List;
 accessible field com/mojang/blaze3d/vulkan/VulkanRenderPass commandBuffer Lorg/lwjgl/vulkan/VkCommandBuffer;
 accessible field com/mojang/blaze3d/vulkan/VulkanCommandEncoder currentSubmitIndex J
 accessible field com/mojang/blaze3d/vulkan/VulkanCommandEncoder checkpointStorage Lcom/mojang/blaze3d/vulkan/checkpoints/CheckpointExtension$CheckpointStorage;

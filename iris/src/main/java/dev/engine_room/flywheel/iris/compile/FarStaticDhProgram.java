@@ -6,7 +6,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import com.seibel.distanthorizons.api.DhApi;
-import com.seibel.distanthorizons.core.render.RenderParams;
+import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticMeshes;
@@ -184,7 +184,7 @@ public final class FarStaticDhProgram implements AutoCloseable {
         }
 
         @Override
-        public void draw(FarStaticMeshes meshes, List<DhStaticVisuals.Batch> batches, RenderParams params) {
+        public void draw(FarStaticMeshes meshes, List<DhStaticVisuals.Batch> batches, DhApiRenderParam params) {
             current().draw(meshes, batches, null);
         }
 

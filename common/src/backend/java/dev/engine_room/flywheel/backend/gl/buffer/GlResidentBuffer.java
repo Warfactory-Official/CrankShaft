@@ -74,10 +74,14 @@ public class GlResidentBuffer extends GlObject {
         return capacity;
     }
 
+    // Readers hold its device address: a grown or deleted buffer outlives the work issued before its release.
     @Override
     protected void deleteInternal(int handle) {
-        GL15.glDeleteBuffers(handle);
-        GlStateTracker._onBufferDeleted(handle);
-        FlwMemoryTracker._freeGpuMemory(capacity);
+        long bytes = capacity;
+        GlDeviceAddressRetirement.retire(() -> {
+            GL15.glDeleteBuffers(handle);
+            GlStateTracker._onBufferDeleted(handle);
+            FlwMemoryTracker._freeGpuMemory(bytes);
+        });
     }
 }

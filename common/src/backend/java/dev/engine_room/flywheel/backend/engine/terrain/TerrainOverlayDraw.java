@@ -14,6 +14,7 @@ import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.api.material.TerrainOverlay;
+import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.backend.gl.GlTextureLevelState;
 import dev.engine_room.flywheel.backend.vk.VkContext;
@@ -45,6 +46,9 @@ public final class TerrainOverlayDraw {
     private static List<TerrainOverlays.Registration> registrations = List.of();
     private static List<TerrainOverlay> overlays = List.of();
     private static List<Identifier> sources = List.of();
+    private static boolean inFrame;
+    private static boolean preparing;
+    private static boolean warmQueued;
     private static @Nullable MappableRingBuffer projection;
     private static GpuBufferSlice frameUniforms;
 
@@ -53,6 +57,8 @@ public final class TerrainOverlayDraw {
 
     public static void beginFrame(RenderContext context) {
         frame++;
+        inFrame = true;
+        runQueuedWarm();
         var frameRegistrations = List.copyOf(TerrainOverlays.registrations(context.level()));
         registrations = List.of();
         overlays = List.of();
@@ -72,11 +78,47 @@ public final class TerrainOverlayDraw {
         }
         frameUniforms = buffer.slice();
         var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-        for (var registration : frameRegistrations)
-            if (registration.isRegistered())
-                registration.overlay().prepare(context, frame, target.width, target.height);
         registrations = frameRegistrations;
+        var snapshot = frameSources();
+        preparing = true;
+        try {
+            for (var registration : frameRegistrations)
+                if (registration.isRegistered())
+                    registration.overlay().prepare(context, frame, target.width, target.height);
+        } finally {
+            preparing = false;
+        }
         updatePreparedOverlays();
+        // Removals inside prepare leave this frame a list no warm-up covered yet.
+        if (!sources.equals(snapshot)) ShaderWarmup.overlaysChanged();
+    }
+
+    /**
+     * The level render ended. Render thread.
+     */
+    public static void endFrame() {
+        inFrame = false;
+    }
+
+    /**
+     * {@link TerrainOverlays} change listener; render thread. A removal shrinking the list the frame in flight draws
+     * warms now. Anything else warms once, from the client task queue or the next frame's start, whichever comes
+     * first; changes inside a frame's prepare reach {@link #beginFrame}'s own check.
+     */
+    public static void registrationsChanged() {
+        if (inFrame && !preparing && !frameSources().equals(sources)) {
+            ShaderWarmup.overlaysChanged();
+            return;
+        }
+        if (warmQueued) return;
+        warmQueued = true;
+        Minecraft.getInstance().schedule(TerrainOverlayDraw::runQueuedWarm);
+    }
+
+    private static void runQueuedWarm() {
+        if (!warmQueued) return;
+        warmQueued = false;
+        ShaderWarmup.overlaysChanged();
     }
 
     /**
@@ -105,11 +147,21 @@ public final class TerrainOverlayDraw {
 
     public static boolean isEmpty() {
         refreshRegistrations();
-        return sources.isEmpty() || GuestTerrainGate.renderingShadow();
+        // Pending: no variant is built until the warm-up; the overlays resume with it.
+        return sources.isEmpty() || GuestTerrainGate.renderingShadow() || ShaderWarmup.pending();
     }
 
     public static List<Identifier> sources() {
         return isEmpty() ? List.of() : sources;
+    }
+
+    /**
+     * The sources this frame's draws request from here on, shadow passes aside; render thread, or a thread the render
+     * thread waits for.
+     */
+    public static List<Identifier> frameSources() {
+        return registrations.stream().filter(TerrainOverlays.Registration::isRegistered)
+                            .map(registration -> registration.overlay().fragmentSource()).toList();
     }
 
     public static List<TerrainOverlay> overlays() {

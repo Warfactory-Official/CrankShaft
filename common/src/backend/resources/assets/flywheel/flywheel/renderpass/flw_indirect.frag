@@ -35,13 +35,19 @@ flat in uvec2 _flw_ids;
 
 layout(location = 0) out vec4 fragColor;
 #ifdef _FLW_FAR_RAW_OIT
-#ifdef _FLW_OIT_MLAB
+#if defined(_FLW_OIT_MLAB) && defined(_FLW_MLAB_PRODUCER)
 layout(pixel_interlock_unordered) in;
 #define _FLW_MLAB_LAYOUT_DECLARED
 #endif
 in vec3 _flw_farPosition;
 void _flw_rawBegin();
+#ifdef _FLW_FAR_RAW_EMISSION
+// Emitted light scales by alpha but for ADDITIVE.
+uniform bool _flw_farRawEmissionAlpha;
+void _flw_rawEmitAdditive(vec3 premultiplied, float linearDepth, float reverseDeviceDepth);
+#else
 void _flw_rawEmit(vec4 color, float linearDepth, float reverseDeviceDepth);
+#endif
 float _flw_rawDeviceDepth(float depth);
 float _flw_rawLinearDepth(float depth);
 bool _flw_farRawKeep(vec3 position, float depth);
@@ -51,7 +57,7 @@ uniform uint _flw_farIrisFirstPrimitive;
 uniform uint _flw_farIrisPrimitiveCount;
 uniform uint _flw_farIrisMeshPrimitiveCount;
 void _flw_farCaptureIris(vec4 albedo, vec3 normal, vec4 tangent, vec2 light, float diffuse, float unlit,
-                         uvec4 material, vec3 world);
+                         uvec4 material, vec3 world, uvec2 uvJacobian);
 #endif
 #if defined(_FLW_FAR_BAKE) || defined(_FLW_FAR_SURFACE)
 in vec3 _flw_farPosition;
@@ -59,21 +65,29 @@ flat in uvec2 _flw_farMaterialKey;
 layout(location = 1) out vec4 _flw_farNormal;
 layout(location = 3) out uvec4 _flw_farMaterial;
 
-vec4 _flw_farTangent(vec3 normal) {
+// The tangent frame (tangent, normal x tangent * w) and the UV per block along it: one half pair per frame axis.
+vec4 _flw_farTangent(vec3 normal, out uvec2 uvJacobian) {
     vec3 dx = dFdx(_flw_farPosition);
     vec3 dy = dFdy(_flw_farPosition);
     vec2 uvDx = dFdx(texCoord0);
     vec2 uvDy = dFdy(texCoord0);
     float determinant = uvDx.x * uvDy.y - uvDx.y * uvDy.x;
-    // Untextured meshes have a constant UV: orient their tangent basis from the geometric normal.
+    // Untextured meshes have a constant UV: orient their tangent basis from the geometric normal and give it a
+    // 16-texel sprite per block on a 1024-texel atlas, so a pack TBN derived from UV derivatives stays finite.
     if (determinant == 0.0) {
         vec3 axis = abs(normal.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        uvJacobian = uvec2(packHalf2x16(vec2(1.0 / 64.0, 0.0)), packHalf2x16(vec2(0.0, 1.0 / 64.0)));
         return vec4(normalize(cross(axis, normal)), 1.0);
     }
     vec3 tangent = (dx * uvDy.y - dy * uvDx.y) / determinant;
     vec3 bitangent = (dy * uvDx.x - dx * uvDy.x) / determinant;
     tangent = normalize(tangent - normal * dot(normal, tangent));
-    return vec4(tangent, dot(cross(normal, tangent), bitangent) < 0.0 ? -1.0 : 1.0);
+    float handedness = dot(cross(normal, tangent), bitangent) < 0.0 ? -1.0 : 1.0;
+    vec3 frameBitangent = cross(normal, tangent) * handedness;
+    mat2 uvPerBlock = mat2(uvDx, uvDy) * inverse(mat2(dot(dx, tangent), dot(dx, frameBitangent),
+            dot(dy, tangent), dot(dy, frameBitangent)));
+    uvJacobian = uvec2(packHalf2x16(uvPerBlock[0]), packHalf2x16(uvPerBlock[1]));
+    return vec4(tangent, handedness);
 }
 #endif
 #ifdef _FLW_FAR_SURFACE
@@ -82,7 +96,8 @@ layout(location = 2) out vec4 _flw_farLight;
 
 void main() {
     #if defined(_FLW_FAR_BAKE) || defined(_FLW_FAR_SURFACE)
-    vec4 tangent = _flw_farTangent(normalize(flw_vertexNormal));
+    uvec2 uvJacobian;
+    vec4 tangent = _flw_farTangent(normalize(flw_vertexNormal), uvJacobian);
     #endif
     flw_vertexColor = vertexColor;
     // Plain sample: the texel-snap/RGSS filter is TERRAIN-ONLY (dark sweep on entity samplers).
@@ -126,14 +141,14 @@ void main() {
     _flw_farMaterial = uvec4(floatBitsToUint(texCoord0), _flw_farMaterialKey.x,
             (packSnorm4x8(vec4(tangent.xyz, 0.0)) & 0xFFFFFFu) | tangentFlags);
     #ifdef _FLW_FAR_LAYER_CAPTURE
-    _flw_farCaptureLayer(flw_fragColor, normal, tangent, flw_fragLight, diffuseFactor,
+    _flw_farCaptureLayer(flw_fragColor, normal, tangent, uvJacobian, flw_fragLight, diffuseFactor,
             flw_material.useLight ? 0.0 : 1.0, _flw_farMaterial);
     #elif defined(_FLW_FAR_IRIS_CAPTURE)
     uint primitive = uint(gl_PrimitiveID) % _flw_farIrisMeshPrimitiveCount;
     if (primitive < _flw_farIrisFirstPrimitive
             || primitive - _flw_farIrisFirstPrimitive >= _flw_farIrisPrimitiveCount) discard;
     _flw_farCaptureIris(flw_fragColor, normal, tangent, flw_fragLight, diffuseFactor,
-            flw_material.useLight ? 0.0 : 1.0, _flw_farMaterial, _flw_farPosition);
+            flw_material.useLight ? 0.0 : 1.0, _flw_farMaterial, _flw_farPosition, uvJacobian);
     #elif defined(_FLW_FAR_BAKE)
     // Alpha keeps the unlit fraction separately from coverage, supplied by the bake's depth.
     fragColor = vec4(flw_fragColor.rgb, flw_material.useLight ? 0.0 : 1.0);
@@ -191,7 +206,12 @@ void main() {
     vec4 shadedColor = fragColor;
     _flw_rawBegin();
     _flw_rawLock();
+    #ifdef _FLW_FAR_RAW_EMISSION
+    _flw_rawEmitAdditive(shadedColor.rgb * (_flw_farRawEmissionAlpha ? shadedColor.a : 1.0),
+            _flw_rawLinearDepth(gl_FragCoord.z), _flw_rawDeviceDepth(gl_FragCoord.z));
+    #else
     _flw_rawEmit(shadedColor, _flw_rawLinearDepth(gl_FragCoord.z), _flw_rawDeviceDepth(gl_FragCoord.z));
+    #endif
     _flw_rawUnlock();
     #endif
 }

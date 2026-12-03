@@ -11,6 +11,12 @@ import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+#if MC < 26.3
+import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.backend.opengl.GlSampler;
+import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import com.mojang.renderpearl.backend.opengl.GlTextureView;
+#endif
 import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.backend.compile.OitInsertMode;
 import dev.engine_room.flywheel.backend.engine.*;
@@ -186,8 +192,7 @@ public final class GlInsertOitChain {
 
         if (nativeReplay != null) {
             bindStorage(mode);
-            // TODO: native OIT_ADDITIVE producers still insert alpha-0 samples; draw them in the emission pass.
-            nativeReplay.replayInsert(producerDesc, mode, null, frame);
+            nativeReplay.replayInsert(producerDesc, mode, false, null, frame);
         }
         if (mainProducer != null) {
             try (var state = FarGlState.capture()) {
@@ -198,26 +203,48 @@ public final class GlInsertOitChain {
         }
         GL42.glMemoryBarrier(GL43.GL_SHADER_STORAGE_BARRIER_BIT);
 
-        if (hasAdditive) {
+        boolean nativeAdditive = nativeReplay != null && nativeReplay.hasAdditive();
+        boolean mainEmission = mainProducer != null && mainProducer.hasEmission();
+        boolean emission = hasAdditive || nativeAdditive || mainEmission;
+        if (emission) {
             framebuffer.prepareEmission();
+            RenderPassDescriptor emissionDesc = framebuffer.emissionDescriptor(depthView);
             GlCompat.pushDebugGroup("flywheel:gl/oit/mlab/emission");
-            try (RenderPass pass = encoder.createRenderPass(framebuffer.emissionDescriptor(depthView))) {
-                RenderSystem.bindDefaultUniforms(pass);
-                pass.setUniform("DynamicTransforms", frame.dynamicTransforms());
-                pass.setVertexBuffer(0, frame.vertexBuffer().slice());
-                pass.setIndexBuffer(frame.indexBuffer(), IndexType.INT);
-                pass.setUniform("Sampler1", frame.overlayView(), frame.loSampler());
-                pass.setUniform("Sampler2", frame.lightmapView(), frame.loSampler());
-                bindLayers(#if MC < 26.3 fabulous, #endif pass, frame);
-                bindStorage(mode);
-                producer.submit(pass, mode, frame, true);
+            // Clears the emission target for the native replay too.
+            try (RenderPass pass = encoder.createRenderPass(emissionDesc)) {
+                if (hasAdditive) {
+                    RenderSystem.bindDefaultUniforms(pass);
+                    pass.setUniform("DynamicTransforms", frame.dynamicTransforms());
+                    pass.setVertexBuffer(0, frame.vertexBuffer().slice());
+                    pass.setIndexBuffer(frame.indexBuffer(), IndexType.INT);
+                    pass.setUniform("Sampler1", frame.overlayView(), frame.loSampler());
+                    pass.setUniform("Sampler2", frame.lightmapView(), frame.loSampler());
+                    #if MC < 26.3
+                    bindLayers(fabulous, pass, frame);
+                    #endif
+                    bindStorage(mode);
+                    producer.submit(pass, mode, frame, true);
+                }
             } finally {
                 GlCompat.popDebugGroup();
+            }
+            if (nativeAdditive) {
+                bindStorage(mode);
+                nativeReplay.replayInsert(emissionDesc, mode, true, null, frame);
+            }
+            if (mainEmission) {
+                try (var state = FarGlState.capture()) {
+                    var window = mainProducers.borrowedEmission(mainTarget, mode,
+                            #if MC < 26.3 () -> bindRawLayers(fabulous) #else () -> {
+                            } #endif);
+                    window.bind();
+                    mainProducer.draw(window);
+                }
             }
         }
 
         framebuffer.prepareNearestDepth();
-        resolve(frame, #if MC < 26.3 fabulous, #endif colorView, depthView, area, mode, hasAdditive);
+        resolve(frame, #if MC < 26.3 fabulous, #endif colorView, depthView, area, mode, emission);
         RenderPassDescriptor depthDesc = RenderPassOps.builder(() -> "flywheel:oit/mlab/nearest_depth")
                                                       .withColorAttachment(colorView)
                                                       .withDepthAttachment(depthView, OptionalDouble.empty())
@@ -252,7 +279,9 @@ public final class GlInsertOitChain {
             pass.setUniform("DynamicTransforms", frame.dynamicTransforms());
             pass.setRenderPipeline(OitPipelines.mlabResolve(mode, emission));
             bindStorage(mode);
-            bindLayers(#if MC < 26.3 fabulous, #endif pass, frame);
+            #if MC < 26.3
+            bindLayers(fabulous, pass, frame);
+            #endif
             if (emission) {
                 pass.setUniform("_flw_emission", framebuffer.emissionView(), frame.oitSampler());
             }
@@ -262,10 +291,10 @@ public final class GlInsertOitChain {
         }
     }
 
-    private void bindLayers(#if MC < 26.3 @Nullable FabulousCaptures fabulous, #endif RenderPass pass, OitFrame frame) {
+    #if MC < 26.3
+    private void bindLayers(@Nullable FabulousCaptures fabulous, RenderPass pass, OitFrame frame) {
         GpuTextureView ph = frame.lightmapView();
         GpuSampler s = frame.oitSampler();
-        #if MC < 26.3
         boolean clouds = fabulous != null && fabulous.hasClouds();
         boolean item = fabulous != null && fabulous.hasItemLayer();
         boolean particle = fabulous != null && fabulous.hasParticleLayer();
@@ -278,13 +307,30 @@ public final class GlInsertOitChain {
         pass.setUniform("_flw_layerDepth2", particle ? fabulous.particleLayerDepth : ph, s);
         pass.setUniform("_flw_layerColor3", weather ? framebuffer.weatherColorView() : ph, s);
         pass.setUniform("_flw_layerDepth3", weather ? framebuffer.weatherDepthView() : ph, s);
-        #else
-        // No Fabulous layer feeds them.
-        for (String layer : OitPipelines.MLAB_LAYER_SAMPLERS) {
-            pass.setUniform(layer, ph, s);
-        }
-        #endif
     }
+    #endif
+
+    #if MC < 26.3
+    // bindLayers for raw emission readers, at RawOitShaders.LAYER_UNIT; absent layers stay out of the layer mask.
+    private void bindRawLayers(@Nullable FabulousCaptures fabulous) {
+        boolean clouds = fabulous != null && fabulous.hasClouds();
+        boolean item = fabulous != null && fabulous.hasItemLayer();
+        boolean particle = fabulous != null && fabulous.hasParticleLayer();
+        boolean weather = fabulous != null && fabulous.hasWeather() && !OitConfig.exactFabulous();
+        GpuTextureView[] layers = {clouds ? framebuffer.cloudsColorView() : null,
+                clouds ? framebuffer.cloudsDepthView() : null, item ? fabulous.itemLayerColor : null,
+                item ? fabulous.itemLayerDepth : null, particle ? fabulous.particleLayerColor : null,
+                particle ? fabulous.particleLayerDepth : null, weather ? framebuffer.weatherColorView() : null,
+                weather ? framebuffer.weatherDepthView() : null};
+        int sampler = ((GlSampler) RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST)).getId();
+        for (int i = 0; i < layers.length; i++) {
+            if (layers[i] == null) continue;
+            GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + RawOitShaders.LAYER_UNIT + i);
+            GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, ((GlTextureView) layers[i]).glId());
+            GL33C.glBindSampler(RawOitShaders.LAYER_UNIT + i, sampler);
+        }
+    }
+    #endif
 
     private void replayChunks(RenderPass pass, ChunkSectionsToRender sections, OitInsertMode mode, OitFrame frame) {
         #if MC >= 26.3

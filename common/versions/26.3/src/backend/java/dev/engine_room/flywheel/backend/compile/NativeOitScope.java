@@ -54,11 +54,15 @@ public final class NativeOitScope {
                 null, frame), draw);
     }
 
-    /** {@code storage}: the Vulkan chain's insert buffers; null on GL, which binds its storage before the call. */
+    /**
+     * {@code emission}: the additive replay after every insert; {@code storage}: the Vulkan chain's insert buffers;
+     * null on GL, which binds its storage before the call.
+     */
     public static void runInsert(@Nullable RenderPassDescriptor descriptor, @Nullable VkNativeOitPass owner,
-                                 OitInsertMode mode, @Nullable VkMlabBuffers storage, OitFrame frame, Runnable draw) {
-        run(new NativeOitScope(NativeOitProducers.Variant.insert(mode), descriptor, owner, null, storage, frame),
-                draw);
+                                 OitInsertMode mode, boolean emission, @Nullable VkMlabBuffers storage, OitFrame frame,
+                                 Runnable draw) {
+        run(new NativeOitScope(NativeOitProducers.Variant.insert(mode, emission), descriptor, owner, null, storage,
+                frame), draw);
     }
 
     private static void run(NativeOitScope scope, Runnable draw) {
@@ -99,7 +103,7 @@ public final class NativeOitScope {
 
     /** Fused wavelet subpasses read engine targets as input attachments; emission samples them, insert uses storage. */
     boolean localRead() {
-        return owner != null && variant.insert == null && variant != NativeOitProducers.Variant.EMISSION;
+        return owner != null && variant.insert == null && !variant.emission;
     }
 
     public OitStage stage() {
@@ -117,7 +121,7 @@ public final class NativeOitScope {
     }
 
     public boolean emission() {
-        return variant == NativeOitProducers.Variant.EMISSION;
+        return variant.emission;
     }
 
     public boolean vulkan() {

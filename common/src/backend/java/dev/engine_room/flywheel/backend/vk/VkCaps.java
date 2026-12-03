@@ -16,6 +16,8 @@ import java.util.concurrent.ConcurrentMap;
 public final class VkCaps {
     public static boolean SHADER_FLOAT64_SUPPORTED;
     public static boolean SHADER_FLOAT64_NEGOTIATED;
+    public static boolean SHADER_CLIP_DISTANCE_SUPPORTED;
+    public static boolean SHADER_CLIP_DISTANCE_NEGOTIATED;
     private static final int DESCRIPTOR_SAMPLER = 0;
     private static final int DESCRIPTOR_UNIFORM = 1;
     private static final int DESCRIPTOR_STORAGE = 2;

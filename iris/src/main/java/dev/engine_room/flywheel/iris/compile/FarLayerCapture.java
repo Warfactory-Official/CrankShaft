@@ -62,12 +62,14 @@ public final class FarLayerCapture implements AutoCloseable {
     /**
      * After readiness, captures one complete window. maximumHits bounds pixel coverage times source count; it is
      * an allocation bound, never a truncation policy. submit binds the layered store and draws its chosen boxes.
+     * {@code classes}: the {@link FarStore.LayerClass#bit()}s of the records kept.
      */
     public int capture(FarLayerView view, int x, int y, int width, int height, int firstSurface, int surfaceCount,
-                       int maximumHits, Consumer<GlProgram> submit) {
+                       int maximumHits, int classes, Consumer<GlProgram> submit) {
         begin(view, x, y, width, height, maximumHits);
         var shader = program.get();
         shader.bind();
+        shader.setUInt("_flw_farIrisClasses", classes);
         shader.setUInt("_flw_farIrisFirstSurface", firstSurface);
         shader.setUInt("_flw_farIrisSurfaceCount", surfaceCount);
         shader.setUInt("_flw_farIrisWidth", view.width());
@@ -118,26 +120,28 @@ public final class FarLayerCapture implements AutoCloseable {
     /**
      * After producer and shading readiness, uses the store's animated conservative rectangles for every part.
      */
-    public void draw(FarStore store, FarLayerView view, Consumer<Window> shade) {
-        draw(store, view, part -> new PixelBounds(part.x(), part.y(), part.width(), part.height()), shade);
+    public void draw(FarStore store, FarLayerView view, int classes, Consumer<Window> shade) {
+        draw(store, view, part -> new PixelBounds(part.x(), part.y(), part.width(), part.height()), classes, shade);
     }
 
     /**
-     * After producer and shading readiness, visits every published part and every source/pixel window. bounds
-     * supplies projected conservative coverage, avoiding full-viewport traversal for a small distant box.
+     * After producer and shading readiness, visits every published part with a record of {@code classes} and every
+     * source/pixel window. bounds supplies projected conservative coverage, avoiding full-viewport traversal for a
+     * small distant box.
      */
     public void draw(FarStore store, FarLayerView view, Function<FarStore.LayerPart, PixelBounds> bounds,
-                     Consumer<Window> shade) {
+                     int classes, Consumer<Window> shade) {
         try (var _ = FarGlState.capture()) {
-            drawWindows(store, view, bounds, shade);
+            drawWindows(store, view, bounds, classes, shade);
         }
     }
 
     private void drawWindows(FarStore store, FarLayerView view, Function<FarStore.LayerPart, PixelBounds> bounds,
-                             Consumer<Window> shade) {
+                             int classes, Consumer<Window> shade) {
         int maximumRecords = (int) ((Math.min(16L * 1024 * 1024, GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE)
                 - FarLayerPixels.HEADER_BYTES) / FarLayerPixels.HIT_BYTES);
         store.forEachLayeredPart(view, part -> {
+            if ((part.classes() & classes) == 0) return;
             var rectangle = bounds.apply(part);
             if (rectangle.width() == 0 || rectangle.height() == 0 || part.surfaceCount() == 0) return;
             long area = (long) rectangle.width() * rectangle.height();
@@ -153,7 +157,7 @@ public final class FarLayerCapture implements AutoCloseable {
                     for (int x = rectangle.x(); x < rectangle.x() + rectangle.width(); x += windowWidth) {
                         int width = Math.min(windowWidth, rectangle.x() + rectangle.width() - x);
                         int maximumHits = width * height * sourceCount;
-                        int buffer = capture(view, x, y, width, height, first, sourceCount, maximumHits,
+                        int buffer = capture(view, x, y, width, height, first, sourceCount, maximumHits, classes,
                                 shader -> store.drawLayeredBox(shader, view, part.partSlot()));
                         shade.accept(new Window(buffer, maximumHits, view));
                     }
@@ -176,9 +180,18 @@ public final class FarLayerCapture implements AutoCloseable {
             };
             """;
 
-    private static final String WRITER = RECORDS + """
+    // A record's FarStore.LayerClass bit from its authored flags.
+    static final String CLASS = """
+            uint _flw_farLayerClass(uint flags) {
+                return (flags & %du) != 0u ? %du : %du;
+            }
+            """.formatted(FarStore.LAYER_EMISSIVE, FarStore.LayerClass.EMISSIVE.bit(),
+            FarStore.LayerClass.SOURCE_OVER.bit());
+
+    private static final String WRITER = RECORDS + CLASS + """
             flat in uint _flw_farLayerPartSlot;
             in vec3 _flw_farLayerWorld;
+            uniform uint _flw_farIrisClasses;
             uniform uint _flw_farIrisFirstSurface;
             uniform uint _flw_farIrisSurfaceCount;
             uniform uint _flw_farIrisWidth;
@@ -204,11 +217,13 @@ public final class FarLayerCapture implements AutoCloseable {
                         _flw_farIrisFirstSurface, _flw_farIrisSurfaceCount);
                 FarLayerHit hit;
                 while (_flw_farNextHit(ray, hit)) {
+                    if ((_flw_farLayerClass(hit.identity.z) & _flw_farIrisClasses) == 0u) continue;
                     uint index = atomicAdd(_flw_farHitHeader.x, 1u);
                     vec3 world = hit.positionDepth.xyz - _flw_farLayerCamera;
                     uint pixel = uint(gl_FragCoord.x) + uint(gl_FragCoord.y) * _flw_farIrisWidth;
                     _flw_farHits[index] = _FlwFarHit(hit.albedo, hit.normalDiffuse, hit.lightCoverage, hit.material,
-                            vec4(world, hit.positionDepth.w), uvec4(hit.identity.xyz, pixel), hit.tangent);
+                            vec4(world, hit.positionDepth.w), uvec4(hit.identity.xyz, pixel), hit.tangent,
+                            hit.uvJacobian);
                 }
             }
             """;

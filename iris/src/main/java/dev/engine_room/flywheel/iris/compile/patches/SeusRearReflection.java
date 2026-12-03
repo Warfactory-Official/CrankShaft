@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.iris.compile.patches;
 
 import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
+import org.jspecify.annotations.Nullable;
 
 import static dev.engine_room.flywheel.iris.compile.patches.DeferredSources.*;
 
@@ -40,6 +41,8 @@ final class SeusRearReflection {
                                                         DeferredLodDepth.front(root, "pixel"))
                                                 .replace("texelFetch(depthtex1, pixel, 0).r",
                                                         DeferredLodDepth.opaque(root, "pixel"))
+                                                .replace("texelFetch(depthtex1, tap, 0).r",
+                                                        DeferredLodDepth.opaque(root, "tap"))
                             : RearReflectionCompute.filter("flw_heads", SLOT,
                                                            "GetViewPosition((vec2(pixel) + 0.5) / screenSize, uintBitsToFloat(flw_nodes[node].y)).xyz",
                                                            "normalize(_flw_rearGetGBufferDataTransparent((vec2(pixel) + 0.5) / screenSize, node, 1.0)"
@@ -51,5 +54,44 @@ final class SeusRearReflection {
                                                            DeferredLodDepth.front(root, "neighbour")),
                     ASTInjectionPoint.END);
         });
+    }
+
+    /**
+     * A boundary pass that filters the trace itself ({@link SeusDeferredPatch#filtersTrace}) filters each traced rear
+     * surface the same way, its taps on neighbouring pixels' rear surfaces nearest in depth: the surfaces the pack
+     * would filter over were this layer the front one. {@code null} for a boundary that leaves the trace to later
+     * passes. {@code fragment}/{@code vertex}/{@code buffers}: the boundary pass.
+     */
+    static @Nullable String boundaryFilter(String fragment, String vertex, int[] buffers, boolean reversed) {
+        boolean[] filters = {false};
+        String pass = transform(DeferredLodDepth.seus(fragment, reversed), (tree, root, parser) -> {
+            var main = function(root, "main");
+            var hdr = SeusDeferredPatch.hdrBranch(main, root, "");
+            if (hdr == null) throw unsupported("SEUS boundary branch");
+            filters[0] = SeusDeferredPatch.filtersTrace(root, hdr);
+            if (!filters[0]) return;
+            RearReflectionCompute.fragmentPosition(tree, root, parser);
+            ShaderDeclarations.uniform(tree, root, parser, "vec2", "screenSize");
+            inject(tree, parser, DeferredOitProfile.resource("layer_storage.glsl"),
+                    ASTInjectionPoint.BEFORE_DECLARATIONS);
+            SeusDeferredPatch.filter(tree, root, parser, hdr, buffers);
+            main.detachAndDelete();
+            RearReflectionCompute.vertexInputs(tree, root, parser, vertex);
+            String pixelGlobals = RearReflectionCompute.pixelGlobals(tree);
+            RearReflectionCompute.computeStage(tree, root, parser);
+            inject(tree, parser, DeferredOitProfile.resource("seus_rear_filter.glsl")
+                                                   .replace("_FLW_PIXEL_GLOBALS", pixelGlobals)
+                                                   .replace("_FLW_ATTRIBUTES", SeusDeferredPatch.attributes("node"))
+                                                   .replace("texelFetch(depthtex0, pixel, 0).r",
+                                                           DeferredLodDepth.front(root, "pixel"))
+                                                   .replace("texelFetch(depthtex1, pixel, 0).r",
+                                                           DeferredLodDepth.opaque(root, "pixel"))
+                                                   .replace("texelFetch(depthtex0, tap, 0).r",
+                                                           DeferredLodDepth.front(root, "tap"))
+                                                   .replace("texelFetch(depthtex1, tap, 0).r",
+                                                           DeferredLodDepth.opaque(root, "tap")),
+                    ASTInjectionPoint.END);
+        });
+        return filters[0] ? pass : null;
     }
 }

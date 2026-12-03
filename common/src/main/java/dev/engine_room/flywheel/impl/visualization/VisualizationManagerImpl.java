@@ -3,13 +3,6 @@ package dev.engine_room.flywheel.impl.visualization;
 import dev.engine_room.flywheel.backend.engine.far.SceneOcclusion;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import dev.engine_room.flywheel.impl.mixin.sodium.RenderSectionManagerAccessor;
-#if MC >= 26.3
-import dev.engine_room.flywheel.api.backend.Backend;
-import dev.engine_room.flywheel.backend.compile.NativeOitWarmup;
-import dev.engine_room.flywheel.backend.compile.VkPrograms;
-import dev.engine_room.flywheel.backend.engine.indirect.VkNativeOitPass;
-import dev.engine_room.flywheel.backend.vk.VkContext;
-#endif
 import dev.engine_room.flywheel.impl.far.FarVisuals;
 import dev.engine_room.flywheel.api.visualization.FarVisualRegistry;
 import dev.engine_room.flywheel.api.backend.BackendManager;
@@ -24,14 +17,16 @@ import dev.engine_room.flywheel.api.visual.TickableVisual;
 import dev.engine_room.flywheel.api.visual.Visual;
 import dev.engine_room.flywheel.api.visualization.*;
 import dev.engine_room.flywheel.backend.BackendConfig;
-import dev.engine_room.flywheel.backend.Backends;
 import dev.engine_room.flywheel.backend.TerrainMode;
+import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import dev.engine_room.flywheel.backend.engine.*;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDispatcher;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDispatchers;
 import dev.engine_room.flywheel.impl.*;
+import dev.engine_room.flywheel.impl.compat.DistantHorizonsCompat;
 import dev.engine_room.flywheel.impl.compat.SodiumCompat;
+import dev.engine_room.flywheel.impl.compat.VoxyCompat;
 import dev.engine_room.flywheel.impl.extension.LevelExtension;
 import dev.engine_room.flywheel.impl.sodium.TerrainCullGate;
 import dev.engine_room.flywheel.impl.task.Flag;
@@ -82,25 +77,6 @@ public class VisualizationManagerImpl implements VisualizationManager {
     private static final LevelAttached<VisualizationManagerImpl> MANAGERS = new LevelAttached<>(
             VisualizationManagerImpl::new, VisualizationManagerImpl::delete);
 
-    #if MC >= 26.3
-
-    static {
-        NativeOitWarmup.registerOwnerPreparation(VisualizationManagerImpl::prepareNativeVkMeshOwner);
-    }
-
-    private static void prepareNativeVkMeshOwner() {
-        Minecraft mc = Minecraft.getInstance();
-        if (!VkContext.isVulkanHost() || !VkNativeOitPass.fused(VkPrograms.get()) || mc.level == null
-                || !mc.options.improvedTransparency().get()
-                || !Backends.VK_MESH_SHADER_ID.equals(Backend.REGISTRY.getIdOrThrow(BackendManager.currentBackend()))) {
-            return;
-        }
-        // 26.3: resource reload and transparency changes discard the old manager. Prepare its replacement before
-        // the enclosing selected compilation; the constructor's nested warm request joins that boundary.
-        getOrThrow(mc.level).lateInit();
-    }
-    #endif
-
     private final TaskExecutorImpl taskExecutor;
     private final DistanceUpdateLimiterImpl frameLimiter;
     private final RenderDispatcherImpl renderDispatcher = new RenderDispatcherImpl();
@@ -111,6 +87,8 @@ public class VisualizationManagerImpl implements VisualizationManager {
     private final BerTranslucentCapture berTranslucent = new BerTranslucentCapture();
     private final Flag frameFlag = new Flag("frame");
     private final Flag tickFlag = new Flag("tick");
+    private final Runnable frameCompletion = () -> signal(frameFlag);
+    private final Runnable tickCompletion = () -> signal(tickFlag);
     // VisualizationManagerImpl can (and should!) be constructed off of the main thread, but it may be
     // difficult for engines to avoid OpenGL calls which would not be safe. Shove all the init logic
     // that depends on engine construction into here, and defer until we get invoked on the main thread.
@@ -322,7 +300,7 @@ public class VisualizationManagerImpl implements VisualizationManager {
         taskExecutor.syncUntil(tickFlag::isRaised);
         tickFlag.lower();
 
-        lateInit().tickPlan.execute(taskExecutor, TickableVisualContextImpl.INSTANCE);
+        lateInit().tickPlan.execute(taskExecutor, TickableVisualContextImpl.INSTANCE, tickCompletion);
         if (farVisuals != null && lastFrameCtx != null) {
             farVisuals.tick(lastFrameCtx.camera().position());
         }
@@ -333,6 +311,7 @@ public class VisualizationManagerImpl implements VisualizationManager {
      */
     private void beginFrame(RenderContext context) {
         lastFrameCtx = context;
+        DistantHorizonsCompat.syncStaticContainers();
 
         // Make sure we're done with the last tick.
         // Note we don't lower here because many frames may happen per tick.
@@ -345,11 +324,19 @@ public class VisualizationManagerImpl implements VisualizationManager {
         SceneOcclusion.of(context.camera().entity().level()).beginFrame(context);
         if (farVisuals != null) {
             farFramePending = true;
-            earlyFarWork = farVisuals.size() != 0 || blockEntities.visualCount() != 0
+            earlyFarWork = (DistantHorizonsCompat.ACTIVE || VoxyCompat.ACTIVE)
+                    && (farVisuals.size() != 0 || blockEntities.visualCount() != 0
                     || blockEntities.hasQueuedTransactions()
-                    || FarVisualRegistry.hasProviders() && FarVisuals.available();
+                    || FarVisualRegistry.hasProviders() && FarVisuals.available());
         }
-        lateInit().framePlan.execute(taskExecutor, context);
+        lateInit().framePlan.execute(taskExecutor, context, frameCompletion);
+    }
+
+    // Raised in the plan's completion callback rather than a trailing plan stage: no extra task hop before the
+    // wake reaches the render thread's syncUntil.
+    private void signal(Flag flag) {
+        flag.raise();
+        taskExecutor.wakeSync();
     }
 
     @Override
@@ -564,7 +551,7 @@ public class VisualizationManagerImpl implements VisualizationManager {
      * Iris shadow-pass terrain seam: {@code true} iff the engine drew it (so Sodium's own draw is cancelled).
      */
     public boolean renderShadowTerrain(ChunkRenderMatrices matrices, RenderSectionManager sectionManager) {
-        if (!GuestTerrainGate.ownsShadowTerrain() || terrainDrawDispatcher == null
+        if (ShaderWarmup.pending() || !GuestTerrainGate.ownsShadowTerrain() || terrainDrawDispatcher == null
                 || !BackendConfig.INSTANCE.terrainMode().ownsOpaque() || !BackendManagerImpl.isGpuDriven()) {
             return false;
         }
@@ -573,7 +560,8 @@ public class VisualizationManagerImpl implements VisualizationManager {
 
     public boolean renderOpaqueSolidTerrain(ChunkRenderMatrices matrices, RenderSectionManager sectionManager) {
         // Terrain is the one seam a guest may still own; the OIT/BER captures above stay inert either way.
-        if (isShaderPackGuest() && !GuestTerrainGate.ownsTerrain()) {
+        // Pending: the engine's pipelines await their warm-up; Sodium draws until then.
+        if (ShaderWarmup.pending() || isShaderPackGuest() && !GuestTerrainGate.ownsTerrain()) {
             return false;
         }
         TerrainMode terrainMode = BackendConfig.INSTANCE.terrainMode();
@@ -818,20 +806,10 @@ public class VisualizationManagerImpl implements VisualizationManager {
                                           engine.lightSections(out);
                                       }
                                   }))
-                                  .then(enginePhase)
-                                  // raise + wakeSync in ONE stage: the raising worker unparks the render thread's
-                                  // syncUntil park immediately.
-                                  .then(SimplePlan.of(() -> {
-                                      frameFlag.raise();
-                                      taskExecutor.wakeSync();
-                                  }));
+                                  .then(enginePhase);
 
             tickPlan = NestedPlan.of(blockEntities.tickPlan(visualizationContext),
-                                         entities.tickPlan(visualizationContext), effects.tickPlan(visualizationContext))
-                                 .then(SimplePlan.of(() -> {
-                                     tickFlag.raise();
-                                     taskExecutor.wakeSync();
-                                 }));
+                    entities.tickPlan(visualizationContext), effects.tickPlan(visualizationContext));
         }
 
         private DynamicVisual.Context createVisualFrameContext(RenderContext ctx) {

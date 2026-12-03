@@ -16,7 +16,9 @@ import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkDevice;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout.*;
 
@@ -31,20 +33,20 @@ public final class VkOitPipelines {
     public static final int FMT_INSTANCE_BOUNDS = VulkanConst.toVk(OitFramebuffer.INSTANCE_BOUNDS_FORMAT);
     public static final int[] FOLDED_FORMATS = {FMT_BOUNDS, FMT_RGBA16F, FMT_RGBA16F, FMT_RGBA16F, FMT_RGBA16F, FMT_RGBA16F};
     static final int FMT_R32F = VK10.VK_FORMAT_R32_SFLOAT;
-    static final int FMT_RGBA8 = VK10.VK_FORMAT_R8G8B8A8_UNORM;
     static final int[] MLAB_NO_COLOR = new int[0];
     private static final VkGraphicsPipeline.Blend REPLACE = new VkGraphicsPipeline.Blend(false, 0, 0, 0, 0, 0, 0,
             VkGraphicsPipeline.COLOR_WRITE_RGBA);
     static final VkGraphicsPipeline.Blend[] MLAB_NO_BLEND = new VkGraphicsPipeline.Blend[0];
+    // Insert emission readers: the RGBA16F emission target, additive.
+    static final int[] MLAB_EMISSION_COLOR = {FMT_RGBA16F};
+    static final VkGraphicsPipeline.Blend[] MLAB_EMISSION_BLEND = {VkGraphicsPipeline.additive()};
     private final VkGraphicsPipeline[][] berFolded = new VkGraphicsPipeline[BerFamily.VALUES.length][OitMode.values().length];
-    private final VkGraphicsPipeline[][] chunkFolded = new VkGraphicsPipeline[2][OitMode.values().length];
-    private final VkGraphicsPipeline[][] chunkFoldedMultidraw = new VkGraphicsPipeline[2][OitMode.values().length];
     private final VkGraphicsPipeline[][] berMlab = new VkGraphicsPipeline[BerFamily.VALUES.length][OitInsertMode.values().length];
-    private final VkGraphicsPipeline[][] chunkMlab = new VkGraphicsPipeline[2][OitInsertMode.values().length];
-    private final VkGraphicsPipeline[][] chunkMlabMultidraw = new VkGraphicsPipeline[2][OitInsertMode.values().length];
-    private final VkGraphicsPipeline[] mlabResolve = new VkGraphicsPipeline[OitInsertMode.values().length];
+    private final Map<ChunkKey, VkGraphicsPipeline> chunks = new HashMap<>();
+    private final VkGraphicsPipeline[][] mlabResolve = new VkGraphicsPipeline[OitInsertMode.values().length][2];
     private final VkGraphicsPipeline[] boundsMerge = new VkGraphicsPipeline[2];
     private final int depthFormat;
+    private final int colorFormat;
     @Nullable
     private VkGraphicsPipeline composite;
     @Nullable
@@ -60,8 +62,9 @@ public final class VkOitPipelines {
     private VkFabulousOitPipelines fabulous;
     #endif
 
-    VkOitPipelines(int depthFormat) {
+    VkOitPipelines(int depthFormat, int colorFormat) {
         this.depthFormat = depthFormat;
+        this.colorFormat = colorFormat;
     }
 
     #if MC < 26.3
@@ -143,6 +146,17 @@ public final class VkOitPipelines {
             b.add(new Binding(27, TYPE_STORAGE_BUFFER, STAGE_FRAGMENT));
         }
     }
+
+    #if MC < 26.3
+    /**
+     * The Fabulous layer samplers of the insert resolve and emission readers.
+     */
+    public static void mlabLayerBindings(List<Binding> b) {
+        for (int binding : new int[]{29, 30, 32, 33, 34, 35, 36, 37}) {
+            b.add(new Binding(binding, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
+        }
+    }
+    #endif
 
     static void foldedExtraBindings(List<Binding> b, OitMode mode) {
         if (mode != OitMode.DEPTH_RANGE) {
@@ -232,19 +246,8 @@ public final class VkOitPipelines {
         }
     }
 
-    private static void deleteChunkPipelines(VkGraphicsPipeline[][] pipelines) {
-        for (VkGraphicsPipeline[] variants : pipelines) {
-            for (int i = 0; i < variants.length; i++) {
-                if (variants[i] != null) {
-                    variants[i].delete();
-                    variants[i] = null;
-                }
-            }
-        }
-    }
-
     private VkGraphicsPipeline.Config writebackConfig() {
-        return new VkGraphicsPipeline.Config(new int[]{FMT_RGBA8},
+        return new VkGraphicsPipeline.Config(new int[]{colorFormat},
                 new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.noColorWrite()}, true, true,
                 VK10.VK_COMPARE_OP_GREATER_OR_EQUAL, VkGraphicsPipeline.Vertex.NONE, VK10.VK_CULL_MODE_NONE,
                 depthFormat);
@@ -278,7 +281,7 @@ public final class VkOitPipelines {
             fs = VkShaderCompiler.compileModule(emission ? "oit_composite_emission" : "oit_composite",
                     VkShaderTransform.toVulkan(RenderPassShaders.assembleOitComposite(emission),
                             VkShaderTransform.Stage.FRAGMENT), VkShaderCompiler.KIND_FRAGMENT);
-            VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(new int[]{FMT_RGBA8},
+            VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(new int[]{colorFormat},
                     new VkGraphicsPipeline.Blend[]{emission ? VkGraphicsPipeline.premultiplied()
                             : VkGraphicsPipeline.composite()},
                     true, false, VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.NONE, VK10.VK_CULL_MODE_NONE,
@@ -310,7 +313,7 @@ public final class VkOitPipelines {
                 fs = VkShaderCompiler.compileModule("oit_emission",
                         VkShaderTransform.toVulkan(RenderPassShaders.assembleOitEmission(),
                                 VkShaderTransform.Stage.FRAGMENT), VkShaderCompiler.KIND_FRAGMENT);
-                VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(new int[]{FMT_RGBA8},
+                VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(new int[]{colorFormat},
                         new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.additive()},
                         true, false, VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.NONE, VK10.VK_CULL_MODE_NONE,
                         depthFormat);
@@ -473,42 +476,39 @@ public final class VkOitPipelines {
     }
 
     public VkGraphicsPipeline chunkFoldedPipeline(OitMode mode, boolean multidraw) {
-        int lin = TerrainAtlasFilter.linear() ? 1 : 0;
-        VkGraphicsPipeline[][] cache = multidraw ? chunkFoldedMultidraw : chunkFolded;
-        VkGraphicsPipeline p = cache[lin][mode.ordinal()];
-        if (p == null) {
-            String fsGl = RenderPassShaders.assembleChunkOitFragment(mode, lin == 1, VkPrograms.LOCAL_READ);
-            long vs = 0;
-            long fs = 0;
-            VkDescriptorLayout layout = null;
-            try {
-                vs = VkShaderCompiler.compileModule("chunk_oit_block" + (multidraw ? "_multidraw" : ""),
-                        VkShaderTransform.toVulkan(RenderPassShaders.assembleChunkOitVertex(multidraw),
-                                VkShaderTransform.Stage.VERTEX), VkShaderCompiler.KIND_VERTEX);
-                fs = VkShaderCompiler.compileModule("chunk_oit_block" + mode.name,
-                        VkShaderTransform.toVulkan(fsGl, VkShaderTransform.Stage.FRAGMENT),
-                        VkShaderCompiler.KIND_FRAGMENT);
-                VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(FOLDED_FORMATS, foldedBlends(mode),
-                        true, false,
-                        VK10.VK_COMPARE_OP_GREATER_OR_EQUAL,
-                        multidraw ? VkGraphicsPipeline.Vertex.BLOCK_MULTIDRAW : VkGraphicsPipeline.Vertex.BLOCK,
-                        VK10.VK_CULL_MODE_BACK_BIT, depthFormat)
-                        .withLocalRead(foldedLocations(mode), FOLDED_INPUT_INDICES);
-                layout = new VkDescriptorLayout(chunkFoldedBindings(mode, multidraw), 0, 0);
-                p = new VkGraphicsPipeline(layout, vs, fs, config);
-            } catch (Throwable t) {
-                if (layout != null) {
-                    layout.delete();
-                }
-                destroyModules(vs, fs);
-                if (t instanceof BackendUnavailableException failure) {
-                    throw VkPrograms.tagged(ProgramAvailability.Feature.LOCAL_READ, failure);
-                }
-                throw t;
+        return chunk(new ChunkKey(mode, null, multidraw, TerrainAtlasFilter.linear()));
+    }
+
+    private VkGraphicsPipeline buildChunkFolded(OitMode mode, boolean multidraw, boolean linear) {
+        String fsGl = RenderPassShaders.assembleChunkOitFragment(mode, linear, VkPrograms.LOCAL_READ);
+        long vs = 0;
+        long fs = 0;
+        VkDescriptorLayout layout = null;
+        try {
+            vs = VkShaderCompiler.compileModule("chunk_oit_block" + (multidraw ? "_multidraw" : ""),
+                    VkShaderTransform.toVulkan(RenderPassShaders.assembleChunkOitVertex(multidraw),
+                            VkShaderTransform.Stage.VERTEX), VkShaderCompiler.KIND_VERTEX);
+            fs = VkShaderCompiler.compileModule("chunk_oit_block" + mode.name,
+                    VkShaderTransform.toVulkan(fsGl, VkShaderTransform.Stage.FRAGMENT),
+                    VkShaderCompiler.KIND_FRAGMENT);
+            VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(FOLDED_FORMATS, foldedBlends(mode),
+                    true, false,
+                    VK10.VK_COMPARE_OP_GREATER_OR_EQUAL,
+                    multidraw ? VkGraphicsPipeline.Vertex.BLOCK_MULTIDRAW : VkGraphicsPipeline.Vertex.BLOCK,
+                    VK10.VK_CULL_MODE_BACK_BIT, depthFormat)
+                    .withLocalRead(foldedLocations(mode), FOLDED_INPUT_INDICES);
+            layout = new VkDescriptorLayout(chunkFoldedBindings(mode, multidraw), 0, 0);
+            return new VkGraphicsPipeline(layout, vs, fs, config);
+        } catch (Throwable t) {
+            if (layout != null) {
+                layout.delete();
             }
-            cache[lin][mode.ordinal()] = p;
+            destroyModules(vs, fs);
+            if (t instanceof BackendUnavailableException failure) {
+                throw VkPrograms.tagged(ProgramAvailability.Feature.LOCAL_READ, failure);
+            }
+            throw t;
         }
-        return p;
     }
 
     public VkGraphicsPipeline berMlabPipeline(BerFamily family, OitInsertMode oitMode) {
@@ -549,53 +549,61 @@ public final class VkOitPipelines {
     }
 
     public VkGraphicsPipeline chunkMlabPipeline(OitInsertMode oitMode, boolean multidraw) {
-        int lin = TerrainAtlasFilter.linear() ? 1 : 0;
-        VkGraphicsPipeline[][] cache = multidraw ? chunkMlabMultidraw : chunkMlab;
-        VkGraphicsPipeline p = cache[lin][oitMode.ordinal()];
-        if (p == null) {
-            long vs = 0;
-            long fs = 0;
-            VkDescriptorLayout layout = null;
-            try {
-                vs = VkShaderCompiler.compileModule("chunk_oit_block" + (multidraw ? "_multidraw" : ""),
-                        VkShaderTransform.toVulkan(RenderPassShaders.assembleChunkOitVertex(multidraw),
-                                VkShaderTransform.Stage.VERTEX), VkShaderCompiler.KIND_VERTEX);
-                fs = VkShaderCompiler.compileModule("chunk_mlab_block_" + oitMode,
-                        VkShaderTransform.toVulkan(RenderPassShaders.assembleChunkMlabFragment(oitMode, lin == 1),
-                                VkShaderTransform.Stage.FRAGMENT), VkShaderCompiler.KIND_FRAGMENT);
-                VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(MLAB_NO_COLOR, MLAB_NO_BLEND, true,
-                        false,
-                        VK10.VK_COMPARE_OP_GREATER_OR_EQUAL,
-                        multidraw ? VkGraphicsPipeline.Vertex.BLOCK_MULTIDRAW : VkGraphicsPipeline.Vertex.BLOCK,
-                        VK10.VK_CULL_MODE_BACK_BIT, depthFormat);
-                List<Binding> b = chunkBindings(multidraw);
-                mlabBindings(b, oitMode);
-                layout = new VkDescriptorLayout(b, 0, 0);
-                p = new VkGraphicsPipeline(layout, vs, fs, config);
-            } catch (Throwable t) {
-                if (layout != null) {
-                    layout.delete();
-                }
-                destroyModules(vs, fs);
-                if (t instanceof BackendUnavailableException failure) {
-                    throw VkPrograms.tagged(ProgramAvailability.insert(oitMode), failure);
-                }
-                throw t;
+        return chunk(new ChunkKey(OitMode.OFF, oitMode, multidraw, TerrainAtlasFilter.linear()));
+    }
+
+    private VkGraphicsPipeline chunk(ChunkKey key) {
+        return chunks.computeIfAbsent(key, k -> k.insert() == null
+                ? buildChunkFolded(k.mode(), k.multidraw(), k.linear())
+                : buildChunkMlab(k.insert(), k.multidraw(), k.linear()));
+    }
+
+    private VkGraphicsPipeline buildChunkMlab(OitInsertMode oitMode, boolean multidraw, boolean linear) {
+        long vs = 0;
+        long fs = 0;
+        VkDescriptorLayout layout = null;
+        try {
+            vs = VkShaderCompiler.compileModule("chunk_oit_block" + (multidraw ? "_multidraw" : ""),
+                    VkShaderTransform.toVulkan(RenderPassShaders.assembleChunkOitVertex(multidraw),
+                            VkShaderTransform.Stage.VERTEX), VkShaderCompiler.KIND_VERTEX);
+            fs = VkShaderCompiler.compileModule("chunk_mlab_block_" + oitMode,
+                    VkShaderTransform.toVulkan(RenderPassShaders.assembleChunkMlabFragment(oitMode, linear),
+                            VkShaderTransform.Stage.FRAGMENT), VkShaderCompiler.KIND_FRAGMENT);
+            VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(MLAB_NO_COLOR, MLAB_NO_BLEND, true,
+                    false,
+                    VK10.VK_COMPARE_OP_GREATER_OR_EQUAL,
+                    multidraw ? VkGraphicsPipeline.Vertex.BLOCK_MULTIDRAW : VkGraphicsPipeline.Vertex.BLOCK,
+                    VK10.VK_CULL_MODE_BACK_BIT, depthFormat);
+            List<Binding> b = chunkBindings(multidraw);
+            mlabBindings(b, oitMode);
+            layout = new VkDescriptorLayout(b, 0, 0);
+            return new VkGraphicsPipeline(layout, vs, fs, config);
+        } catch (Throwable t) {
+            if (layout != null) {
+                layout.delete();
             }
-            cache[lin][oitMode.ordinal()] = p;
+            destroyModules(vs, fs);
+            if (t instanceof BackendUnavailableException failure) {
+                throw VkPrograms.tagged(ProgramAvailability.insert(oitMode), failure);
+            }
+            throw t;
         }
-        return p;
     }
 
-    public VkGraphicsPipeline mlabResolvePipeline(OitInsertMode oitMode) {
-        if (mlabResolve[oitMode.ordinal()] == null) {
-            mlabResolve[oitMode.ordinal()] = VkPrograms.optional(ProgramAvailability.insert(oitMode),
-                    () -> buildMlabResolve(oitMode));
+    /**
+     * {@code emission}: frames with {@code ORDER_INDEPENDENT_ADDITIVE} producers; adds binding 38 inside the resolve
+     * write.
+     */
+    public VkGraphicsPipeline mlabResolvePipeline(OitInsertMode oitMode, boolean emission) {
+        int variant = emission ? 1 : 0;
+        if (mlabResolve[oitMode.ordinal()][variant] == null) {
+            mlabResolve[oitMode.ordinal()][variant] = VkPrograms.optional(ProgramAvailability.insert(oitMode),
+                    () -> buildMlabResolve(oitMode, emission));
         }
-        return mlabResolve[oitMode.ordinal()];
+        return mlabResolve[oitMode.ordinal()][variant];
     }
 
-    private VkGraphicsPipeline buildMlabResolve(OitInsertMode oitMode) {
+    private VkGraphicsPipeline buildMlabResolve(OitInsertMode oitMode, boolean emission) {
         long vs = 0;
         long fs = 0;
         VkDescriptorLayout layout = null;
@@ -603,23 +611,21 @@ public final class VkOitPipelines {
             vs = VkShaderCompiler.compileModule("mlab_fullscreen",
                     VkShaderTransform.toVulkan(RenderPassShaders.fullscreenVertex(),
                             VkShaderTransform.Stage.VERTEX), VkShaderCompiler.KIND_VERTEX);
-            fs = VkShaderCompiler.compileModule("mlab_resolve_" + oitMode,
-                    VkShaderTransform.toVulkan(RenderPassShaders.assembleMlabResolve(oitMode, false),
+            fs = VkShaderCompiler.compileModule("mlab_resolve_" + oitMode + (emission ? "_emission" : ""),
+                    VkShaderTransform.toVulkan(RenderPassShaders.assembleMlabResolve(oitMode, emission),
                             VkShaderTransform.Stage.FRAGMENT), VkShaderCompiler.KIND_FRAGMENT);
-            VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(new int[]{FMT_RGBA8, FMT_R32F},
+            VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(new int[]{colorFormat, FMT_R32F},
                     new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.premultiplied(), REPLACE},
                     true, false, VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.NONE,
                     VK10.VK_CULL_MODE_NONE, depthFormat);
             List<Binding> b = new ArrayList<>();
             mlabBindings(b, oitMode);
-            b.add(new Binding(29, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
-            b.add(new Binding(30, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
-            b.add(new Binding(32, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
-            b.add(new Binding(33, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
-            b.add(new Binding(34, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
-            b.add(new Binding(35, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
-            b.add(new Binding(36, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
-            b.add(new Binding(37, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
+            #if MC < 26.3
+            mlabLayerBindings(b);
+            #endif
+            if (emission) {
+                b.add(new Binding(38, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
+            }
             layout = new VkDescriptorLayout(b, 0, 0);
             return new VkGraphicsPipeline(layout, vs, fs, config);
         } catch (Throwable t) {
@@ -671,14 +677,14 @@ public final class VkOitPipelines {
                 }
             }
         }
-        deleteChunkPipelines(chunkFolded);
-        deleteChunkPipelines(chunkFoldedMultidraw);
-        deleteChunkPipelines(chunkMlab);
-        deleteChunkPipelines(chunkMlabMultidraw);
-        for (int m = 0; m < mlabResolve.length; m++) {
-            if (mlabResolve[m] != null) {
-                mlabResolve[m].delete();
-                mlabResolve[m] = null;
+        chunks.values().forEach(VkGraphicsPipeline::delete);
+        chunks.clear();
+        for (VkGraphicsPipeline[] variants : mlabResolve) {
+            for (int v = 0; v < variants.length; v++) {
+                if (variants[v] != null) {
+                    variants[v].delete();
+                    variants[v] = null;
+                }
             }
         }
         for (VkGraphicsPipeline[] perFamily : berMlab) {
@@ -689,5 +695,9 @@ public final class VkOitPipelines {
                 }
             }
         }
+    }
+
+    // mode is OFF for an insert producer.
+    private record ChunkKey(OitMode mode, @Nullable OitInsertMode insert, boolean multidraw, boolean linear) {
     }
 }

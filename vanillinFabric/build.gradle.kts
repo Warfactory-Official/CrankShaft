@@ -1,7 +1,7 @@
 plugins {
     id("multiloader-platform")
 
-    id("net.fabricmc.fabric-loom") version ("1.19.4")
+    id("net.fabricmc.fabric-loom") version ("1.19.6")
 }
 
 base {

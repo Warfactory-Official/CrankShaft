@@ -38,6 +38,7 @@ import dev.engine_room.flywheel.backend.vk.shader.VkMeshPipeline;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -47,13 +48,14 @@ import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 import java.nio.ByteBuffer;
+import java.util.List;
 
 /**
  * The translucent vk_mesh_shader draw strategy: the VK twin of {@code GlTranslucentTerrainRasterizer}. A peer
  * producer into the engine's OIT chain: {@code prepareCull} emits the mesh-task command stream (outside any pass);
  * {@code draw} runs once per OitMode producer pass, reusing flw_chunk_oit's fragment.
  */
-public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDrawStrategy {
+final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDrawStrategy {
     private static final int REGION_INPUT_STRIDE = TerrainRegionInput.STRIDE;
     private static final int COMMAND_STRIDE = 32;
     private static final int STORAGE = VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -77,16 +79,16 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
     private final VkBuffer[] modelViewUbo = new VkBuffer[2];
     private final VkBuffer[] cache = new VkBuffer[2];
     private final VkBuffer[] quadFade = new VkBuffer[2];
+    private final VkBuffer[] quadReceiver = new VkBuffer[2];
     private final VkBuffer[] drawCommand = new VkBuffer[2];
 
     private final Long2LongOpenHashMap geoAddrCache = new Long2LongOpenHashMap();
-    private final boolean[] cacheReceiverData = new boolean[2];
     private int phase;
     private int count;
     private int cacheMaxQuads;
     private boolean receiverData;
 
-    public VkTranslucentTerrainRasterizer(VkMeshPipelines pipelines) {
+    VkTranslucentTerrainRasterizer(VkMeshPipelines pipelines) {
         this.pipelines = pipelines;
         geoAddrCache.defaultReturnValue(0L);
     }
@@ -133,7 +135,7 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
             VK10.vkCmdUpdateBuffer(cmd, drawCommand[phase].vkBuffer(), 0L, init);
         }
 
-        VkComputePipeline emit = pipelines.translucentEmitPipeline();
+        VkComputePipeline emit = pipelines.emitPipeline();
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, emit.handle());
         long pyramidSampler = ((VulkanGpuSampler) RenderSystem.getSamplerCache()
                                                               .getClampToEdge(FilterMode.NEAREST)).vkSampler();
@@ -153,7 +155,7 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
         GpuTextureView lightmapView = Minecraft.getInstance().gameRenderer.lightmap();
         long lightmapSampler = ((VulkanGpuSampler) RenderSystem.getSamplerCache()
                                                                .getClampToEdge(FilterMode.LINEAR)).vkSampler();
-        VkComputePipeline gather = pipelines.translucentGatherPipeline();
+        VkComputePipeline gather = pipelines.gatherPipeline(receiverData);
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, gather.handle());
         writer.storage(0, regionInput[phase]);
         writer.storage(1, manager.registry.translucentSectionDataVkBuffer(), 0L,
@@ -167,7 +169,10 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
         writer.storage(16, cache[phase]);
         writer.storage(17, quadFade[phase]);
         writer.storage(18, drawCommand[phase]);
-        if (receiverData) writer.storage(TerrainOverlayPipelines.RECEIVER_BINDING, receiverAddrTable[phase]);
+        if (receiverData) {
+            writer.storage(TerrainOverlayPipelines.RECEIVER_BINDING, receiverAddrTable[phase]);
+            writer.storage(VkMeshPipelines.QUAD_RECEIVER_BINDING, quadReceiver[phase]);
+        }
         writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, gather.layout());
         VK10.vkCmdDispatch(cmd, count, 1, 1);
 
@@ -185,7 +190,8 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
         }
         Minecraft mc = Minecraft.getInstance();
         VkContext.pushLabel(cmd, "flywheel:vk/terrain/mesh/translucent_oit/" + mode.name);
-        VkMeshPipeline pipeline = pipelines.translucentDrawPipeline(mode, localRead, receiverData);
+        var sources = TerrainOverlayDraw.sources();
+        VkMeshPipeline pipeline = pipelines.producerPipeline(mode, localRead, sources);
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
                 #if MC >= 26.3 VkNativeOitPass.enginePipeline(pipeline) #else pipeline.handle() #endif);
 
@@ -226,7 +232,7 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
                 }
             }
         }
-        bindOverlay();
+        bindOverlay(sources);
         writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
 
         EXTMeshShader.vkCmdDrawMeshTasksIndirectEXT(cmd, drawCommand[phase].vkBuffer(), 0L, 1, DRAW_COMMAND_BYTES);
@@ -241,7 +247,8 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
         }
         Minecraft mc = Minecraft.getInstance();
         VkContext.pushLabel(cmd, "flywheel:vk/terrain/mesh/translucent_mlab/" + oitMode);
-        VkMeshPipeline pipeline = pipelines.translucentMlabPipeline(oitMode, receiverData);
+        var sources = TerrainOverlayDraw.sources();
+        VkMeshPipeline pipeline = pipelines.insertPipeline(oitMode, sources);
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
                 #if MC >= 26.3 VkNativeOitPass.enginePipeline(pipeline) #else pipeline.handle() #endif);
 
@@ -261,7 +268,7 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
         writer.uniform(20, ((VulkanGpuBuffer) globals).vkBuffer(), 0L, globals.size());
         writer.uniform(21, modelViewUbo[phase].vkBuffer(), 0L, modelViewUbo[phase].sizeBytes());
         mlab.bind(writer);
-        bindOverlay();
+        bindOverlay(sources);
         writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
 
         EXTMeshShader.vkCmdDrawMeshTasksIndirectEXT(cmd, drawCommand[phase].vkBuffer(), 0L, 1, DRAW_COMMAND_BYTES);
@@ -277,8 +284,10 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
         }
     }
 
-    private void bindOverlay() {
-        if (TerrainOverlayDraw.isEmpty()) return;
+    // Overlay sources only shrink within a frame, so they imply the receiver data the frame's gather wrote.
+    private void bindOverlay(List<Identifier> sources) {
+        if (sources.isEmpty()) return;
+        writer.storage(VkMeshPipelines.QUAD_RECEIVER_BINDING, quadReceiver[phase]);
         var lightmap = Minecraft.getInstance().gameRenderer.lightmap();
         writer.sampler(12, VkContext.imageView(lightmap), VkContext.sampler(RenderSystem.getSamplerCache()
                                                                                         .getClampToEdge(
@@ -310,27 +319,25 @@ public final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucen
 
     private void ensureCacheBuffers(int p, int maxQuads) {
         long cacheBytes = (long) maxQuads * 4L * CACHED_VERT_BYTES;
-        long fadeBytes = (long) maxQuads * (receiverData ? 2 : 1) * Integer.BYTES;
+        long quadBytes = (long) maxQuads * Integer.BYTES;
         if (cache[p] == null) {
             cache[p] = new VkBuffer(STORAGE, cacheBytes, true);
-            quadFade[p] = new VkBuffer(STORAGE, fadeBytes, true);
+            quadFade[p] = new VkBuffer(STORAGE, quadBytes, true);
             drawCommand[p] = new VkBuffer(STORAGE | INDIRECT | TRANSFER_DST, DRAW_COMMAND_BYTES, true);
         } else {
             cache[p].ensureCapacity(cacheBytes);
-            if (cacheReceiverData[p] != receiverData) {
-                var previous = quadFade[p];
-                quadFade[p] = new VkBuffer(STORAGE, fadeBytes, true);
-                previous.delete();
-            } else {
-                quadFade[p].ensureCapacity(fadeBytes);
-            }
+            quadFade[p].ensureCapacity(quadBytes);
         }
-        cacheReceiverData[p] = receiverData;
+        if (!receiverData) return;
+        if (quadReceiver[p] == null) quadReceiver[p] = new VkBuffer(STORAGE, quadBytes, true);
+        else quadReceiver[p].ensureCapacity(quadBytes);
     }
 
-    public void destroy() {
+    @Override
+    public void delete() {
         for (int p = 0; p < 2; p++) {
             if (receiverAddrTable[p] != null) receiverAddrTable[p].delete();
+            if (quadReceiver[p] != null) quadReceiver[p].delete();
             if (regionInput[p] != null) {
                 regionInput[p].delete();
             }

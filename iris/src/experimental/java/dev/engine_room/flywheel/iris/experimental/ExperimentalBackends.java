@@ -8,6 +8,7 @@ import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.impl.compat.CompatMod;
 import dev.engine_room.flywheel.iris.engine.ExperimentalEngine;
+import dev.engine_room.flywheel.iris.engine.ExperimentalWarmup;
 import dev.engine_room.flywheel.lib.backend.SimpleBackend;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
 import net.irisshaders.iris.Iris;
@@ -39,6 +40,7 @@ public final class ExperimentalBackends {
         GuestTerrainGate.setShadowPass(ShadowRenderingState::areShadowsCurrentlyBeingRendered);
         GuestTerrainGate.setPackInUse(Iris::isPackInUseQuick);
         GuestTerrainGate.setShadowResolution(() -> ShadowRenderer.RESOLUTION);
+        ExperimentalWarmup.register();
     }
 
     private ExperimentalBackends() {

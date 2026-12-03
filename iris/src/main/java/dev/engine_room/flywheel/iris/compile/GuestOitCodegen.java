@@ -1,24 +1,32 @@
 package dev.engine_room.flywheel.iris.compile;
 
 import dev.engine_room.flywheel.backend.compile.FlwPrograms;
+import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
+import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+import dev.engine_room.flywheel.backend.glsl.SourceComponent;
 import dev.engine_room.flywheel.iris.IrisRuntime;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
 import net.minecraft.resources.Identifier;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 final class GuestOitCodegen {
     static final Identifier LIBRARY = ResourceUtil.rl("iris/guest_oit.glsl");
 
-    static final String COMPOSITE_VERTEX = GuestShaders.versionPreamble() + """
-            void main() {
-                vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-                gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
-            }
-            """;
-
     private GuestOitCodegen() {
+    }
+
+    static String compositeVertex() {
+        return GuestShaders.engineStage(ctx -> ctx.appendComponent(new RawSource("guest OIT fullscreen", """
+                void main() {
+                    vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+                    gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+                }
+                """)));
     }
 
     static int layers(int rank) {
@@ -53,6 +61,19 @@ final class GuestOitCodegen {
      */
     private static String deviceDepth(boolean shadow) {
         return shadow && !NativeDepth.active() ? "(1.0 - gl_FragCoord.z)" : "gl_FragCoord.z";
+    }
+
+    /**
+     * A non-contract producer's library after its demoted pack fragment.
+     */
+    static Consumer<Compilation> producerLibrary(GuestShaders.OitSpec spec, Map<Integer, String> outputs) {
+        return ctx -> ShaderAssembly.appendComponents(ctx, List.of(
+                new RawSource("guest OIT view depth", "in float _flw_oitViewZ;\n"),
+                FlwPrograms.SOURCES.get(LIBRARY), producerComponent(spec, outputs)));
+    }
+
+    static SourceComponent producerComponent(GuestShaders.OitSpec spec, Map<Integer, String> outputs) {
+        return new RawSource("guest OIT producer", producer(spec, outputs));
     }
 
     static String producer(GuestShaders.OitSpec spec, Map<Integer, String> outputs) {
@@ -212,10 +233,13 @@ final class GuestOitCodegen {
     }
 
     static String compositeFragment(GuestShaders.OitSpec spec) {
-        return GuestShaders.versionPreamble() + compositeBody(spec);
+        return GuestShaders.engineStage(composite(spec));
     }
 
-    static String compositeBody(GuestShaders.OitSpec spec) {
+    /**
+     * The composite fragment's components; their compilation supplies the version.
+     */
+    static Consumer<Compilation> composite(GuestShaders.OitSpec spec) {
         int[] ranks = spec.oit()
                           .ranks();
         int[] drawBuffers = spec.drawBuffers();
@@ -223,14 +247,7 @@ final class GuestOitCodegen {
         boolean colored = spec.oit().forward() != null;
         String pixel = packed ? "(ivec2(gl_FragCoord.xy) - textureSize(_flw_forwardBackground, 0) / 2 - ivec2(1))"
                 : "ivec2(gl_FragCoord.xy)";
-        StringBuilder out = new StringBuilder(GuestShaders.libraryPreamble());
-        var extra = new Compilation();
-        if (packed) extra.define("_FLW_GUEST_OIT_PIXEL", pixel);
-        out.append(extra.assembledSource());
-        if (packed || colored) out.append("uniform sampler2D _flw_forwardBackground;\n");
-        out.append(FlwPrograms.SOURCES.get(LIBRARY)
-                                      .source())
-           .append('\n');
+        StringBuilder out = new StringBuilder();
         if (IrisRuntime.EXPERIMENTAL) flatCoefficients(out, ranks, true, pixel);
         for (int set = 0; !IrisRuntime.EXPERIMENTAL && set < ranks.length; set++) {
             out.append("uniform sampler2DArray _flw_coefficients")
@@ -308,12 +325,22 @@ final class GuestOitCodegen {
                     """);
             else out.append("    _flw_frag0 = vec4(linearColor, background.a);\n");
         }
-        return out.append("}\n")
-                  .toString();
+        String body = out.append("}\n")
+                         .toString();
+        return ctx -> {
+            if (packed) ctx.define("_FLW_GUEST_OIT_PIXEL", pixel);
+            List<SourceComponent> roots = new ArrayList<>();
+            if (packed || colored) {
+                roots.add(new RawSource("guest OIT forward background", "uniform sampler2D _flw_forwardBackground;\n"));
+            }
+            roots.add(FlwPrograms.SOURCES.get(LIBRARY));
+            roots.add(new RawSource("guest OIT composite", body));
+            ShaderAssembly.appendComponents(ctx, roots);
+        };
     }
 
     static String depthFragment(boolean shadow) {
-        return GuestShaders.versionPreamble() + """
+        return GuestShaders.engineStage(ctx -> ctx.appendComponent(new RawSource("guest OIT depth", """
                 uniform sampler2D _flw_depthRange;
                 void main() {
                     float depth = texelFetch(_flw_depthRange, ivec2(gl_FragCoord.xy), 0).b;
@@ -322,12 +349,11 @@ final class GuestOitCodegen {
                     }
                     gl_FragDepth = %s;
                 }
-                """.formatted(shadow && !NativeDepth.active() ? "1.0 - depth" : "depth");
+                """.formatted(shadow && !NativeDepth.active() ? "1.0 - depth" : "depth"))));
     }
 
     static String waterFragment(ForwardOit forward) {
-        var out = new StringBuilder(GuestShaders.versionPreamble());
-        out.append("uniform sampler2D _flw_depthRange;\n");
+        var out = new StringBuilder("uniform sampler2D _flw_depthRange;\n");
         for (int i = 0; i < forward.waterBuffers().length; i++)
             out.append(
                        "uniform usampler2D _flw_forwardWaterRead").append(i).append(";\nlayout(location = ")
@@ -338,7 +364,8 @@ final class GuestOitCodegen {
         for (int i = 0; i < forward.waterBuffers().length; i++)
             out.append("    _flw_waterOutput").append(i)
                .append(" = uintBitsToFloat(texelFetch(_flw_forwardWaterRead").append(i).append(", pixel, 0));\n");
-        return out.append("    gl_FragDepth = surfaceDepth;\n}\n").toString();
+        String body = out.append("    gl_FragDepth = surfaceDepth;\n}\n").toString();
+        return GuestShaders.engineStage(ctx -> ctx.appendComponent(new RawSource("guest OIT forward water", body)));
     }
 
     private static int coefficientSet(GuestShaders.OitSpec spec, int slot) {

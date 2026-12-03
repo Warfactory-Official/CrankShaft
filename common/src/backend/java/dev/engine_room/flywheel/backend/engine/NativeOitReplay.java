@@ -26,9 +26,12 @@ public interface NativeOitReplay {
     void replayWavelet(RenderPassDescriptor descriptor, OitMode mode, boolean emission,
                        OitFramebuffer framebuffer, OitFrame frame);
 
-    /** {@code storage}: the Vulkan chain's insert buffers; null on GL, which binds its storage before the call. */
-    void replayInsert(RenderPassDescriptor descriptor, OitInsertMode mode, @Nullable VkMlabBuffers storage,
-                      OitFrame frame);
+    /**
+     * {@code emission}: the additive replay after every insert, main features only; {@code storage}: the Vulkan chain's
+     * insert buffers; null on GL, which binds its storage before the call.
+     */
+    void replayInsert(RenderPassDescriptor descriptor, OitInsertMode mode, boolean emission,
+                      @Nullable VkMlabBuffers storage, OitFrame frame);
 
     #if MC >= 26.3
     VkNativeOitPass.Targets vulkanTargets(OitFramebuffer framebuffer, boolean insert);

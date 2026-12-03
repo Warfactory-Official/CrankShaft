@@ -19,15 +19,14 @@ import net.irisshaders.iris.backend.FramebufferDescription;
 import net.irisshaders.iris.backend.GraphicsPipeline;
 import net.irisshaders.iris.backend.GraphicsShader;
 import net.irisshaders.iris.backend.PipelineState;
-import net.irisshaders.iris.backend.SyncCommand;
 import net.irisshaders.iris.gl.sampler.GlSampler;
 import net.irisshaders.iris.gl.sampler.SamplerHolder.TextureBinding;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.irisshaders.iris.pipeline.transform.PatchShaderType;
 import net.irisshaders.iris.pipeline.transform.TransformPatcher;
 import net.irisshaders.iris.pipeline.transform.vulkan.VulkanShaderPatcher;
-import net.irisshaders.iris.samplers.ProgramResources;
-import net.irisshaders.iris.uniforms.buffer.BufferUniformHolder;
+import net.irisshaders.iris.samplers.ProgramSamplers;
+import net.irisshaders.iris.uniforms.buffer.DrawUniforms;
 import org.joml.Vector2i;
 import org.lwjgl.util.shaderc.Shaderc;
 
@@ -42,8 +41,8 @@ import java.util.function.Consumer;
  */
 public final class ExperimentalFullscreenProgram implements AutoCloseable {
     private final String name;
-    private final BufferUniformHolder uniforms;
-    private final ProgramResources resources;
+    private final DrawUniforms uniforms;
+    private final ProgramSamplers resources;
     private final Map<PatchShaderType, String> sources;
     private final CompareOp depthCompare;
     private final Vector2i viewport = new Vector2i();
@@ -66,9 +65,8 @@ public final class ExperimentalFullscreenProgram implements AutoCloseable {
                                 }
                                 """))));
         var layout = VulkanShaderPatcher.discover(sources).layout();
-        uniforms = new BufferUniformHolder(layout);
-        resources = new ProgramResources(parent.getPackSamplers(), layout);
-        resources.addStorageBuffers(parent.getStorageBuffers());
+        uniforms = new DrawUniforms(layout);
+        resources = new ProgramSamplers(parent.getPackSamplers(), layout);
         for (String sampler : samplers) {
             resources.addDrawTextureSampler(new TextureBinding("flywheel/oit/" + sampler,
                     () -> textures.get(sampler), () -> GlSampler.NEAREST), false, sampler);
@@ -88,42 +86,45 @@ public final class ExperimentalFullscreenProgram implements AutoCloseable {
         return compilation.assembledSource();
     }
 
+    /**
+     * Builds the pipeline for the formats of {@code colors} and {@code depth}, and the shader with the first; draws
+     * then build nothing for the same formats.
+     */
+    public void prepare(List<GpuTextureView> colors, GpuTextureView depth) {
+        var description = graphics == null ? null : graphics.framebuffer();
+        boolean matches = description != null && description.colorAttachmentCount() == colors.size()
+                && description.depthFormat() == (depth == null ? null : depth.texture().getFormat());
+        for (int i = 0; matches && i < colors.size(); i++)
+            matches = description.colorFormats()[i] == colors.get(i).texture().getFormat();
+        if (matches) return;
+        description = new FramebufferDescription(colors, depth == null ? null : depth.texture().getFormat());
+        if (graphics != null) Iris.getRenderBackend().retire(graphics::close);
+        if (shader == null) {
+            shader = Iris.getRenderBackend().createGraphicsShader(name,
+                    TransformPatcher.patchProgram(name, sources, resources, uniforms, null), resources, uniforms);
+            uniforms.resolveLayout(shader.getSource().layout());
+        }
+        RenderPipeline state = RenderPipeline.builder().withLocation(ResourceUtil.rl(name))
+                                             .withVertexShader(ResourceUtil.rl("iris/fullscreen"))
+                                             .withFragmentShader(ResourceUtil.rl("iris/fullscreen"))
+                                             .withDepthStencilState(new DepthStencilState(depthCompare, true))
+                                             .withPrimitiveTopology(PrimitiveTopology.TRIANGLES).withCull(false)
+                                             .build();
+        graphics = shader.createPipeline(new PipelineState(description,
+                Collections.nCopies(colors.size(), null), List.of(), 0, state, false, null, List.of()));
+    }
+
     public void draw(List<GpuTextureView> colors, GpuTextureView depth, Map<String, GpuTextureView> textures,
                      GpuBuffer indices, GpuBufferSlice command) {
         this.textures = textures;
+        prepare(colors, depth);
         var target = colors.isEmpty() ? depth : colors.getFirst();
         int width = target.getWidth(0);
         int height = target.getHeight(0);
-        var description = graphics == null ? null : graphics.framebuffer();
-        boolean matches = description != null && description.colorFormats().size() == colors.size()
-                && description.depthFormat() == (depth == null ? null : depth.texture().getFormat());
-        for (int i = 0; matches && i < colors.size(); i++)
-            matches = description.colorFormats().get(i) == colors.get(i).texture().getFormat();
-        if (!matches) {
-            description = new FramebufferDescription(colors.stream().map(view -> view.texture().getFormat()).toList(),
-                    depth == null ? null : depth.texture().getFormat());
-            if (graphics != null) Iris.getRenderBackend().retire(graphics::close);
-            if (shader == null) {
-                shader = Iris.getRenderBackend().createGraphicsShader(name,
-                        TransformPatcher.patchProgram(name, sources, resources, uniforms, null), resources, uniforms);
-                uniforms.resolveLayout(shader.getSource().layout());
-            }
-            RenderPipeline state = RenderPipeline.builder().withLocation(ResourceUtil.rl(name))
-                                                 .withVertexShader(ResourceUtil.rl("iris/fullscreen"))
-                                                 .withFragmentShader(ResourceUtil.rl("iris/fullscreen"))
-                                                 .withDepthStencilState(new DepthStencilState(depthCompare, true))
-                                                 .withPrimitiveTopology(PrimitiveTopology.TRIANGLES).withCull(false)
-                                                 .build();
-            graphics = shader.createPipeline(new PipelineState(description,
-                    Collections.nCopies(colors.size(), null), List.of(), 0, state, false, null, List.of()));
-        }
-        uniforms.update(0, 0);
+        uniforms.evaluateLocalValues(0, 0);
         var backend = Iris.getRenderBackend();
-        var sync = backend.createSync().read(graphics).read(command, SyncCommand.Access.INDIRECT);
-        for (int i = 0; i < colors.size(); i++) sync.write(colors.get(i), SyncCommand.Access.COLOR_ATTACHMENT);
-        if (depth != null) sync.write(depth, SyncCommand.Access.DEPTH_ATTACHMENT);
-        sync.nextIs(SyncCommand.Stage.GRAPHICS).run();
-        try (var pass = backend.createRenderPass(name, description, colors, depth, viewport.set(width, height))) {
+        try (var pass = backend.createRenderPass(name, graphics.framebuffer(), colors, depth,
+                viewport.set(width, height))) {
             pass.setIndexBuffer(indices, IndexType.SHORT);
             pass.bindPipeline(graphics);
             pass.drawIndexedIndirect(command, 1);
@@ -134,5 +135,6 @@ public final class ExperimentalFullscreenProgram implements AutoCloseable {
     public void close() {
         if (graphics != null) Iris.getRenderBackend().retire(graphics::close);
         if (shader != null) Iris.getRenderBackend().retire(shader::close);
+        uniforms.close();
     }
 }

@@ -1,7 +1,7 @@
 plugins {
     id("multiloader-platform")
 
-    id("net.neoforged.moddev") version ("2.0.148")
+    id("net.neoforged.moddev") version ("2.0.149")
 }
 
 base {

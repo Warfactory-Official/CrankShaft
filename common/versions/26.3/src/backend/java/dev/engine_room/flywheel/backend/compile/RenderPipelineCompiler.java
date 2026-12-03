@@ -1,7 +1,10 @@
 package dev.engine_room.flywheel.backend.compile;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.GpuFormat;
+import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
@@ -16,6 +19,7 @@ import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.Uniform;
 import com.mojang.renderpearl.backend.opengl.VertexArray;
 import com.mojang.renderpearl.frontend.FrontendGpuDevice;
+import com.mojang.renderpearl.frontend.FrontendRenderPass;
 import com.mojang.renderpearl.frontend.FrontendRenderPipeline;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.FlwBackend;
@@ -42,6 +46,7 @@ import java.util.function.Consumer;
  */
 public final class RenderPipelineCompiler {
     private static final Map<RenderPipeline, FrontendRenderPipeline> PIPELINES = new IdentityHashMap<>();
+    private static final Map<RenderPipeline, FrontendRenderPipeline> FLOAT_COLOR_PIPELINES = new IdentityHashMap<>();
     private static final Map<RenderPipeline, AssembledShaderSource> SOURCES = new IdentityHashMap<>();
     private static final Map<RenderPipeline, Map<String, Uniform>> UNIFORMS = new IdentityHashMap<>();
     private static final Map<RenderPipeline, GlAsyncCompiler.Pending> PENDING = new IdentityHashMap<>();
@@ -198,6 +203,7 @@ public final class RenderPipelineCompiler {
         if (!RELEASED.isEmpty()) {
             for (RenderPipeline pipeline : RELEASED) {
                 FrontendRenderPipeline compiled = PIPELINES.remove(pipeline);
+                FLOAT_COLOR_PIPELINES.remove(pipeline);
                 SOURCES.remove(pipeline);
                 UNIFORMS.remove(pipeline);
                 if (compiled == null) continue;
@@ -475,6 +481,34 @@ public final class RenderPipelineCompiler {
         return compiled.isClosed() ? compile(pipeline, SOURCES.get(pipeline)) : compiled;
     }
 
+    /** Selects the attachment-format view of a compiled GL pipeline on the render thread. */
+    public static CompiledRenderPipeline getForPass(RenderPipeline pipeline, RenderPass pass) {
+        CompiledRenderPipeline compiled = get(pipeline);
+        if (!(compiled instanceof FrontendRenderPipeline frontend)
+                || !(frontend.backendRenderPipeline() instanceof GlRenderPipeline)
+                || !(pass instanceof FrontendRenderPass frontendPass)
+                || frontendPass.colorAttachments.isEmpty() || frontend.colorTargetStates().isEmpty()) {
+            return compiled;
+        }
+        var attachment = frontendPass.colorAttachments.getFirst();
+        var state = frontend.colorTargetStates().getFirst();
+        if (attachment == null || state == null || state.format() != GpuFormat.RGBA8_UNORM
+                || attachment.textureView().texture().getFormat() != GpuFormat.RGBA16_FLOAT) {
+            return compiled;
+        }
+        FrontendRenderPipeline variant = FLOAT_COLOR_PIPELINES.get(pipeline);
+        if (variant == null || variant.backendRenderPipeline() != frontend.backendRenderPipeline()) {
+            // GL's draw state uses blend and write masks. Only the frontend attachment format changes.
+            var states = new ArrayList<>(frontend.colorTargetStates());
+            states.set(0, new ColorTargetState(state.blendFunction(), GpuFormat.RGBA16_FLOAT, state.writeMask()));
+            variant = new FrontendRenderPipeline(frontend.name(), frontend.backendRenderPipeline(),
+                    frontend.vertexFormats(), frontend.uniformIndices(), frontend.uniforms(),
+                    Collections.unmodifiableList(states), frontend.wantsDepthTexture(), frontend.pushConstantSize());
+            FLOAT_COLOR_PIPELINES.put(pipeline, variant);
+        }
+        return variant;
+    }
+
     public static Map<String, Uniform> uniforms(RenderPipeline pipeline) {
         return Objects.requireNonNull(UNIFORMS.get(pipeline), "Native pipeline has not been compiled: " + pipeline);
     }
@@ -539,6 +573,7 @@ public final class RenderPipelineCompiler {
         PIPELINES.values().forEach(FrontendRenderPipeline::close);
         PIPELINES.keySet().forEach(UNIFORMS::remove);
         PIPELINES.clear();
+        FLOAT_COLOR_PIPELINES.clear();
         SOURCES.clear();
         VkNativeOitPipelines.reset();
         VkNativeOitPass.resetSpecs();

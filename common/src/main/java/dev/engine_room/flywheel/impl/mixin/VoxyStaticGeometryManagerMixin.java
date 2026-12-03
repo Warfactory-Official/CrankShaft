@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.mixin;
 
-#if MC >= 26.3
-
 import dev.engine_room.flywheel.impl.compat.VoxyStaticVisuals;
 import dev.engine_room.flywheel.impl.far.VoxyStaticSections;
 import me.cortex.voxy.client.core.rendering.building.BuiltSection;
@@ -47,5 +45,3 @@ abstract class VoxyStaticGeometryManagerMixin implements VoxyStaticVisuals.Geome
         flywheel$staticSections.nativeGeometryRemoved(section);
     }
 }
-
-#endif

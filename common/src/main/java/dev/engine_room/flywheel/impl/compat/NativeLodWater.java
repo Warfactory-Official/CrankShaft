@@ -8,6 +8,8 @@ import dev.engine_room.flywheel.impl.far.FarHost;
 import dev.engine_room.flywheel.lib.util.ShadersModHelper;
 import org.jspecify.annotations.Nullable;
 
+import java.util.function.Supplier;
+
 /**
  * Coordinates native DH/Voxy water with the far renderer's selected transparency graph. Render thread only.
  */
@@ -86,7 +88,7 @@ public final class NativeLodWater {
     /**
      * Runs before the ordinary water pass; shaderpack hosts retain their own translucent program integration.
      */
-    public static boolean render(FarHost target, NativeWaterReplay replay) {
+    public static boolean render(Supplier<FarHost> target, NativeWaterReplay replay) {
         nativeDepthFunc = GlStateManager.DEPTH.func;
         return !ShadersModHelper.isShaderPackInUse() && coordinator.render(target, replay);
     }
@@ -159,6 +161,9 @@ public final class NativeLodWater {
 
     @FunctionalInterface
     public interface Coordinator {
-        boolean render(FarHost target, NativeWaterReplay replay);
+        /**
+         * {@code target} is built only once the far renderer takes the frame; it is GL-only.
+         */
+        boolean render(Supplier<FarHost> target, NativeWaterReplay replay);
     }
 }

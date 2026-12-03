@@ -3,6 +3,7 @@
 #include "flywheel:internal/terrain_region_input.glsl"
 
 #moj_import <minecraft:fog.glsl>
+#include "flywheel:internal/terrain_fog.glsl"
 #moj_import <minecraft:globals.glsl>
 #include "flywheel:terrain/chunk_section.glsl"
 #moj_import <minecraft:projection.glsl>
@@ -125,7 +126,7 @@ void main() {
     gl_Position = flwClipPos;
 
     sphericalVertexDistance = fog_spherical_distance(pos);
-    cylindricalVertexDistance = fog_cylindrical_distance(pos);
+    cylindricalVertexDistance = flw_terrainRenderFogDistance(pos);
 
     // encodeLight's +8 IS the half-texel centering; decode /256.0, not sample_lightmap (double-centers).
     vec2 uv_lightmap = vec2(a_LightAndData.xy) / 256.0;

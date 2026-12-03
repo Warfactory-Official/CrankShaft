@@ -6,57 +6,184 @@ import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import dev.engine_room.flywheel.api.material.TerrainOverlay;
+import dev.engine_room.flywheel.backend.SodiumClassLoadCheck;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout.Binding;
 import org.lwjgl.vulkan.VK10;
-import org.lwjgl.vulkan.VK12;
 #if MC >= 26.3
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.backend.opengl.GlProgram;
+import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.oit.OitStage;
 #else
 import com.mojang.blaze3d.shaders.ShaderType;
 #endif
 import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.api.vertex.VertexFormat;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainPipelines;
 import dev.engine_room.flywheel.backend.glsl.SourceComponent;
 import dev.engine_room.flywheel.compat.backend.PipelineShaderSource;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
+import dev.engine_room.flywheel.lib.util.TerrainOverlays;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.resources.Identifier;
 import org.jspecify.annotations.Nullable;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
- * Shader variants retain the receiver's geometry, draw count, alpha rejection and depth state.
+ * Shader variants retain the receiver's geometry, draw count, alpha rejection and depth state. Variants are built by
+ * warm-ups for every list in {@link #warmSources()}; draw-time lookups never build them outside
+ * {@link ShaderCompilationMode#ON_DEMAND}.
  */
 public final class TerrainOverlayPipelines {
     public static final int RECEIVER_BINDING = 42;
     public static final int FRAME_BINDING = 43;
     public static final Identifier VERTEX_WRAPPER = ResourceUtil.rl("terrain/overlay_vertex.glsl");
     private static final Pattern VERSION = Pattern.compile("(?m)^\\s*#version[^\\r\\n]*");
-    private static final Map<Overlay, RenderPipeline> CACHE = new HashMap<>();
-    private static final Map<RenderPipeline, Overlay> OVERLAYS = new IdentityHashMap<>();
+    private static final WarmupCache<Overlay, RenderPipeline> CACHE = new WarmupCache<>(TerrainOverlayPipelines::copy);
     private static List<Identifier> requestedSources = List.of();
+    private static Supplier<List<NativeBase>> sodiumBases = List::of;
 
     private TerrainOverlayPipelines() {
     }
 
     public static List<Identifier> requestedSources() {
         return requestedSources;
+    }
+
+    /**
+     * The base variant's empty list, then {@link #warmSources()}: every source list a family with overlay variants
+     * warms. Same threads.
+     */
+    public static List<List<Identifier>> warmVariants() {
+        var variants = new ArrayList<List<Identifier>>();
+        variants.add(List.of());
+        variants.addAll(warmSources());
+        return variants;
+    }
+
+    /**
+     * Every overlay source list a terrain draw can request until the next registration change: each level's
+     * registrations and the in-flight frame's, which a mid-frame removal shrinks. Distinct and non-empty; render
+     * thread, or a warm-up job while the render thread waits.
+     */
+    public static List<List<Identifier>> warmSources() {
+        var lists = new LinkedHashSet<List<Identifier>>();
+        for (var overlays : TerrainOverlays.all()) {
+            lists.add(overlays.stream().map(TerrainOverlay::fragmentSource).toList());
+        }
+        lists.add(TerrainOverlayDraw.frameSources());
+        lists.remove(List.<Identifier>of());
+        return List.copyOf(lists);
+    }
+
+    /**
+     * Sodium's chunk renderer, on construction (render thread): {@code bases} creates, with Sodium's current
+     * compilation parameters, every pipeline its draws can pass to {@link #nativePipeline}.
+     */
+    public static void registerSodiumBases(Supplier<List<NativeBase>> bases) {
+        sodiumBases = bases;
+        ShaderWarmup.overlayBasesChanged();
+    }
+
+    /**
+     * Warm-up: the overlay variants of every vanilla or Sodium chunk pipeline a draw can take through
+     * {@link #nativePipeline}. A shader pack's programs replace Sodium's, which then take no overlays.
+     */
+    public static void warmNative() {
+        var lists = warmSources();
+        if (lists.isEmpty()) return;
+        for (var base : nativeBases()) {
+            for (var overlays : lists) {
+                warm(new Overlay(base.pipeline(), overlays, base.translucent()),
+                        nativeShaders(base.pipeline(), overlays, base.translucent()));
+            }
+        }
+    }
+
+    private static List<NativeBase> nativeBases() {
+        if (SodiumClassLoadCheck.PRESENT) return GuestTerrainGate.packInUse() ? List.of() : sodiumBases.get();
+        var bases = new ArrayList<NativeBase>();
+        for (var layer : ChunkSectionLayer.values()) {
+            #if MC >= 26.3
+            bases.add(new NativeBase(layer.pipeline(false), layer.translucent()));
+            bases.add(new NativeBase(layer.pipeline(true), layer.translucent()));
+            #else
+            bases.add(new NativeBase(layer.pipeline(), layer.translucent()));
+            #endif
+        }
+        #if MC >= 26.3
+        // Improved Transparency's own terrain stages, outside an engine producer replay.
+        for (var stage : OitStage.values()) {
+            bases.add(new NativeBase(RenderPipelines.OIT_TERRAIN.getPipeline(stage), true));
+            bases.add(new NativeBase(RenderPipelines.OIT_TERRAIN_MULTIDRAW.getPipeline(stage), true));
+        }
+        #endif
+        return bases;
+    }
+
+    /**
+     * Warm-up: the engine terrain's solid and cutout pipelines with their overlay variants.
+     */
+    public static void warmTerrain() {
+        var lists = warmSources();
+        for (boolean cutout : new boolean[]{false, true}) {
+            var base = cutout ? TerrainPipelines.cutout() : TerrainPipelines.solid();
+            for (var overlays : lists) {
+                warm(new Overlay(base, overlays, false), terrainSource(cutout, overlays));
+            }
+        }
+    }
+
+    /**
+     * Render thread, shader pack warm-ups while the guest owns terrain: the guest terrain's solid, cutout and
+     * translucent producer pipelines ({@link #terrainPipeline}, {@link #guestOitPipeline}) with their overlay
+     * variants, and the pack programs Iris draws each with, which {@link RenderPipelineCompiler#get} has the guest
+     * claim. Engine programs declare inside a {@link RenderPipelineCompiler#warm} batch, compile at once outside one.
+     * The producer passes are the ones the pack's contract draws: {@code forwardOit} the three forward OIT passes,
+     * {@code deferredCapture} the deferred capture pass.
+     */
+    public static void warmGuest(boolean forwardOit, boolean deferredCapture) {
+        var lists = warmSources();
+        for (boolean cutout : new boolean[]{false, true}) {
+            var base = cutout ? TerrainPipelines.cutout() : TerrainPipelines.solid();
+            RenderPipelineCompiler.get(base);
+            for (var overlays : lists) {
+                RenderPipelineCompiler.get(warm(new Overlay(base, overlays, false), terrainSource(cutout, overlays)));
+            }
+        }
+        for (int pass = forwardOit ? 0 : 3; pass < (deferredCapture ? 4 : 3); pass++) {
+            var base = TerrainPipelines.translucentOit(pass);
+            RenderPipelineCompiler.get(base);
+            for (var overlays : lists) {
+                RenderPipelineCompiler.get(warm(new Overlay(base, overlays, true), terrainSource(false, overlays)));
+            }
+        }
+    }
+
+    /**
+     * Warm-up: an engine translucent terrain producer's overlay variants, {@code source} assembling each list's.
+     */
+    public static void warmProducer(RenderPipeline base, Function<List<Identifier>, PipelineShaderSource> source) {
+        for (var overlays : warmSources()) {
+            warm(new Overlay(base, overlays, true), source.apply(overlays));
+        }
     }
 
     public static Identifier withSources(Identifier id, List<Identifier> sources) {
@@ -93,7 +220,11 @@ public final class TerrainOverlayPipelines {
         return 46 + index * 3;
     }
 
-    public static Integer vulkanBinding(String name) {
+    /**
+     * The fixed binding of an overlay uniform, {@code null} for other names: Vulkan descriptors, and GL uniform blocks
+     * whose sequentially assigned bindings would otherwise reach the engine's raw ones as overlays are added.
+     */
+    public static @Nullable Integer fixedBinding(String name) {
         if (name.equals("TerrainReceiverIds")) return RECEIVER_BINDING;
         if (name.equals("TerrainOverlayFrame")) return FRAME_BINDING;
         if (name.startsWith("TerrainOverlayData"))
@@ -111,8 +242,13 @@ public final class TerrainOverlayPipelines {
 
     public static RenderPipeline nativePipeline(RenderPipeline base, boolean translucent) {
         var overlays = TerrainOverlayDraw.sources();
-        if (overlays.isEmpty() || base.getLocation().getPath().startsWith("pipeline/terrain_overlay/")) return base;
-        return get(base, overlays, translucent, (_, type) -> {
+        if (overlays.isEmpty() || base instanceof OverlayPipeline) return base;
+        return lookup(new Overlay(base, overlays, translucent), nativeShaders(base, overlays, translucent));
+    }
+
+    private static PipelineShaderSource nativeShaders(RenderPipeline base, List<Identifier> overlays,
+                                                      boolean translucent) {
+        return (_, type) -> {
             #if MC >= 26.3
             var receiverId=base.getShaders().get(type);
             #else
@@ -145,14 +281,14 @@ public final class TerrainOverlayPipelines {
             ShaderAssembly.appendComponents(compilation,
                     type == ShaderType.VERTEX ? vertexTail() : translucent ? nativePostlude(true) : tail(overlays));
             return compilation.assembledSource();
-        });
+        };
     }
 
     public static RenderPipeline terrainPipeline(boolean cutout) {
         var base = cutout ? TerrainPipelines.cutout() : TerrainPipelines.solid();
         var overlays = TerrainOverlayDraw.sources();
         if (overlays.isEmpty()) return base;
-        return get(base, overlays, terrainSource(cutout, overlays));
+        return lookup(new Overlay(base, overlays, false), terrainSource(cutout, overlays));
     }
 
     /**
@@ -161,7 +297,7 @@ public final class TerrainOverlayPipelines {
     public static RenderPipeline guestOitPipeline(int pass) {
         var base = TerrainPipelines.translucentOit(pass);
         var overlays = TerrainOverlayDraw.sources();
-        return overlays.isEmpty() ? base : get(base, overlays, true, terrainSource(false, overlays));
+        return overlays.isEmpty() ? base : lookup(new Overlay(base, overlays, true), terrainSource(false, overlays));
     }
 
     private static PipelineShaderSource terrainSource(boolean cutout, List<Identifier> overlays) {
@@ -175,30 +311,29 @@ public final class TerrainOverlayPipelines {
      * The registration that produced an overlay variant, or {@code null}.
      */
     public static @Nullable Overlay overlay(RenderPipeline pipeline) {
-        return OVERLAYS.isEmpty() ? null : OVERLAYS.get(pipeline);
-    }
-
-    private static RenderPipeline get(RenderPipeline base, List<Identifier> overlays, PipelineShaderSource source) {
-        return get(base, overlays, false, source);
+        return pipeline instanceof OverlayPipeline variant ? variant.overlay : null;
     }
 
     public static RenderPipeline producer(RenderPipeline base, PipelineShaderSource source) {
         var overlays = TerrainOverlayDraw.sources();
-        return overlays.isEmpty() ? base : get(base, overlays, true, source);
+        return overlays.isEmpty() ? base : lookup(new Overlay(base, overlays, true), source);
     }
 
-    private static RenderPipeline get(RenderPipeline base, List<Identifier> overlays, boolean translucent,
-                                      PipelineShaderSource source) {
-        var pipeline = CACHE.computeIfAbsent(new Overlay(base, overlays, translucent), key -> {
-            var copy = copy(base, overlays, translucent);
-            OVERLAYS.put(copy, key);
-            return copy;
-        });
+    private static RenderPipeline warm(Overlay key, PipelineShaderSource source) {
+        var pipeline = CACHE.warm(key);
         RenderPipelineCompiler.precompile(pipeline, source);
         return pipeline;
     }
 
-    private static RenderPipeline copy(RenderPipeline base, List<Identifier> overlays, boolean translucent) {
+    // A warmed variant is already compiled; precompile only finds it, or rebuilds it after a pipeline cache clear.
+    private static RenderPipeline lookup(Overlay key, PipelineShaderSource source) {
+        var pipeline = CACHE.get(key);
+        RenderPipelineCompiler.precompile(pipeline, source);
+        return pipeline;
+    }
+
+    private static RenderPipeline copy(Overlay key) {
+        var base = key.base();
         #if MC >= 26.3
         var colors=base.getColorTargetStates().toArray(ColorTargetState[]::new);
         #else
@@ -223,10 +358,10 @@ public final class TerrainOverlayPipelines {
                 ,base.pushConstantSize()
                 #endif
         );
-        var digest = sourceKey(overlays);
-        var path = digest + "/" + (translucent ? "translucent/" : "opaque/") + base.getLocation()
-                                                                                   .getNamespace() + "/" + base.getLocation()
-                                                                                                               .getPath();
+        var digest = sourceKey(key.sources());
+        var path = digest + "/" + (key.translucent() ? "translucent/" : "opaque/") + base.getLocation()
+                                                                                       .getNamespace() + "/" + base.getLocation()
+                                                                                                                   .getPath();
         var location = ResourceUtil.rl("pipeline/terrain_overlay/" + path);
         #if MC < 26.3
         // Sodium's native Vulkan hooks identify their pipeline contract by namespace.
@@ -235,11 +370,11 @@ public final class TerrainOverlayPipelines {
         var builder = RenderPipeline.builder(snippet).withLocation(location)
                                     .withVertexShader(ResourceUtil.rl("codegen/terrain_overlay/vertex/" + path))
                                     .withFragmentShader(ResourceUtil.rl("codegen/terrain_overlay/fragment/" + path));
-        for (var layout : layouts(overlays)) builder.withBindGroupLayout(layout);
+        for (var layout : layouts(key.sources())) builder.withBindGroupLayout(layout);
         #if MC >= 26.3
-        return new OverlayPipeline(builder.build(),GlPushConstantProgram.supports(base));
+        return new OverlayPipeline(builder.build(),key,GlPushConstantProgram.supports(base));
         #else
-        return builder.build();
+        return new OverlayPipeline(builder.build(), key);
         #endif
     }
 
@@ -276,16 +411,30 @@ public final class TerrainOverlayPipelines {
 
     #if MC >= 26.3
     private static final class OverlayPipeline extends RenderPipeline implements GlPipelineProgram {
+        private final Overlay overlay;
         private final boolean sodiumPushConstants;
-        private OverlayPipeline(RenderPipeline base,boolean sodiumPushConstants) {
+        private OverlayPipeline(RenderPipeline base,Overlay overlay,boolean sodiumPushConstants) {
             super(base.getLocation(),base.getShaders(),base.getShaderDefines(),base.getBindGroupLayouts(),
                     base.getColorTargetStates().toArray(ColorTargetState[]::new),base.getDepthStencilState(),base.getPolygonMode(),base.isCull(),
                     base.getVertexFormatBindings().toArray(VertexFormat[]::new),base.getPrimitiveTopology(),base.pushConstantSize(),base.getSortKey());
+            this.overlay=overlay;
             this.sodiumPushConstants=sodiumPushConstants;
         }
         @Override public boolean supportsGlPushConstants() {return sodiumPushConstants;}
         @Override public GlProgram createGlProgram(int handle) {
             return sodiumPushConstants?new GlPushConstantProgram(handle,getLocation().toString()):new GlProgram(handle,getLocation().toString());
+        }
+    }
+    #else
+    private static final class OverlayPipeline extends RenderPipeline {
+        private final Overlay overlay;
+
+        private OverlayPipeline(RenderPipeline base, Overlay overlay) {
+            super(base.getLocation(), base.getVertexShader(), base.getFragmentShader(), base.getShaderDefines(),
+                    base.getBindGroupLayouts(), base.getColorTargetStates(), base.getDepthStencilState(),
+                    base.getPolygonMode(), base.isCull(), base.getVertexFormatBindings(), base.getPrimitiveTopology(),
+                    base.getSortKey());
+            this.overlay = overlay;
         }
     }
     #endif
@@ -424,10 +573,16 @@ public final class TerrainOverlayPipelines {
     }
 
     public static void clear() {
-        CACHE.clear();
-        OVERLAYS.clear();
+        CACHE.delete(_ -> {
+        });
     }
 
     public record Overlay(RenderPipeline base, List<Identifier> sources, boolean translucent) {
+    }
+
+    /**
+     * A native chunk pipeline and whether its pass draws translucent terrain.
+     */
+    public record NativeBase(RenderPipeline pipeline, boolean translucent) {
     }
 }

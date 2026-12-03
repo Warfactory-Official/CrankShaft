@@ -5,82 +5,119 @@
 
 #extension GL_EXT_mesh_shader : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-
-layout(local_size_x = 1) in;
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 #include "meshlet:terrain/vk/section_data.glsl"
 #include "meshlet:terrain/vk/payload.glsl"
+#include "flywheel:internal/indirect/hiz_aabb.glsl"
 
-// DRAW pipeline, set 0. regionInput@0, sectionData@1, TerrainHiZUniforms@5 come from section_data.glsl.
+// One lane per present section, TASK_SECTIONS of a region's present sections (in section order) per workgroup: the
+// region + section HiZ cull of terrain_cull.comp and the camera-facing quad count in one stage, with no compaction pass
+// or GPU-written commands. The host pins a 32-wide subgroup, so the workgroup is one subgroup.
+layout(local_size_x = TASK_SECTIONS) in;
 
-// compactSections (set 0, b2): compactSections[slot*256 + i] = in-region section id (emit-half output).
-layout(set = 0, binding = 2, std430) readonly buffer CompactSections {
-    uint compactSections[];
+// bit0 = visible against the carried pyramid; phase 1 writes it, phase 2 draws only phase-1 rejects.
+layout(set = 0, binding = 2, std430) buffer SectionVis {
+    uint sectionVis[];
 };
 
-// Per-slot Sodium-arena DEVICE ADDRESS table (set 0, b3): one uint64 per slot = BDA of this region's live
-// CompactChunkVertex arena. The task resolves THIS region's address once and forwards it via the payload
-// (geoAddr); the mesh casts it to GeoRef.
+// Per-slot device address of the region's Sodium CompactChunkVertex arena; the mesh stage casts it to GeoRef.
 layout(set = 0, binding = 3, std430) readonly buffer GeoAddrTable {
     uint64_t geoAddrTable[];
 };
 
-// Section-wide chunk-load fade (set 0, b4), region-id-keyed; default 1.0 = settled.
+// Section-wide chunk-load fade, region-id-keyed; 1.0 = settled.
 layout(set = 0, binding = 4, std430) readonly buffer FadeVis {
     float fadeVis[];
 };
 
-void main() {
-    // EXT has no NV firstTask: one multidraw command slot per region selects the region via gl_DrawID, and
-    // vkCmdDrawMeshTasksIndirectEXT launched groupCountX = visibleCount task WGs, so the in-region index is
-    // gl_WorkGroupID.x. The mesh stage (which can't see this task's IDs) gets slot + geoAddr via the payload.
-    uint slot = uint(gl_DrawID);
-    uint localIndex = gl_WorkGroupID.x;
+layout(push_constant) uniform TaskPhase {
+    uint phase;
+};
 
-    uvec4 in4 = regionInput[slot];
-    uint regionId = in4.z;
-    if (regionId == 0xFFFFFFFFu) {
-        EmitMeshTasksEXT(0u, 1u, 1u);
-        return;
-    }
+layout(set = 0, binding = 7, std430) readonly buffer PresentMask {
+    uint presentMask[];
+};
 
-    uint sectionId = compactSections[slot * REGION_SIZE + localIndex];
-    SectionFields f = decodeSection(regionId, sectionId);
+// [workgroup] = slot << 3 | k: the k-th TASK_SECTIONS present sections of that slot's region.
+layout(set = 0, binding = 8, std430) readonly buffer TaskList {
+    uint taskList[];
+};
 
-    // Camera-direction backface cull: drop the section's facings whose outward normal points away from the
-    // camera (the 6 axis facings; UNASSIGNED always kept). camRel = section block origin - camera, the same
-    // camera-relative space the mesh stage projects in (sectionChunkOrigin*16 - cameraBlockPos - cameraPos).
-    vec3 camRel = vec3(sectionChunkOrigin(in4, sectionId) * 16 - cameraBlockPosAndPad.xyz) - cameraPosAndPad.xyz;
-    uint camMask = cameraVisibleFacingMask(camRel);
+layout(set = 0, binding = 11) uniform sampler2D hizPyramid;
 
-    // Per-facing arena partition. Sodium's CompactChunkVertex arena stores a section's geometry partitioned
-    // into up to 7 per-facing groups (each a distinct contiguous sub-range), NOT one flat run from baseVertex
-    // (CrankShaft terrain_cull.comp / Nvidium populateTasks). Precompute, per facing i, the
-    // running ARENA quad offset (over EVERY facing with geometry -- masked-out ones still consume arena space,
-    // mirroring runBaseVertex += vertexCount) and the running VISIBLE quad index (over DRAWN facings only --
-    // the index space `gii` lives in). The mesh shader maps a sequential gii back to its facing via these bins.
-    uint arenaQuad = 0u;    // cumulative arena quad offset (vertexCount/4 over all geometry-present facings j<i)
-    uint visibleQuad = 0u;  // cumulative visible quad index (vertexCount/4 over drawn facings j<i)
-    for (uint i = 0u; i < FACING_COUNT; i++) {
-        payload.facingArenaQuadStart[i] = arenaQuad;
-        payload.facingVisibleQuadStart[i] = visibleQuad;
-        uint quads = f.vertexCount[i] >> 2u; // 4 vertices per quad
-        arenaQuad += quads;                  // arena advances over masked-out facings too (zero-vertex adds 0)
-        if (facingDrawn(f, i, camMask)) {
-            visibleQuad += quads;            // visible index only counts drawn (camera-visible) facings
+const uint MASK_WORDS = REGION_SIZE / 32u;
+
+// mins/maxs camera-block-relative, unpadded.
+bool hizVisible(vec3 mins, vec3 maxs) {
+    return _flw_hizAabbVisible(mins - _FLW_HIZ_ADD_BLOCKS, maxs + _FLW_HIZ_ADD_BLOCKS, cameraPosAndPad.xyz,
+            viewProjection, vec2(cameraPosAndPad.w, float(cameraBlockPosAndPad.w)), hizPyramid);
+}
+
+// Bit index of the n-th set bit of x; n < bitCount(x).
+uint nthSetBit(uint x, uint n) {
+    uint bit = 0u;
+    for (uint width = 16u; width != 0u; width >>= 1u) {
+        uint low = uint(bitCount(x & ((1u << width) - 1u)));
+        if (n >= low) {
+            n -= low;
+            x >>= width;
+            bit += width;
         }
     }
-    uint quadCount = visibleQuad; // == sectionQuadCount(f, camMask): total drawn quads
+    return bit;
+}
 
-    payload.baseVertex = f.baseVertex;
-    payload.quadCount = quadCount;
-    payload.sectionId = sectionId;
-    payload.slot = slot; // the mesh stage reads regionInput[slot] for the origin (it can't recover slot itself)
-    payload.geoAddr = geoAddrTable[slot]; // resolve the arena BDA once here; the mesh casts it to GeoRef
-    // Section-wide chunk-load fade (region-id-keyed); the fragment mixes settled colour toward fog by this.
-    payload.chunkVisibility = fadeVis[regionId * REGION_SIZE + sectionId];
+void main() {
+    uint task = taskList[gl_WorkGroupID.x];
+    uint slot = task >> 3u;
+    uint t = gl_SubgroupInvocationID;
+    uvec4 in4 = regionInput[slot];
+    uint regionId = in4.z;
 
-    // Opaque: 2 invocations per quad (one triangle each), 32 invocations per mesh workgroup. Final uniform
-    // statement: EmitMeshTasksEXT launches ceil(quadCount*2/32) = ceil(quadCount/16) mesh workgroups.
-    EmitMeshTasksEXT((quadCount * 2u + 31u) / 32u, 1u, 1u);
+    // This lane's section: the region's (k * TASK_SECTIONS + t)-th present one; REGION_SIZE past the last.
+    uint rank = (task & 7u) * TASK_SECTIONS + t;
+    uint s = REGION_SIZE;
+    for (uint w = 0u; w < MASK_WORDS && s == REGION_SIZE; w++) {
+        uint word = presentMask[regionId * MASK_WORDS + w];
+        uint count = uint(bitCount(word));
+        if (rank < count) {
+            s = w * 32u + nthSetBit(word, rank);
+        } else {
+            rank -= count;
+        }
+    }
+
+    ivec3 regionBlock = unpackRegionChunkOrigin(in4) * 16 - cameraBlockPosAndPad.xyz;
+    bool regionVisible = hizVisible(vec3(regionBlock), vec3(regionBlock) + vec3(128.0, 64.0, 128.0));
+    bool phase1 = phase == 1u;
+    uint visIndex = (regionId << SECTION_ID_REGION_SHIFT) | s;
+
+    bool draw = false;
+    SectionFields f;
+    if (s < REGION_SIZE && regionVisible && (phase1 || (sectionVis[visIndex] & 1u) == 0u)) {
+        f = decodeSection(regionId, s);
+        uint vertices = f.vertexCount[0] | f.vertexCount[1] | f.vertexCount[2] | f.vertexCount[3]
+                | f.vertexCount[4] | f.vertexCount[5] | f.vertexCount[6];
+        vec3 sectionBlock = vec3(regionBlock + unpackSectionOffset(s) * 16);
+        draw = f.sliceMask != 0u && vertices != 0u && hizVisible(sectionBlock, sectionBlock + vec3(16.0));
+    }
+    if (phase1 && s < REGION_SIZE) {
+        sectionVis[visIndex] = draw ? 1u : 0u;
+    }
+
+    uint groups = 0u;
+    if (draw) {
+        vec3 camRel = vec3(sectionChunkOrigin(in4, s) * 16 - cameraBlockPosAndPad.xyz) - cameraPosAndPad.xyz;
+        // 2 invocations per quad, 32 per mesh workgroup.
+        groups = (sectionQuadCount(f, cameraVisibleFacingMask(camRel)) * 2u + 31u) / 32u;
+        payload.sections[t].sectionId = s;
+        payload.sections[t].chunkVisibility = fadeVis[regionId * REGION_SIZE + s];
+    }
+    payload.sections[t].groupEnd = subgroupInclusiveAdd(groups);
+    if (t == 0u) {
+        payload.slot = slot;
+        payload.geoAddr = geoAddrTable[slot];
+    }
+    EmitMeshTasksEXT(subgroupAdd(groups), 1u, 1u);
 }

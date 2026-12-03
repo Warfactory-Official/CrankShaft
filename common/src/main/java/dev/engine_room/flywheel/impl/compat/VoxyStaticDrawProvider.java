@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.compat;
 
-#if MC >= 26.3
-
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticMeshes;
 import dev.engine_room.flywheel.api.backend.RenderContext;
@@ -56,6 +54,8 @@ public final class VoxyStaticDrawProvider implements VoxyStaticVisuals.DrawProvi
                 true, true, context.level().dimensionType().cardinalLightType() == CardinalLighting.Type.NETHER))
             return;
         draw.mainRadius(LodCompat.vanillaRadius());
+        // Voxy's final blit writes every pixel its depth holds geometry at, the near pass's included.
+        draw.hostCoverage(pipeline.fb.getDepthTex().id, 14);
         for (var batch : batches) draw.nativeBatch(meshes, batch);
     }
 
@@ -65,5 +65,3 @@ public final class VoxyStaticDrawProvider implements VoxyStaticVisuals.DrawProvi
         draw = null;
     }
 }
-
-#endif

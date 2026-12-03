@@ -2,6 +2,7 @@ package dev.engine_room.flywheel.iris.compile;
 
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import dev.engine_room.flywheel.backend.compile.AsyncGlProgram;
+import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.far.FarGlState;
@@ -24,6 +25,7 @@ import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
 import io.github.douira.glsl_transformer.ast.node.expression.ReferenceExpression;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.opengl.ARBDrawBuffersBlend;
 import net.irisshaders.iris.gl.blending.BlendMode;
 import net.irisshaders.iris.gl.blending.BlendModeOverride;
 import net.irisshaders.iris.shaderpack.programs.ProgramSource;
@@ -120,9 +122,7 @@ public final class FarHostOit implements AutoCloseable {
                 """));
         var fragment = new Compilation();
         fragment.version(GlslVersion.V430);
-        fragment.appendComponent(new RawSource("host OIT composite",
-                GuestOitCodegen.compositeBody(
-                        new GuestShaders.OitSpec(null, properties.oit(false), buffers, false))));
+        GuestOitCodegen.composite(new GuestShaders.OitSpec(null, properties.oit(false), buffers, false)).accept(fragment);
         composite = AsyncGlProgram.graphics("iris/host_oit/" + label, vertex, fragment, _ -> {
         });
     }
@@ -172,8 +172,11 @@ public final class FarHostOit implements AutoCloseable {
      * Applies the pack's lower-left quadrant raster transform while retaining its native depth projection.
      */
     public Matrix4f rasterProjection(Matrix4fc projection) {
-        return packed() ? new Matrix4f().m00(0.5f).m11(0.5f).m30(-0.5f).m31(-0.5f).mul(projection)
-                : new Matrix4f(projection);
+        return packed() ? packedRaster(projection) : new Matrix4f(projection);
+    }
+
+    static Matrix4f packedRaster(Matrix4fc projection) {
+        return new Matrix4f().m00(0.5f).m11(0.5f).m30(-0.5f).m31(-0.5f).mul(projection);
     }
 
     public int passCount() {
@@ -225,8 +228,8 @@ public final class FarHostOit implements AutoCloseable {
         }
         var formats = new InternalTextureFormat[buffers.length];
         for (int slot = 0; slot < buffers.length; slot++)
-            formats[slot] = source.getParent().getPackDirectives()
-                                  .getRenderTargetDirectives().getRenderTargetSettings().get(buffers[slot])
+            formats[slot] = PackTargetSettings.of(source.getParent().getPackDirectives()
+                                  .getRenderTargetDirectives()).get(buffers[slot])
                                   .getInternalFormat();
         var properties = ContractProperties.nativeForwardOit(source.getName(),
                 ContractProperties.hostEffects(source.getVertexSource().orElseThrow(), "main"),
@@ -366,10 +369,11 @@ public final class FarHostOit implements AutoCloseable {
         var demoted = GuestShaders.demoteForOit(fragment);
         var parser = GuestShaders.versionedTransformer();
         parser.setTransformation((tree, root) -> {
+            GuestShaders.requireFarVersion(tree);
             root.rename("_flw_irisMain", "_flw_farHostPackMain");
             boolean pixelHits = retained && root.identifierIndex.has("_flw_farHitIndex");
             var library = new Compilation();
-            library.version(GuestShaders.glslVersion());
+            library.version(ShaderAssembly.glslVersion());
             library.appendComponent(new RawSource("host OIT fragment coordinate", "vec4 _flw_farHostFragCoord;"));
             library.appendComponent(new RawSource("host OIT view", """
                     uniform mat4 _flw_farHostModelView;
@@ -389,7 +393,7 @@ public final class FarHostOit implements AutoCloseable {
                     + "_flw_farHostFragCoord=" + (pixelHits ? "_flw_farFragCoord" : "gl_FragCoord") + ";\n}"));
             library.appendComponent(new RawSource("host OIT equations",
                     FlwPrograms.SOURCES.get(GuestOitCodegen.LIBRARY).source()));
-            var producer = parser.parseTranslationUnit(root, GuestShaders.versionPreamble()
+            var producer = parser.parseTranslationUnit(root, GuestShaders.PARSE_HEADER
                     + GuestOitCodegen.producer(new GuestShaders.OitSpec(OitPass.values()[producerPass],
                     properties.oit(false), buffers, false), demoted.outputs()));
             for (var reference : root.nodeIndex.getStream(ReferenceExpression.class).toList())
@@ -608,9 +612,10 @@ public final class FarHostOit implements AutoCloseable {
                             blend.dstAlpha());
                     GlStateManager._blendEquationSeparate(GL14C.GL_FUNC_ADD, GL14C.GL_FUNC_ADD);
                 } else {
-                    GL40C.glBlendFuncSeparatei(slot, blend.srcRgb(), blend.dstRgb(), blend.srcAlpha(),
+                    // The context is 3.3 core: GL 4.0 entry points without a same-named extension alias are absent.
+                    ARBDrawBuffersBlend.glBlendFuncSeparateiARB(slot, blend.srcRgb(), blend.dstRgb(), blend.srcAlpha(),
                             blend.dstAlpha());
-                    GL40C.glBlendEquationSeparatei(slot, GL14C.GL_FUNC_ADD, GL14C.GL_FUNC_ADD);
+                    ARBDrawBuffersBlend.glBlendEquationSeparateiARB(slot, GL14C.GL_FUNC_ADD, GL14C.GL_FUNC_ADD);
                 }
             }
         }

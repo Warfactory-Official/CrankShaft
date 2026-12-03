@@ -41,8 +41,11 @@ import dev.engine_room.flywheel.backend.gl.GlStateTracker;
 import dev.engine_room.flywheel.backend.gl.shader.GlProgram;
 import dev.engine_room.flywheel.backend.gl.buffer.GlBufferType;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureManager;
@@ -102,7 +105,8 @@ import static org.lwjgl.opengl.GL43.glMultiDrawElementsIndirect;
 
 /**
  * Far visuals on the GPU. Rows (an instance preceded by its part slot) live in 32-row pages per instancer key in one
- * object buffer; entries (one kept visual each) and their parts (its rows sharing one pose) in stable slots. Once a
+ * object buffer, an emptied page pooled for any key of its row stride and a key's batch released with its last row;
+ * entries (one kept visual each) and their parts (its rows sharing one pose) in stable slots. Once a
  * part's bounds are read back it is baked: its rows seen orthographically from the 6 faces of its box into an atlas
  * tile, which bricks that look alike share; a part past {@link #BRICK_BLOCKS} is split into bricks on a grid, each
  * its own box and slot. Each frame an entry pass picks every entry's level; mesh-level rows are culled into per-key
@@ -139,6 +143,8 @@ public final class FarStore {
     private static final int PART_LIVE = 1;
     private static final int PART_BAKED = 2;
     private static final int PART_OWNED_MAX_SHIFT = 2;
+    // Owner word of a pooled page; the cull pass reads it only for valid rows.
+    private static final int NO_OWNER = -1;
     private static final int UBO_FAR = 9;
     private static final int UBO_INSTANCE_DRAW = 11;
     private static final int UBO_EMBED_DRAW = 12;
@@ -214,9 +220,16 @@ public final class FarStore {
     // A light lookup table holding no section.
     private final FarBuffer noLight = new FarBuffer();
     private final Map<BatchKey, Batch> batchByKey = new HashMap<>();
-    private final List<Batch> batches = new ArrayList<>();
+    // By batch index; released slots are null until a new batch takes them.
+    private final List<@Nullable Batch> batches = new ArrayList<>();
+    private final IntArrayList freeBatchSlots = new IntArrayList();
     // Per page, as the cull pass reads them: batch index, valid bits, first instance uint, type id | stride << 16.
     private final IntArrayList pageWords = new IntArrayList();
+    // Pages without rows, by stride: any batch of that stride adopts one before appending a page.
+    private final Int2ObjectMap<IntArrayList> emptyPages = new Int2ObjectOpenHashMap<>();
+    // Emptied since the last prepare, which pools them: a row removed and added again in one frame keeps its page.
+    private final IntArrayList emptiedPages = new IntArrayList();
+    private final List<Batch> emptiedBatches = new ArrayList<>();
     private final Long2ObjectOpenHashMap<Entry> entryByPos = new Long2ObjectOpenHashMap<>();
     private final IntArrayList freeEntrySlots = new IntArrayList();
     private final IntArrayList freePartSlots = new IntArrayList();
@@ -232,6 +245,7 @@ public final class FarStore {
     private final List<Draw> drawList = new ArrayList<>();
     private final List<Run> runs = new ArrayList<>();
     private final Map<Material, Integer> translucentMaterials = new LinkedHashMap<>();
+    private int emissiveMaterials;
     private InstanceTypeIds.@Nullable Snapshot computeSnapshot;
     private ProgramGeneration required = ProgramGeneration.NONE;
     private @Nullable RenderPipeline impostorPipeline;
@@ -304,6 +318,13 @@ public final class FarStore {
     }
 
     /**
+     * Whether a live row has an {@link LayerClass#EMISSIVE} material: transparency resolves need their emission pass.
+     */
+    public boolean hasEmissiveLayers() {
+        return emissiveMaterials != 0;
+    }
+
+    /**
      * Layered source storage contract, all bindings borrowed until the caller restores its host scope.
      * The shared GLSL hit record is 112 bytes (seven std430 vec4/uvec4 slots), defined by layer_storage.glsl.
      */
@@ -317,6 +338,59 @@ public final class FarStore {
     public static final int LAYER_TRANSPARENCY_SHIFT = 8;
     public static final int LAYER_DEPTH_WRITE = 1 << 16;
     public static final int LAYER_COLOR_WRITE = 1 << 17;
+    /**
+     * {@link LayerClass#EMISSIVE}: the layer adds light behind those in front of it and occludes nothing.
+     */
+    public static final int LAYER_EMISSIVE = 1 << 18;
+    /**
+     * An emissive layer's light scales by its alpha ({@code LIGHTNING}, {@code ORDER_INDEPENDENT_ADDITIVE}).
+     */
+    public static final int LAYER_EMISSION_ALPHA = 1 << 19;
+
+    /**
+     * How a far material reaches the layered producers: not at all, as a source-over layer, or as light that the
+     * layers in front of it attenuate. Destination-alpha replacement has no meaning after a transparency resolve:
+     * {@code TRANSLUCENT_ALPHA_REPLACE} is a source-over layer.
+     */
+    public enum LayerClass {
+        NONE,
+        SOURCE_OVER,
+        EMISSIVE;
+
+        /**
+         * This class's bit in {@link LayerPart#classes()}.
+         */
+        public int bit() {
+            return this == NONE ? 0 : 1 << ordinal();
+        }
+    }
+
+    public static LayerClass layerClass(Material material) {
+        // TODO: Support authored depth comparisons and polygon offset on far layers.
+        if (material.depthTest() != DepthTest.LEQUAL || !material.writeMask().color() || material.polygonOffset())
+            return LayerClass.NONE;
+        return switch (material.transparency()) {
+            case TRANSLUCENT, ORDER_INDEPENDENT, TRANSLUCENT_ALPHA_REPLACE -> LayerClass.SOURCE_OVER;
+            case ADDITIVE, LIGHTNING, ORDER_INDEPENDENT_ADDITIVE -> LayerClass.EMISSIVE;
+            case OPAQUE, GLINT, CRUMBLING -> LayerClass.NONE;
+        };
+    }
+
+    /**
+     * A layered material's authored flags as records carry them: the {@code LAYER_*} bits.
+     */
+    public static int layerFlags(Material material) {
+        int flags = (material.backfaceCulling() ? LAYER_BACKFACE_CULL : 0)
+                | (material.polygonOffset() ? LAYER_POLYGON_OFFSET : 0)
+                | material.depthTest().ordinal() << LAYER_DEPTH_TEST_SHIFT
+                | material.transparency().ordinal() << LAYER_TRANSPARENCY_SHIFT
+                | (material.writeMask().depth() ? LAYER_DEPTH_WRITE : 0)
+                | (material.writeMask().color() ? LAYER_COLOR_WRITE : 0);
+        if (layerClass(material) == LayerClass.EMISSIVE) {
+            flags |= LAYER_EMISSIVE | (material.transparency() == Transparency.ADDITIVE ? 0 : LAYER_EMISSION_ALPHA);
+        }
+        return flags;
+    }
 
     public static LayerBindings layeredBindings() {
         return new LayerBindings(0, 3, 7, 12, 15, 10, 112);
@@ -324,11 +398,12 @@ public final class FarStore {
 
     /**
      * Published brick. IDs in a source window are one-based; surfaceCount bounds hits per pixel without truncation.
+     * {@code classes}: the {@link LayerClass#bit()}s of its part's layered materials.
      */
-    public record LayerPart(int partSlot, int surfaceCount, int ranks, int validMipMask,
+    public record LayerPart(int partSlot, int classes, int surfaceCount, int ranks, int validMipMask,
                             int x, int y, int width, int height) {
-        public LayerPart(int partSlot, int surfaceCount, int ranks, int validMipMask) {
-            this(partSlot, surfaceCount, ranks, validMipMask, 0, 0, 0, 0);
+        public LayerPart(int partSlot, int classes, int surfaceCount, int ranks, int validMipMask) {
+            this(partSlot, classes, surfaceCount, ranks, validMipMask, 0, 0, 0, 0);
         }
     }
 
@@ -366,8 +441,8 @@ public final class FarStore {
                 brick.boxMin[2] + brick.extent[2] / part.density);
         if (rect == null) return;
         var tile = brick.layerTile;
-        consumer.accept(new LayerPart(brick.slot, tile.sourceCount(), tile.ranks(), tile.validMips(),
-                rect.x, rect.y, rect.width, rect.height));
+        consumer.accept(new LayerPart(brick.slot, part.layerClasses, tile.sourceCount(), tile.ranks(),
+                tile.validMips(), rect.x, rect.y, rect.width, rect.height));
     }
 
     private record PixelRect(int x, int y, int width, int height) {
@@ -415,7 +490,8 @@ public final class FarStore {
     private static void visitLayeredPart(Brick brick, Consumer<LayerPart> consumer) {
         if (brick.layerTile != null && brick.baked) {
             var tile = brick.layerTile;
-            consumer.accept(new LayerPart(brick.slot, tile.sourceCount(), tile.ranks(), tile.validMips()));
+            consumer.accept(new LayerPart(brick.slot, brick.part.layerClasses, tile.sourceCount(), tile.ranks(),
+                    tile.validMips()));
         }
     }
 
@@ -713,18 +789,23 @@ public final class FarStore {
             for (int handle : part.rows) {
                 int page = handle >>> 5;
                 var batch = batches.get(pageWords.getInt(page * 4));
-                batch.liveRows--;
+                if (--batch.liveRows == 0) emptiedBatches.add(batch);
                 for (var material : batch.materials) {
                     if (!layered(material)) continue;
                     int references = translucentMaterials.get(material) - 1;
-                    if (references == 0) translucentMaterials.remove(material);
-                    else translucentMaterials.put(material, references);
+                    if (references != 0) translucentMaterials.put(material, references);
+                    else {
+                        translucentMaterials.remove(material);
+                        if (layerClass(material) == LayerClass.EMISSIVE) emissiveMaterials--;
+                    }
                 }
                 int valid = pageWords.getInt(page * 4 + 1);
                 if (valid == -1) {
-                    batches.get(pageWords.getInt(page * 4)).open.push(page);
+                    batch.open.push(page);
                 }
-                pageWords.set(page * 4 + 1, valid & ~(1 << (handle & 31)));
+                valid &= ~(1 << (handle & 31));
+                pageWords.set(page * 4 + 1, valid);
+                if (valid == 0) emptiedPages.add(page);
             }
             for (int batchIndex : part.batchIndices) batches.get(batchIndex).liveParts.remove(part);
             part.removed = true;
@@ -760,6 +841,8 @@ public final class FarStore {
         FarPrograms programs = FarPrograms.get();
         readback.poll();
         if (layers != null) layers.poll();
+        // Before the flush, which compacts released meshes and so moves the base vertices the draws record.
+        if (!emptiedPages.isEmpty() || !emptiedBatches.isEmpty()) releaseEmpty();
         meshPool.flush();
         if (drawsDirty) {
             rebuildDraws();
@@ -978,10 +1061,15 @@ public final class FarStore {
 
     public void delete() {
         for (Batch batch : batches) {
-            batch.meshes.forEach(MeshPool.PooledMesh::release);
+            if (batch != null) batch.meshes.forEach(MeshPool.PooledMesh::release);
         }
         batches.clear();
         batchByKey.clear();
+        emissiveMaterials = 0;
+        freeBatchSlots.clear();
+        emptyPages.clear();
+        emptiedPages.clear();
+        emptiedBatches.clear();
         translucentMaterials.clear();
         meshPool.delete();
         renderPassUniforms.delete();
@@ -1017,7 +1105,8 @@ public final class FarStore {
             Batch batch = batch(row.snapshot());
             batch.liveRows++;
             for (var material : batch.materials) {
-                if (layered(material)) translucentMaterials.merge(material, 1, Integer::sum);
+                if (layered(material) && translucentMaterials.merge(material, 1, Integer::sum) == 1
+                        && layerClass(material) == LayerClass.EMISSIVE) emissiveMaterials++;
             }
             meshSwitch = Math.max(meshSwitch, batch.meshSwitch);
             int handle = allocate(batch);
@@ -1042,8 +1131,9 @@ public final class FarStore {
                 entry.meshOnly);
         for (int batchIndex : batchIndices) {
             batches.get(batchIndex).liveParts.add(part);
-            for (var material : batches.get(batchIndex).materials) part.layered |= layered(material);
+            for (var material : batches.get(batchIndex).materials) part.layerClasses |= layerClass(material).bit();
         }
+        part.layered = part.layerClasses != 0;
         if (part.layered && layers == null) layers = new FarLayers();
         newParts.add(part);
 
@@ -1526,11 +1616,7 @@ public final class FarStore {
     }
 
     private static boolean layered(Material material) {
-        // TODO: Support authored depth comparisons/offsets and additive/lightning/alpha-replace far producers.
-        return (material.transparency() == Transparency.TRANSLUCENT
-                || material.transparency() == Transparency.ORDER_INDEPENDENT)
-                && material.depthTest() == DepthTest.LEQUAL && material.writeMask().color()
-                && !material.polygonOffset();
+        return layerClass(material) != LayerClass.NONE;
     }
 
     // Row boxes come from the same rest-pose GPU evaluation as brick selection. Retain neighbours whose real
@@ -1609,12 +1695,7 @@ public final class FarStore {
             metadata[i * 4 + 2] = draw.mesh.indexCount() / 3;
             metadata[i * 4 + 3] = draw.batch.model.meshes().get(draw.meshIndex).mesh().indexSequence()
                     == QuadIndexSequence.INSTANCE ? 1 : 0;
-            metadata[i * 4 + 1] = (draw.material.backfaceCulling() ? 1 : 0)
-                    | (draw.material.polygonOffset() ? 2 : 0)
-                    | draw.material.depthTest().ordinal() << 2
-                    | draw.material.transparency().ordinal() << 8
-                    | (draw.material.writeMask().depth() ? 1 << 16 : 0)
-                    | (draw.material.writeMask().color() ? 1 << 17 : 0);
+            metadata[i * 4 + 1] = layerFlags(draw.material);
         }
         bake.drawMeta.ensure(metadata.length * 4L);
         bake.drawMeta.write(0, metadata, metadata.length);
@@ -2182,6 +2263,7 @@ public final class FarStore {
         long ptr = MemoryUtil.nmemAlloc(size);
         try {
             for (Batch batch : batches) {
+                if (batch == null) continue;
                 long at = ptr + (long) batch.index * MODEL_BYTES;
                 MemoryUtil.memPutInt(at, 0);
                 MemoryUtil.memPutInt(at + 4, batch.baseInstance);
@@ -2200,6 +2282,7 @@ public final class FarStore {
     private void uploadModelBounds() {
         int[] words = new int[batches.size() * 8];
         for (Batch batch : batches) {
+            if (batch == null) continue;
             for (int a = 0; a < 3; a++) {
                 words[batch.index * 8 + a] = Float.floatToRawIntBits(batch.boxMin[a]);
                 words[batch.index * 8 + 4 + a] = Float.floatToRawIntBits(batch.boxMax[a]);
@@ -2213,6 +2296,7 @@ public final class FarStore {
         int base = 0;
         drawList.clear();
         for (Batch batch : batches) {
+            if (batch == null) continue;
             batch.baseInstance = base;
             base += batch.pages * PAGE_ROWS;
             for (int i = 0; i < batch.meshes.size(); i++) {
@@ -2240,7 +2324,7 @@ public final class FarStore {
         }
         int[] bases = new int[batches.size()];
         for (Batch batch : batches) {
-            bases[batch.index] = batch.baseInstance;
+            if (batch != null) bases[batch.index] = batch.baseInstance;
         }
         writeDraws(draws, new int[batches.size()], bases);
     }
@@ -2280,11 +2364,46 @@ public final class FarStore {
     private Batch batch(FarInstance snapshot) {
         return batchByKey.computeIfAbsent(new BatchKey(snapshot.type(), snapshot.model(), snapshot.bias(),
                 snapshot.fallbackState()), key -> {
-            Batch batch = new Batch(batches.size(), key, meshPool);
-            batches.add(batch);
+            Batch batch = new Batch(freeBatchSlots.isEmpty() ? batches.size() : freeBatchSlots.popInt(), key,
+                    meshPool);
+            if (batch.index == batches.size()) batches.add(batch);
+            else batches.set(batch.index, batch);
             drawsDirty = true;
             return batch;
         });
+    }
+
+    // The frame's emptied pages leave their batch for their stride's pool, then batches left without rows release
+    // their meshes, draws and model slot. A batch's last row removed empties all of its pages, pooled here.
+    private void releaseEmpty() {
+        var left = new ReferenceOpenHashSet<Batch>();
+        for (int i = 0; i < emptiedPages.size(); i++) {
+            int page = emptiedPages.getInt(i);
+            int owner = pageWords.getInt(page * 4);
+            // Refilled since, or pooled through an earlier entry of the same page.
+            if (owner == NO_OWNER || pageWords.getInt(page * 4 + 1) != 0) continue;
+            var batch = batches.get(owner);
+            pageWords.set(page * 4, NO_OWNER);
+            batch.pages--;
+            emptyPages.computeIfAbsent(batch.strideUints, _ -> new IntArrayList()).push(page);
+            left.add(batch);
+        }
+        emptiedPages.clear();
+        if (!left.isEmpty()) {
+            for (var batch : left) batch.open.removeIf((int page) -> pageWords.getInt(page * 4) == NO_OWNER);
+            pagesDirty = true;
+            drawsDirty = true;
+        }
+        for (var batch : emptiedBatches) {
+            // Refilled since, or released through an earlier entry.
+            if (batch.liveRows != 0 || batches.get(batch.index) != batch) continue;
+            batch.meshes.forEach(MeshPool.PooledMesh::release);
+            batchByKey.remove(batch.key);
+            batches.set(batch.index, null);
+            freeBatchSlots.push(batch.index);
+            drawsDirty = true;
+        }
+        emptiedBatches.clear();
     }
 
     private int objectUint(int handle) {
@@ -2304,14 +2423,23 @@ public final class FarStore {
             }
             batch.open.popInt();
         }
-        // TODO: return empty pages to a pool shared by batches of the same stride.
-        int page = pageWords.size() / 4;
-        pageWords.add(batch.index);
-        pageWords.add(1);
-        pageWords.add(objectUints + RECORD_UINTS);
-        pageWords.add(batch.typeId | batch.strideUints << 16);
-        objectUints += PAGE_ROWS * batch.strideUints;
-        objects.ensure((long) objectUints * 4);
+        var pooled = emptyPages.get(batch.strideUints);
+        int page;
+        if (pooled != null && !pooled.isEmpty()) {
+            // Its object range has this stride; types sharing a stride differ in the type word.
+            page = pooled.popInt();
+            pageWords.set(page * 4, batch.index);
+            pageWords.set(page * 4 + 1, 1);
+            pageWords.set(page * 4 + 3, batch.typeId | batch.strideUints << 16);
+        } else {
+            page = pageWords.size() / 4;
+            pageWords.add(batch.index);
+            pageWords.add(1);
+            pageWords.add(objectUints + RECORD_UINTS);
+            pageWords.add(batch.typeId | batch.strideUints << 16);
+            objectUints += PAGE_ROWS * batch.strideUints;
+            objects.ensure((long) objectUints * 4);
+        }
         batch.pages++;
         batch.open.push(page);
         pagesDirty = true;
@@ -2488,6 +2616,7 @@ public final class FarStore {
         private int unbaked = -1;
         private boolean removed;
         private boolean layered;
+        private int layerClasses;
         private final Vector3f pivot = new Vector3f();
         private final Vector3f axis = new Vector3f();
         private float radiansPerTick;
@@ -2610,6 +2739,7 @@ public final class FarStore {
     }
 
     private static final class Batch {
+        private final BatchKey key;
         private final Model model;
         private final BlockState fallbackState;
         private final int index;
@@ -2631,6 +2761,7 @@ public final class FarStore {
         private final Set<Part> liveParts = new LinkedHashSet<>();
 
         private Batch(int index, BatchKey key, MeshPool meshPool) {
+            this.key = key;
             model = key.model();
             fallbackState = key.fallbackState();
             this.index = index;

@@ -36,8 +36,7 @@ import net.irisshaders.iris.shaderpack.texture.TextureStage;
 import org.jspecify.annotations.Nullable;
 
 import java.util.*;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 /**
@@ -81,7 +80,6 @@ final class GuestTerrainShaders {
     static final String REGION_ID = #if MC >= 26.3 "iris_RegionID" #else "u_RegionID" #endif;
     static final String REGION_TIME = #if MC >= 26.3 "iris_CurrentTime" #else "u_CurrentTime" #endif;
     static final List<String> REGION_UNIFORMS = List.of(REGION_OFFSET, REGION_ID, REGION_TIME);
-    private static final Pattern VERSION_LINE = Pattern.compile("#version\\s+(\\d+)[^\\n]*\\n");
     static final String REGION_TIME_BLOCK = """
             layout(std430, binding = %d) restrict readonly buffer _flw_RegionTimeBuf {
                 int _flw_regionTime[];
@@ -91,6 +89,8 @@ final class GuestTerrainShaders {
     // Globals -> iris_Globals, so declaring "Globals" here would never be bound. Declared only when the patched
     // stage did not already declare it, since two declarations of one block fail to link.
     private static final String IRIS_GLOBALS = "iris_Globals";
+    private static final SourceComponent ALBEDO_PROTOTYPE = new ShaderAssembly.RawSource("terrain overlay prototype",
+            "vec4 _flw_terrainAlbedo(vec4 color);\n");
     private static final String PROLOGUE_HEAD = """
             uniform ivec3 _flw_sodiumCameraInt;
             uniform vec3 _flw_sodiumCameraFrac;
@@ -158,14 +158,13 @@ final class GuestTerrainShaders {
 
         GuestShaders.OitFragment fragment = GuestShaders.demoteForOit(shift(patched.get(PatchShaderType.FRAGMENT)));
         String geometry = shift(patched.get(PatchShaderType.GEOMETRY));
-        String library = "in float _flw_oitViewZ;\n" + FlwPrograms.SOURCES.get(GuestOitCodegen.LIBRARY)
-                                                                          .source() + '\n'
-                + GuestOitCodegen.producer(spec, remapOutputs(source.getName(), sourceTargets,
-                spec.drawBuffers(), fragment.outputs()));
+        Consumer<Compilation> library = GuestOitCodegen.producerLibrary(spec, remapOutputs(source.getName(),
+                sourceTargets, spec.drawBuffers(), fragment.outputs()));
         Fusion fusion = fuse(source, geometry, fragment.source(), "_flw_irisMain", overlays, true, library);
         return new Stages(vertexWithPrologue(vertex, demoted, true, fusion != null, geometry != null),
-                fusion == null ? geometry : fusion.geometry(),
-                fusion == null ? GuestShaders.withLibrary(fragment.source(), library, null) : fusion.fragment());
+                packStage(source, fusion == null ? geometry : fusion.geometry()), fusion == null
+                ? GuestShaders.stage(ShaderAssembly.NO_EXTRA, List.of(), source.getName(), fragment.source(), library)
+                : fusion.fragment());
     }
 
     static Map<Integer, String> remapOutputs(String program, int[] sourceTargets, int[] sharedTargets,
@@ -221,9 +220,15 @@ final class GuestTerrainShaders {
         lastDemoted = null;
         String geometry = shift(patched.get(PatchShaderType.GEOMETRY));
         String fragment = shift(patched.get(PatchShaderType.FRAGMENT));
-        Fusion fusion = fuse(source, geometry, fragment, "main", overlays, translucent, "");
+        Fusion fusion = fuse(source, geometry, fragment, "main", overlays, translucent, ShaderAssembly.NO_EXTRA);
         return new Stages(vertexWithPrologue(vertex, demoted, false, fusion != null, geometry != null),
-                fusion == null ? geometry : fusion.geometry(), fusion == null ? fragment : fusion.fragment());
+                packStage(source, fusion == null ? geometry : fusion.geometry()),
+                fusion == null ? packStage(source, fragment) : fusion.fragment());
+    }
+
+    private static @Nullable String packStage(ProgramSource source, @Nullable String stage) {
+        return stage == null ? null : GuestShaders.stage(ShaderAssembly.NO_EXTRA, List.of(), source.getName(), stage,
+                null);
     }
 
     /**
@@ -231,7 +236,7 @@ final class GuestTerrainShaders {
      * consume them. {@code library} follows the fused fragment; {@code null} = program left unfused.
      */
     static @Nullable Fusion fuse(ProgramSource source, @Nullable String geometry, String fragment, String entry,
-                                 List<Identifier> overlays, boolean translucent, String library) {
+                                 List<Identifier> overlays, boolean translucent, Consumer<Compilation> library) {
         if (overlays.isEmpty()) return null;
         if (geometry != null) {
             geometry = GEOMETRY_TRANSFORMER.transform(geometry);
@@ -246,9 +251,8 @@ final class GuestTerrainShaders {
             skipOverlays(source, "no albedo sample");
             return null;
         }
-        Compilation ctx = new Compilation();
-        ShaderAssembly.appendComponents(ctx, TerrainOverlayPipelines.prelude(overlays, "0.0"));
-        ctx.appendComponent(new ShaderAssembly.RawSource("terrain overlay albedo", """
+        List<SourceComponent> overlay = new ArrayList<>(TerrainOverlayPipelines.prelude(overlays, "0.0"));
+        overlay.add(new ShaderAssembly.RawSource("terrain overlay albedo", """
                 vec4 _flw_terrainAlbedo(vec4 color) {
                     return %s(color);
                 }
@@ -257,8 +261,9 @@ final class GuestTerrainShaders {
                     _flw_terrainBase();
                 }
                 """.formatted(translucent ? "_flw_terrainShade" : "_flw_terrainShadeOpaque", entry)));
-        return new Fusion(geometry, GuestShaders.withLibrary(wrapped, ctx.assembledSource() + library,
-                "vec4 _flw_terrainAlbedo(vec4 color);\n"));
+        Consumer<Compilation> components = ctx -> ShaderAssembly.appendComponents(ctx, overlay);
+        return new Fusion(geometry, GuestShaders.stage(ShaderAssembly.NO_EXTRA, List.of(ALBEDO_PROTOTYPE),
+                source.getName(), wrapped, components.andThen(library)));
     }
 
     private static void wrapAlbedo(TranslationUnit tree, Root root) {
@@ -312,10 +317,6 @@ final class GuestTerrainShaders {
 
     private static String vertexWithPrologue(String vertex, List<String> demoted, boolean oit, boolean overlay,
                                              boolean geometry) {
-        Matcher version = VERSION_LINE.matcher(vertex);
-        if (!version.find()) {
-            throw new IllegalStateException("Patched terrain vertex stage without #version");
-        }
         StringBuilder main = new StringBuilder(overlay ? "void _flw_terrainVertexBase() {\n" : "void main() {\n");
         main.append("""
                     uvec4 _flw_region = _flw_regionInput[gl_BaseInstanceARB];
@@ -335,11 +336,8 @@ final class GuestTerrainShaders {
             main.append("    _flw_oitViewZ = -gl_Position.w;\n");
         }
         main.append("}\n");
-        String body = vertex.substring(version.end());
         List<SourceComponent> parts = new ArrayList<>();
-        parts.add(FlwPrograms.SOURCES.get(ResourceUtil.rl("internal/terrain_region_input.glsl")));
-        parts.add(new ShaderAssembly.RawSource("pack terrain vertex", body));
-        if (!body.contains(IRIS_GLOBALS)) parts.add(new ShaderAssembly.RawSource("terrain globals", GLOBALS_BLOCK));
+        if (!vertex.contains(IRIS_GLOBALS)) parts.add(new ShaderAssembly.RawSource("terrain globals", GLOBALS_BLOCK));
         parts.add(new ShaderAssembly.RawSource("terrain region bridge", PROLOGUE_HEAD));
         if (demoted.contains(REGION_TIME)) {
             parts.add(new ShaderAssembly.RawSource("terrain region clock", REGION_TIME_BLOCK));
@@ -350,7 +348,7 @@ final class GuestTerrainShaders {
         }
         parts.add(new ShaderAssembly.RawSource("terrain entry", main.toString()));
         if (overlay) parts.addAll(TerrainOverlayPipelines.vertexTail());
-        return ShaderAssembly.assemble(ctx -> {
+        return GuestShaders.stage(ctx -> {
             ctx.requireExtension("GL_ARB_shader_draw_parameters");
             if (!overlay) return;
             ctx.define("_FLW_TERRAIN_BASE_POSITION");
@@ -358,7 +356,8 @@ final class GuestTerrainShaders {
                 ctx.define("_flw_terrainPosition", "_flw_terrainVertexPosition");
                 ctx.define("_flw_terrainReceiver", "_flw_terrainVertexReceiver");
             }
-        }, parts);
+        }, List.of(FlwPrograms.SOURCES.get(ResourceUtil.rl("internal/terrain_region_input.glsl"))),
+                "pack terrain vertex", vertex, ctx -> ShaderAssembly.appendComponents(ctx, parts));
     }
 
     #if MC >= 26.3

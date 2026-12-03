@@ -76,8 +76,8 @@ public final class ContractProperties {
                 GL11C.GL_ONE,
                 GL11C.GL_ONE_MINUS_SRC_ALPHA) : ((BlendModeOverrideAccessor) override).flywheel$blendMode();
         for (int slot = 0; slot < buffers.length; slot++) {
-            formats[slot] = source.getParent().getPackDirectives().getRenderTargetDirectives()
-                                  .getRenderTargetSettings().get(buffers[slot]).getInternalFormat();
+            formats[slot] = PackTargetSettings.of(source.getParent().getPackDirectives().getRenderTargetDirectives())
+                                  .get(buffers[slot]).getInternalFormat();
             blends[slot] = global;
             for (var buffer : source.getDirectives().getBufferBlendOverrides())
                 if (buffer.index() == buffers[slot]) blends[slot] = buffer.blendMode();
@@ -172,9 +172,9 @@ public final class ContractProperties {
         if (source.isBlank()) return source;
         var parser = GuestShaders.versionedTransformer();
         var tree = parser.parseSeparateTranslationUnit(source.stripLeading().startsWith("#version")
-                ? source : GuestShaders.versionPreamble() + source);
+                ? source : GuestShaders.PARSE_HEADER + source);
         var root = tree.getRoot();
-        var reachable = FarVoxyNormals.reachable(root, entry);
+        var reachable = GlslScopes.reachable(root, entry);
         StringBuilder result = new StringBuilder();
         reachable.forEach(function -> result.append(ASTPrinter.printSimple(function)).append('\n'));
         var references = root.nodeIndex.getStream(ReferenceExpression.class)

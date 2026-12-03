@@ -1,5 +1,6 @@
 package dev.engine_room.flywheel.iris.compile.patches;
 
+import dev.engine_room.flywheel.iris.compile.GlslScopes;
 import dev.engine_room.flywheel.iris.compile.GuestShaders;
 import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
 import io.github.douira.glsl_transformer.ast.node.Version;
@@ -299,6 +300,91 @@ final class SeusDeferredPatch {
         block.add(last + 1, exit);
         truncate(trace, exit, false);
         rear(root, parser, new Body(branch, "", true), buffers, false);
+        marchBehind(tree, root, parser);
+    }
+
+    /**
+     * A rear surface's screen-space reflection march (the loop projecting its ray back to read {@code GetDepth}, its
+     * hit a flag set {@code true}) meets the captured surfaces behind that surface as well as the opaque scene. A hit
+     * on a captured surface has no lit colour yet: the flag stays false and the trace after the march runs instead.
+     */
+    private static void marchBehind(TranslationUnit tree, Root root, ASTParser parser) {
+        // The rear trace's own call graph: the pack's main, still attached, may hold the same march.
+        var traced = GlslScopes.reachable(root, "_flw_rearTrace");
+        var hits = root.nodeIndex.getStream(AssignmentExpression.class).filter(assignment -> {
+            var loop = assignment.getAncestor(ForLoopStatement.class);
+            return loop != null && traced.contains(assignment.getAncestor(FunctionDefinition.class))
+                    && ASTPrinter.printSimple(assignment.getRight()).strip().equals("true")
+                    && !calls(loop, root, "GetDepth").isEmpty() && !calls(loop, root, "ProjectBack").isEmpty();
+        }).toList();
+        if (hits.size() > 1) throw unsupported("SEUS screen-space reflection march x" + hits.size());
+        tree.parseAndInjectNodes(parser, ASTInjectionPoint.BEFORE_FUNCTIONS, "float flw_rearTraceDepth;",
+                "bool flw_rearMarchOpaque;", "float _flw_rearMarchDepth(vec2 coord);");
+        // A pack option.
+        if (hits.isEmpty()) return;
+        var hit = hits.getFirst();
+        for (var depth : calls(hit.getAncestor(ForLoopStatement.class), root, "GetDepth"))
+            depth.getFunctionName().setName("_flw_rearMarchDepth");
+        hit.getRight().replaceByAndDelete(parser.parseExpression(root, "flw_rearMarchOpaque"));
+    }
+
+    /**
+     * Whether the stage's packed-HDR branch filters the trace itself: a loop reading colortex7 at its neighbours.
+     */
+    static boolean filtersTrace(Root root, CompoundStatement hdr) {
+        return !taps(root, hdr).isEmpty();
+    }
+
+    private static List<FunctionCallExpression> taps(Root root, Statement scope) {
+        return samplerReads(scope, root, "colortex7").stream()
+                                                     .filter(read -> read.getAncestor(ForLoopStatement.class) != null
+                                                             && read.getAncestor(ForLoopStatement.class).hasAncestor(scope))
+                                                     .toList();
+    }
+
+    /**
+     * {@code vec4 _flw_rearFilter(uint flw_farNode, ivec2 texel, vec2 texcoord, float flw_farBack)}: the stage's
+     * packed-HDR branch for one traced rear surface, up to the filtered reflection it writes to colortex7. Its taps read
+     * {@code _flw_rearTapValue}/{@code _flw_rearTapNormals} at neighbouring rear surfaces; its own sample is its trace.
+     */
+    static void filter(TranslationUnit tree, Root root, ASTParser parser, CompoundStatement hdr, int[] buffers) {
+        rearDecodes(tree, root, parser, hdr);
+        tree.parseAndInjectNodes(parser, ASTInjectionPoint.END, "vec4 _flw_rearTapValue(vec2 coord);",
+                "vec3 _flw_rearTapNormals(vec2 coord);");
+        tree.parseAndInjectNode(parser, ASTInjectionPoint.END,
+                "vec4 _flw_rearFilter(uint flw_farNode, ivec2 texel, vec2 texcoord, float flw_farBack) {}");
+        var filter = (FunctionDefinition) tree.getChildren().getLast();
+        var statements = filter.getBody().getStatements();
+        statements.addAll(registers(root, parser, "vec4(0.0)"));
+        statements.add(parser.parseStatement(root, "flw_reg7 = vec4(unpackHalf2x16(flw_nodes[flw_farNode + "
+                + SeusRearReflection.SLOT + "].x), unpackHalf2x16(flw_nodes[flw_farNode + " + SeusRearReflection.SLOT
+                + "].y));"));
+        var branch = (CompoundStatement) hdr.cloneInto(root);
+        statements.add(branch);
+        var loops = new LinkedHashSet<ForLoopStatement>();
+        for (var tap : taps(root, branch)) {
+            loops.add(tap.getAncestor(ForLoopStatement.class));
+            tap.replaceByAndDelete(parser.parseExpression(root, "_flw_rearTapValue(("
+                    + ASTPrinter.printSimple(tap.getParameters().get(1)) + ") - HalfScreen)"));
+        }
+        for (var loop : loops)
+            for (var normals : calls(loop, root, "GetNormals"))
+                normals.replaceByAndDelete(parser.parseExpression(root,
+                        "_flw_rearTapNormals(" + ASTPrinter.printSimple(normals.getParameters().getFirst()) + ')'));
+        var output = reflectionOutput(root, branch, buffers);
+        if (output.getParent() != branch) throw unsupported("SEUS reflection filter output is conditional");
+        var exit = parser.parseStatement(root, "return "
+                + ASTPrinter.printSimple(((AssignmentExpression) output.getExpression()).getRight()) + ';');
+        branch.getStatements().add(branch.getStatements().indexOf(output), exit);
+        truncate(filter, exit, false);
+        rear(root, parser, new Body(branch, "", true), buffers, false);
+    }
+
+    /**
+     * A record's colortex2 words, the transparent attributes the pack decodes normals from.
+     */
+    static String attributes(String node) {
+        return ATTRIBUTES.replace("flw_farNode", node);
     }
 
     /**

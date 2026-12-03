@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.mixin;
 
-#if MC >= 26.3
-
 import dev.engine_room.flywheel.impl.far.VoxyStaticSyncPayload;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
 import it.unimi.dsi.fastutil.longs.Long2LongMaps;
@@ -63,5 +61,3 @@ abstract class VoxyStaticSyncResultsMixin implements VoxyStaticSyncPayload {
         return revisions;
     }
 }
-
-#endif

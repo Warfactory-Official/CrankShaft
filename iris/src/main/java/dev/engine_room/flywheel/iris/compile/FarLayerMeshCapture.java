@@ -95,10 +95,17 @@ final class FarLayerMeshCapture implements AutoCloseable {
         return ready[0];
     }
 
-    void draw(FarStore store, FarLayerView view, FarLayerCapture capture, Consumer<FarLayerCapture.Window> shade) {
+    /**
+     * {@code classes}: the {@link FarStore.LayerClass#bit()}s of the batches captured.
+     */
+    void draw(FarStore store, FarLayerView view, FarLayerCapture capture, int classes,
+              Consumer<FarLayerCapture.Window> shade) {
         if (!drawReady()) return;
         try (var _ = FarGlState.capture()) {
-            store.forEachTranslucentMesh(view, batch -> drawBatch(store, view, batch, capture, shade));
+            store.forEachTranslucentMesh(view, batch -> {
+                if ((FarStore.layerClass(batch.material()).bit() & classes) != 0)
+                    drawBatch(store, view, batch, capture, shade);
+            });
         }
     }
 
@@ -136,13 +143,7 @@ final class FarLayerMeshCapture implements AutoCloseable {
                         program.setUInt("_flw_farIrisFirstPrimitive", 0);
                         program.setUInt("_flw_farIrisPrimitiveCount", primitives);
                         program.setUInt("_flw_farIrisMeshPrimitiveCount", primitives);
-                        int flags = (batch.material().backfaceCulling() ? 1 : 0)
-                                | (batch.material().polygonOffset() ? 1 << 1 : 0)
-                                | batch.material().depthTest().ordinal() << 2
-                                | batch.material().transparency().ordinal() << 8
-                                | (batch.material().writeMask().depth() ? 1 << 16 : 0)
-                                | (batch.material().writeMask().color() ? 1 << 17 : 0);
-                        program.setUInt("_flw_farIrisFlags", flags);
+                        program.setUInt("_flw_farIrisFlags", FarStore.layerFlags(batch.material()));
                         material(program, batch.material());
                         GlStateManager._glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, command);
                         GL43C.glMultiDrawElementsIndirect(GL11C.GL_TRIANGLES, GL11C.GL_UNSIGNED_INT, 0L, 1, 48);
@@ -199,14 +200,14 @@ final class FarLayerMeshCapture implements AutoCloseable {
                 uniform uint _flw_farIrisFlags;
                 uniform vec3 _flw_farLayerCamera;
                 void _flw_farCaptureIris(vec4 albedo,vec3 normal,vec4 tangent,vec2 light,float diffuse,
-                        float unlit,uvec4 material,vec3 world) {
+                        float unlit,uvec4 material,vec3 world,uvec2 uvJacobian) {
                     uint index=atomicAdd(_flw_farHitHeader.x,1u);
                     uint pixel=uint(gl_FragCoord.x)+uint(gl_FragCoord.y)*_flw_farIrisWidth;
                     _flw_farHits[index]=_FlwFarHit(albedo,vec4(normal,diffuse),vec4(light,unlit,1.0),material,
                             vec4(world-_flw_farLayerCamera,gl_FragCoord.z),
                             uvec4(_flw_farIrisSourcePrimitive+uint(gl_PrimitiveID)%_flw_farIrisMeshPrimitiveCount+1u,
                                     _flw_farIrisPart,
-                                    _flw_farIrisFlags,pixel),tangent);
+                                    _flw_farIrisFlags,pixel),tangent,uvJacobian);
                 }
                 """));
         return new AsyncGlProgram[]{AsyncGlProgram.graphics("iris/far_mesh_capture", vertex, fragment,

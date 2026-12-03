@@ -45,10 +45,6 @@ import java.util.OptionalDouble;
 import static dev.engine_room.flywheel.backend.vk.VkCmd.*;
 
 abstract class VkInsertOitChain extends VkOitChain {
-    #if MC >= 26.3
-    // Resolve layer composite inputs; no Fabulous layer feeds them.
-    private static final int[] LAYER_BINDINGS = {29, 30, 32, 33, 34, 35, 36, 37};
-    #endif
     final OitInsertMode mode;
 
     @Nullable
@@ -76,7 +72,10 @@ abstract class VkInsertOitChain extends VkOitChain {
         return 0;
     }
 
-    void render(VkOitRenderer.ChainInputs in, boolean fused) {
+    /**
+     * {@code instanceAdditive}: engine {@code ORDER_INDEPENDENT_ADDITIVE} draws, read after every insert.
+     */
+    void render(VkOitRenderer.ChainInputs in, boolean instanceAdditive, boolean fused) {
         #if MC < 26.3
         FabulousCaptures fabulous = in.replay().fabulous();
         int layerMask = fabulous != null ? fabulous.layerMask(!OitConfig.exactFabulous()) : 0;
@@ -91,7 +90,7 @@ abstract class VkInsertOitChain extends VkOitChain {
         } catch (BackendUnavailableException failure) {
             throw new ProgramAvailability.Failure(ProgramAvailability.insert(mode), failure);
         }
-        producers(in, mlab, fused);
+        boolean emission = producers(in, mlab, instanceAdditive, fused);
         framebuffer.prepareNearestDepth();
         RenderPassDescriptor resolveDescriptor = RenderPassOps.builder(() -> "flywheel:vk/oit/resolve")
                                                               .withColorAttachment(in.colorView())
@@ -103,8 +102,9 @@ abstract class VkInsertOitChain extends VkOitChain {
                                                                       new RenderPass.RenderArea(0, 0, in.width(),
                                                                               in.height()))
                                                               .build();
-        resolve(in, resolveDescriptor);
-        nearestDepth(in.encoder(), in.compositeDescriptor(), in.frame(), in.width(), in.height());
+        resolve(in, resolveDescriptor, emission);
+        nearestDepth(in.encoder(), in.compositeDescriptor(), in.frame(), in.width(), in.height(),
+                VkContext.colorFormat(in.colorView()));
     }
 
     private VkMlabBuffers ensureStorage(int width, int height, int layerMask) {
@@ -131,10 +131,21 @@ abstract class VkInsertOitChain extends VkOitChain {
         return buffers();
     }
 
-    private void producers(VkOitRenderer.ChainInputs in, VkMlabBuffers mlab, boolean fused) {
+    /**
+     * Returns whether the emission target holds additive emission.
+     */
+    private boolean producers(VkOitRenderer.ChainInputs in, VkMlabBuffers mlab, boolean instanceAdditive,
+                              boolean fused) {
         int width = in.width();
         int height = in.height();
         long pixels = (long) width * height;
+        NativeOitReplay nativeReplay = in.nativeReplay();
+        boolean graph = fused && nativeReplay != null;
+        if (graph) {
+            // Every fused insert graph ends in its emission subpass.
+            framebuffer.prepareSize();
+            framebuffer.prepareEmission();
+        }
 
         VkCommandBuffer cmd = VkContext.beginCommands();
         VkContext.pushLabel(cmd, "flywheel:vk/oit/" + mode);
@@ -152,9 +163,8 @@ abstract class VkInsertOitChain extends VkOitChain {
                 VK10.VK_ACCESS_TRANSFER_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT);
         VkContext.popLabel(cmd);
 
-        NativeOitReplay nativeReplay = in.nativeReplay();
-        if (fused && nativeReplay != null) {
-            nativeProducers(in, nativeReplay, mlab);
+        if (graph) {
+            nativeProducers(in, nativeReplay, mlab, instanceAdditive);
         } else {
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 VkRenderingInfo rendering = VkRenderingInfo.calloc(stack).sType$Default();
@@ -202,7 +212,7 @@ abstract class VkInsertOitChain extends VkOitChain {
                                                        .withDepthAttachment(in.depthView(), OptionalDouble.empty())
                                                        .withRenderArea(new RenderPass.RenderArea(0, 0, width, height))
                                                        .build(),
-                        mode, mlab, in.nativeFrame());
+                        mode, false, mlab, in.nativeFrame());
             }
         }
         VkContext.pushLabel(cmd, "flywheel:vk/oit/mlab/publish");
@@ -214,22 +224,62 @@ abstract class VkInsertOitChain extends VkOitChain {
         VkContext.popLabel(cmd);
         VkContext.popLabel(cmd);
         VkContext.submitCommands(cmd);
+        boolean emission = instanceAdditive || nativeReplay != null && nativeReplay.hasAdditive();
+        if (emission && !graph) emission(in, mlab, instanceAdditive);
+        return emission;
     }
 
-    private void nativeProducers(VkOitRenderer.ChainInputs in, NativeOitReplay replay, VkMlabBuffers storage) {
+    /**
+     * Fused insert graph; its emission subpass reads the storage its inserts wrote.
+     */
+    private void nativeProducers(VkOitRenderer.ChainInputs in, NativeOitReplay replay, VkMlabBuffers storage,
+                                 boolean instanceAdditive) {
         #if MC >= 26.3
         var targets = replay.vulkanTargets(framebuffer, true);
         VkNativeOitPass.get(VkNativeOitPass.spec(targets, true)).record(targets, replay.vulkanBackendFactory(), true,
                 in.width(), in.height(), in.far(), owner -> {
-                    if (in.hasInstanceOit() && owner.phase() == VkNativeOitPass.Phase.INSERT_MAIN) {
+                    var phase = owner.phase();
+                    if (phase == VkNativeOitPass.Phase.INSERT_MAIN && in.hasInstanceOit()) {
                         bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
                         m.drawMlabProducerGeometry(mode, owner.commandBuffer(), in.frame(), storage);
+                    } else if (phase == VkNativeOitPass.Phase.INSERT_EMISSION && instanceAdditive) {
+                        bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
+                        m.drawMlabEmissionGeometry(mode, owner.commandBuffer(), in.frame(), storage);
                     }
-                    replay.replayVulkanCategory(owner, mode, storage, framebuffer, in.nativeFrame());
+                    // Native additive selections happened in the insert subpasses.
+                    if (phase != VkNativeOitPass.Phase.INSERT_EMISSION || replay.hasAdditive()) {
+                        replay.replayVulkanCategory(owner, mode, storage, framebuffer, in.nativeFrame());
+                    }
                 });
         #else
         throw new UnsupportedOperationException("Native OIT categories require Minecraft 26.3");
         #endif
+    }
+
+    /**
+     * Separate route: the engine's emission pass clears the target, then native additive draws replay in their own.
+     */
+    private void emission(VkOitRenderer.ChainInputs in, VkMlabBuffers mlab, boolean instanceAdditive) {
+        framebuffer.prepareSize();
+        framebuffer.prepareEmission();
+        RenderPassDescriptor descriptor = framebuffer.emissionDescriptor(in.depthView());
+        FlwPassBarrier.expectFramebufferSample();
+        try (RenderPass pass = in.encoder().createRenderPass(descriptor)) {
+            VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
+            setViewportScissor(cmd, in.width(), in.height());
+            VkContext.pushLabel(cmd, "flywheel:vk/oit/mlab/emission");
+            if (instanceAdditive) {
+                bindInstances(cmd, in.vertexVk(), in.indexVk());
+                m.drawMlabEmissionGeometry(mode, cmd, in.frame(), mlab #if MC < 26.3 , () -> writeLayers(in) #endif);
+            }
+            VkContext.popLabel(cmd);
+        } finally {
+            FlwPassBarrier.clear();
+        }
+        NativeOitReplay nativeReplay = in.nativeReplay();
+        if (nativeReplay != null && nativeReplay.hasAdditive()) {
+            nativeReplay.replayInsert(descriptor, mode, true, mlab, in.nativeFrame());
+        }
     }
 
     private void insertChunks(VkCommandBuffer cmd, VkOitRenderer.OitFrame frame, ChunkSectionsToRender chunks,
@@ -342,39 +392,48 @@ abstract class VkInsertOitChain extends VkOitChain {
     }
     #endif
 
-    private void resolve(VkOitRenderer.ChainInputs in, RenderPassDescriptor descriptor) {
+    #if MC < 26.3
+    private void writeLayers(VkOitRenderer.ChainInputs in) {
+        VkOitRenderer.OitFrame frame = in.frame();
+        long placeholder = frame.lightmapView();
+        FabulousCaptures fab = in.replay().fabulous();
+        boolean clouds = fab != null && fab.hasClouds();
+        boolean item = fab != null && fab.hasItemLayer();
+        boolean particle = fab != null && fab.hasParticleLayer();
+        m.writer.sampler(29, clouds ? VkContext.imageView(framebuffer.cloudsColorView()) : placeholder,
+                frame.oitSampler());
+        m.writer.sampler(30, clouds ? VkContext.imageView(framebuffer.cloudsDepthView()) : placeholder,
+                frame.oitSampler());
+        m.writer.sampler(32, item ? VkContext.imageView(fab.itemLayerColor) : placeholder, frame.oitSampler());
+        m.writer.sampler(33, item ? VkContext.imageView(fab.itemLayerDepth) : placeholder, frame.oitSampler());
+        m.writer.sampler(34, particle ? VkContext.imageView(fab.particleLayerColor) : placeholder,
+                frame.oitSampler());
+        m.writer.sampler(35, particle ? VkContext.imageView(fab.particleLayerDepth) : placeholder,
+                frame.oitSampler());
+        boolean weather = fab != null && fab.hasWeather() && !OitConfig.exactFabulous();
+        m.writer.sampler(36, weather ? VkContext.imageView(framebuffer.weatherColorView()) : placeholder,
+                frame.oitSampler());
+        m.writer.sampler(37, weather ? VkContext.imageView(framebuffer.weatherDepthView()) : placeholder,
+                frame.oitSampler());
+    }
+    #endif
+
+    private void resolve(VkOitRenderer.ChainInputs in, RenderPassDescriptor descriptor, boolean emission) {
         VkOitRenderer.OitFrame frame = in.frame();
         FlwPassBarrier.expectFramebufferSample();
         try (RenderPass pass = in.encoder().createRenderPass(descriptor)) {
             VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
             setViewportScissor(cmd, in.width(), in.height());
             VkContext.pushLabel(cmd, "flywheel:vk/oit/composite");
-            VkGraphicsPipeline pipeline = m.programs.oit().mlabResolvePipeline(mode);
-            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
-            long placeholder = frame.lightmapView();
+            VkGraphicsPipeline pipeline = m.programs.oit().mlabResolvePipeline(mode, emission);
+            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    pipeline.handle(VkContext.colorFormat(in.colorView())));
             #if MC < 26.3
-            FabulousCaptures fab = in.replay().fabulous();
-            boolean clouds = fab != null && fab.hasClouds();
-            boolean item = fab != null && fab.hasItemLayer();
-            boolean particle = fab != null && fab.hasParticleLayer();
-            m.writer.sampler(29, clouds ? VkContext.imageView(framebuffer.cloudsColorView()) : placeholder,
-                    frame.oitSampler());
-            m.writer.sampler(30, clouds ? VkContext.imageView(framebuffer.cloudsDepthView()) : placeholder,
-                    frame.oitSampler());
-            m.writer.sampler(32, item ? VkContext.imageView(fab.itemLayerColor) : placeholder, frame.oitSampler());
-            m.writer.sampler(33, item ? VkContext.imageView(fab.itemLayerDepth) : placeholder, frame.oitSampler());
-            m.writer.sampler(34, particle ? VkContext.imageView(fab.particleLayerColor) : placeholder,
-                    frame.oitSampler());
-            m.writer.sampler(35, particle ? VkContext.imageView(fab.particleLayerDepth) : placeholder,
-                    frame.oitSampler());
-            boolean weather = fab != null && fab.hasWeather() && !OitConfig.exactFabulous();
-            m.writer.sampler(36, weather ? VkContext.imageView(framebuffer.weatherColorView()) : placeholder,
-                    frame.oitSampler());
-            m.writer.sampler(37, weather ? VkContext.imageView(framebuffer.weatherDepthView()) : placeholder,
-                    frame.oitSampler());
-            #else
-            for (int binding : LAYER_BINDINGS) m.writer.sampler(binding, placeholder, frame.oitSampler());
+            writeLayers(in);
             #endif
+            if (emission) {
+                m.writer.sampler(38, VkContext.imageView(framebuffer.emissionView()), frame.oitSampler());
+            }
             buffers().bind(m.writer);
             m.writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             VK10.vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -385,14 +444,14 @@ abstract class VkInsertOitChain extends VkOitChain {
     }
 
     private void nearestDepth(CommandEncoder encoder, RenderPassDescriptor descriptor, VkOitRenderer.OitFrame frame,
-                              int width, int height) {
+                              int width, int height, int colorFormat) {
         FlwPassBarrier.expectFramebufferProducer();
         try (RenderPass pass = encoder.createRenderPass(descriptor)) {
             VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
             setViewportScissor(cmd, width, height);
             VkContext.pushLabel(cmd, "flywheel:vk/oit/nearest_depth");
             VkGraphicsPipeline pipeline = m.programs.oit().mlabNearestDepthPipeline(mode);
-            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
+            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle(colorFormat));
             m.writer.sampler(39, VkContext.imageView(framebuffer.nearestDepthView()), frame.oitSampler());
             m.writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             VK10.vkCmdDraw(cmd, 3, 1, 0, 0);

@@ -20,8 +20,9 @@ public final class GuestTerrainGate {
      */
     public static final boolean CACHE_RECOVERY = false;
     /**
-     * Set with the mesh draw strategy by the guest engine on the render thread, cleared on deletion. The terrain
-     * dispatcher still builds its canonical commands; the mesh guest consumes them without CPU geometry repacking.
+     * Whether the installed mesh draw strategy is the shader-pack guest's
+     * ({@link TerrainDrawDispatcher#installGuestMeshDrawStrategy}); render thread. The terrain dispatcher still builds
+     * its canonical commands; the mesh guest consumes them without CPU geometry repacking.
      */
     public static boolean meshActive;
     /**
@@ -37,7 +38,9 @@ public final class GuestTerrainGate {
      */
     public static boolean packActive;
     /**
-     * Sodium's truncating integer camera and region-stable fractional translation, published at drawChunkLayer.
+     * Sodium's truncating integer camera and the camera fraction its region translation carries, published at
+     * drawChunkLayer. The fraction is zero when Sodium's terrain uniforms carry it instead (26.3 Sodium 0.9.3-beta.2
+     * and later), where Sodium-patched programs subtract it themselves.
      */
     public static int cameraIntX, cameraIntY, cameraIntZ;
     public static float cameraFracX, cameraFracY, cameraFracZ;

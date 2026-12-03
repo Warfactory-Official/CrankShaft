@@ -26,6 +26,8 @@ import java.util.HexFormat;
 public final class VkPipelineCaches {
     private static long cache;
     private static Path path;
+    // Set by every pipeline creation passing the cache, on any thread; save() writes only after one.
+    private static volatile boolean dirty;
 
     private VkPipelineCaches() {
     }
@@ -72,12 +74,14 @@ public final class VkPipelineCaches {
     }
 
     public static long handle() {
+        dirty = true;
         return cache;
     }
 
     public static void save() {
         RenderSystem.assertOnRenderThread();
-        if (cache == 0L) return;
+        if (cache == 0L || !dirty) return;
+        dirty = false;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             var size = stack.callocPointer(1);
             check(VK10.vkGetPipelineCacheData(VkContext.vkDevice(), cache, size, null), "query pipeline cache");

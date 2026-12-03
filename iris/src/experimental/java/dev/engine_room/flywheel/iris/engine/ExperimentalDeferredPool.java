@@ -9,7 +9,6 @@ import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.impl.BackendManagerImpl;
 import dev.engine_room.flywheel.iris.experimental.mixin.ExperimentalStorageBufferAccessor;
 import net.irisshaders.iris.Iris;
-import net.irisshaders.iris.backend.SyncCommand;
 import net.irisshaders.iris.gl.buffer.ShaderStorageBufferHolder;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.irisshaders.iris.targets.RenderTargets;
@@ -76,8 +75,6 @@ public final class ExperimentalDeferredPool implements AutoCloseable {
         if (capturing && fences[slot] == null) {
             var encoder = RenderSystem.getDevice().createCommandEncoder();
             var source = storage.getBuffer(spec.countsBinding()).buffer().slice(0, 16);
-            Iris.getRenderBackend().createSync().read(source, SyncCommand.Access.TRANSFER)
-                .nextIs(SyncCommand.Stage.TRANSFER).run();
             encoder.copyToBuffer(source, readback[slot].slice());
             fences[slot] = encoder.createFence();
             readbackPools[slot] = poolNodes;

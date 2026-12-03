@@ -122,6 +122,7 @@ void _flw_farCertifyQuad(uint source) {
         // still needed for the group's canonical intersection; the captured partner supplies that same plane.
         _flw_quadSurfaces[source].plane=_flw_quadSurfaces[source+1u].plane;
         _flw_quadSurfaces[source].info.xy=uvec2(_flw_quadSurfaces[source+1u].info.x,source);
+        _flw_quadSurfaces[source].uvJacobian=_flw_quadSurfaces[source+1u].uvJacobian;
     }
     _flw_quadSurfaces[source].info.z=source+1u;
     _flw_quadSurfaces[source+1u].info.z=source+1u;

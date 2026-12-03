@@ -1,5 +1,6 @@
 package dev.engine_room.flywheel.backend.compile;
 
+import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.opengl.GlDevice;
 import com.mojang.blaze3d.opengl.GlProgram;
 import com.mojang.blaze3d.opengl.GlRenderPipeline;
@@ -7,11 +8,13 @@ import com.mojang.blaze3d.opengl.GlShaderModule;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.Uniform;
 import com.mojang.blaze3d.pipeline.BindGroupLayout;
+import com.mojang.blaze3d.pipeline.ColorTargetState;
 import com.mojang.blaze3d.pipeline.CompiledRenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.preprocessor.GlslPreprocessor;
 import com.mojang.blaze3d.shaders.ShaderSource;
 import com.mojang.blaze3d.shaders.ShaderType;
+import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.FlwBackend;
@@ -26,6 +29,7 @@ import java.util.function.Consumer;
 
 public final class RenderPipelineCompiler {
     private static final Map<RenderPipeline, GlAsyncCompiler.Pending> PENDING = new IdentityHashMap<>();
+    private static final Map<RenderPipeline, RenderPipeline> FLOAT_COLOR_PIPELINES = new IdentityHashMap<>();
     private static final List<RenderPipeline> RELEASED = new ArrayList<>();
     private static final Map<RenderPipeline, List<RenderPipeline>> DERIVATIONS = new IdentityHashMap<>();
     private static final Map<RenderPipeline, RenderPipeline> DERIVED_BASES = new IdentityHashMap<>();
@@ -174,6 +178,8 @@ public final class RenderPipelineCompiler {
         if (!RELEASED.isEmpty()) {
             GlDevice device = (GlDevice) RenderSystem.getDevice().backend;
             for (RenderPipeline pipeline : RELEASED) {
+                RenderPipeline variant = FLOAT_COLOR_PIPELINES.remove(pipeline);
+                if (variant != null) releaseFloatColorPipeline(device, variant);
                 GlRenderPipeline compiled = device.pipelineCache.remove(pipeline);
                 if (compiled != null && compiled.isValid()) compiled.program().close();
             }
@@ -389,6 +395,43 @@ public final class RenderPipelineCompiler {
         return RenderSystem.getDevice().precompilePipeline(pipeline);
     }
 
+    /** Selects the attachment-format variant of a compiled engine pipeline on the render thread. */
+    public static RenderPipeline getForPass(RenderPipeline pipeline, RenderPass pass) {
+        if (pass.colorAttachments.isEmpty() || pipeline.getColorTargetStates().length == 0) return pipeline;
+        var attachment = pass.colorAttachments.getFirst();
+        var state = pipeline.getColorTargetState();
+        if (attachment == null || state == null || state.format() != GpuFormat.RGBA8_UNORM
+                || attachment.textureView().texture().getFormat() != GpuFormat.RGBA16_FLOAT
+                || !(RenderSystem.getDevice().backend instanceof GlDevice device)) {
+            return pipeline;
+        }
+        var compiled = device.pipelineCache.get(pipeline);
+        if (compiled == null || !(compiled.program() instanceof ProgramLease)) return pipeline;
+        RenderPipeline variant = FLOAT_COLOR_PIPELINES.computeIfAbsent(pipeline, FloatColorPipeline::new);
+        if (!device.pipelineCache.containsKey(variant)) publishDerived(pipeline, variant);
+        return variant;
+    }
+
+    private static void releaseFloatColorPipeline(GlDevice device, RenderPipeline variant) {
+        GlRenderPipeline compiled = device.pipelineCache.remove(variant);
+        if (compiled != null) compiled.program().close();
+    }
+
+    private static final class FloatColorPipeline extends RenderPipeline {
+        private FloatColorPipeline(RenderPipeline base) {
+            super(base.getLocation(), base.getVertexShader(), base.getFragmentShader(), base.getShaderDefines(),
+                    base.getBindGroupLayouts(), colorStates(base), base.getDepthStencilState(), base.getPolygonMode(),
+                    base.isCull(), base.getVertexFormatBindings(), base.getPrimitiveTopology(), base.getSortKey());
+        }
+
+        private static ColorTargetState[] colorStates(RenderPipeline base) {
+            var states = base.getColorTargetStates().clone();
+            var state = Objects.requireNonNull(states[0]);
+            states[0] = new ColorTargetState(state.blendFunction(), GpuFormat.RGBA16_FLOAT, state.writeMask());
+            return states;
+        }
+    }
+
     public static Map<String, Uniform> uniforms(RenderPipeline pipeline) {
         return ((GlRenderPipeline) get(pipeline)).program().getUniforms();
     }
@@ -402,6 +445,11 @@ public final class RenderPipelineCompiler {
         PENDING.values().forEach(GlAsyncCompiler.Pending::cancel);
         PENDING.clear();
         RELEASED.clear();
+        if (!FLOAT_COLOR_PIPELINES.isEmpty()) {
+            GlDevice device = (GlDevice) RenderSystem.getDevice().backend;
+            FLOAT_COLOR_PIPELINES.values().forEach(variant -> releaseFloatColorPipeline(device, variant));
+            FLOAT_COLOR_PIPELINES.clear();
+        }
         DERIVATIONS.clear();
         DERIVED_BASES.clear();
     }

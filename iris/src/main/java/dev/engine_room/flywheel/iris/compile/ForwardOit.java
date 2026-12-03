@@ -50,7 +50,7 @@ public final class ForwardOit {
         ConstDirectiveParser.findDirectives(
                                     "const int colortex15Format = RGBA32F;\nconst bool colortex15Clear = false;")
                             .forEach(directives::processDirective);
-        format = programs.getPackDirectives().getRenderTargetDirectives().getRenderTargetSettings().get(target())
+        format = PackTargetSettings.of(programs.getPackDirectives().getRenderTargetDirectives()).get(target())
                          .getInternalFormat();
         properties = ContractProperties.forward(this);
     }

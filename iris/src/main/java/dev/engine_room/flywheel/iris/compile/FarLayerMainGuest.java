@@ -12,10 +12,12 @@ import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.api.material.Material;
 import dev.engine_room.flywheel.api.material.Transparency;
+import dev.engine_room.flywheel.api.material.WriteMask;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.MaterialEncoder;
 import dev.engine_room.flywheel.backend.engine.RenderPassUniforms;
+import dev.engine_room.flywheel.backend.engine.far.FarStore;
 import dev.engine_room.flywheel.lib.material.CutoutShaders;
 import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.impl.compat.LodCompat;
@@ -30,8 +32,10 @@ import net.minecraft.core.Vec3i;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.jspecify.annotations.Nullable;
+import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL31C;
+import org.lwjgl.opengl.GL32C;
 import org.lwjgl.opengl.GL43C;
 import org.lwjgl.system.MemoryUtil;
 
@@ -44,7 +48,9 @@ import java.util.OptionalDouble;
  * pass. A pack whose Voxy translucent targets are none of that program's targets hands them to main only where no main
  * opaque geometry was drawn ({@code depthtex1 == 1}: Sundial and SEUS GFME {@code deferred99}, Mellow
  * {@code deferred1}), which holds for its own LoD content beyond the radius but not for retained layers inside it.
- * The Voxy host pass keeps the records beyond the radius, so every record has one producer. Render thread.
+ * The Voxy host pass keeps the records beyond the radius, so every record has one producer. Emissive records take the
+ * pack's emissive program at every distance and every host, routed as additive guests are: no LoD translucent program
+ * has an emissive contract. Render thread.
  */
 public final class FarLayerMainGuest {
     /**
@@ -54,6 +60,16 @@ public final class FarLayerMainGuest {
                                                    .transparency(Transparency.TRANSLUCENT)
                                                    .cutout(CutoutShaders.OFF)
                                                    .backfaceCulling(false)
+                                                   .build();
+    /**
+     * Emissive records carry their light weighted by alpha and coverage at alpha one, so one lightning blend adds
+     * each class's light; colour only, as an additive guest.
+     */
+    static final Material EMISSIVE = SimpleMaterial.builder()
+                                                   .transparency(Transparency.LIGHTNING)
+                                                   .cutout(CutoutShaders.OFF)
+                                                   .backfaceCulling(false)
+                                                   .writeMask(WriteMask.COLOR)
                                                    .build();
     private static final int UBO_INSTANCE_DRAW = 11;
     private static final int ZERO_BYTES = 6 * 64;
@@ -67,10 +83,36 @@ public final class FarLayerMainGuest {
     }
 
     /**
+     * The passes emissive records draw through, wherever the frame's additive guests draw.
+     */
+    public enum EmissivePass {
+        /**
+         * The colour pass: the translucent seam, or before the deferred passes where the pack writes emissive guests
+         * into its G-buffer.
+         */
+        COLOR,
+        /**
+         * The depth-only redraw after it, where colour-only additive guests take one.
+         */
+        DEPTH_FILL,
+        /**
+         * The late light capture in place of the colour pass, where the pack's deferred transparency takes it.
+         */
+        LIGHT_CAPTURE
+    }
+
+    /**
      * Whether this frame's bridge has main-owned retained layers for the guest translucents.
      */
     public static boolean pending() {
         return FarLayerIrisBridge.mainGuestView() != null;
+    }
+
+    /**
+     * Whether this frame has emissive records for {@link #drawEmissive}.
+     */
+    public static boolean emissivePending() {
+        return FarLayerIrisBridge.emissiveView() != null;
     }
 
     /**
@@ -84,6 +126,38 @@ public final class FarLayerMainGuest {
         if (view == null) return;
         RenderPipeline pipeline = GuestPipelines.farLayer(oit);
         if (pipeline == null) return;
+        shade(label, view, pipeline, MATERIAL, FarStore.LayerClass.SOURCE_OVER.bit(), modelView, origin,
+                constantAmbientLight, LodCompat.vanillaRadius());
+    }
+
+    /**
+     * Emissive records as the frame's additive guests draw: after them in {@code pass}, with the same values as
+     * {@link #draw}.
+     */
+    public static void drawEmissive(String label, EmissivePass pass, Matrix4fc modelView, Vec3i origin,
+                                    boolean constantAmbientLight) {
+        var view = FarLayerIrisBridge.emissiveView();
+        if (view == null) return;
+        RenderPipeline pipeline = GuestPipelines.farLayerEmissive(pass);
+        // Depth only where the colour pass draws.
+        if (pipeline == null || pass == EmissivePass.DEPTH_FILL
+                && GuestPipelines.farLayerEmissive(EmissivePass.COLOR) == null) return;
+        // Records past the main far plane test the main depth there at that plane; nothing else enables the clamp.
+        // The depth fill stays within the vanilla radius: past it the pack hands LoD content over where main depth is
+        // clear, which a written record would block.
+        GL11C.glEnable(GL32C.GL_DEPTH_CLAMP);
+        try {
+            shade(label, view, pipeline, EMISSIVE, FarStore.LayerClass.EMISSIVE.bit(), modelView, origin,
+                    constantAmbientLight, pass == EmissivePass.DEPTH_FILL ? LodCompat.vanillaRadius()
+                            : Float.POSITIVE_INFINITY);
+        } finally {
+            GL11C.glDisable(GL32C.GL_DEPTH_CLAMP);
+        }
+    }
+
+    private static void shade(String label, FarLayerIrisBridge.MainGuestView view, RenderPipeline pipeline,
+                              Material material, int classes, Matrix4fc modelView, Vec3i origin,
+                              boolean constantAmbientLight, float radius) {
         var iris = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
         var program = GuestPipelines.program(pipeline);
         prepare();
@@ -91,7 +165,7 @@ public final class FarLayerMainGuest {
             uniformFrame = view.frame();
             uniforms.beginFrame(origin, constantAmbientLight);
         }
-        var material = uniforms.material(MaterialEncoder.packProperties(MATERIAL));
+        var properties = uniforms.material(MaterialEncoder.packProperties(material));
         var camera = view.camera();
         float originX = (float) (camera.x - origin.getX());
         float originY = (float) (camera.y - origin.getY());
@@ -100,9 +174,8 @@ public final class FarLayerMainGuest {
         var target = minecraft.gameRenderer.mainRenderTarget();
         var nearest = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
         var linear = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
-        float radius = LodCompat.vanillaRadius();
         GuestProgram.setModelView(modelView);
-        FarLayerIrisBridge.drawMainGuest(view.layers(), window -> {
+        FarLayerIrisBridge.drawMainGuest(view.layers(), classes, window -> {
             pixels.prepare(window.hits(), window.maximumHits());
             GuestSsbos.bindForGuest(iris);
             FarMaterialTextures.bind();
@@ -121,7 +194,7 @@ public final class FarLayerMainGuest {
                 pass.setUniform("_FlwRenderOrigin", uniforms.renderOriginSlice());
                 pass.setRenderPipeline(pipeline);
                 pass.drawIndexed(0, 0, 0, 0, 0);
-                bindUniform(material);
+                bindUniform(properties);
                 program.setupFarLayer(view.projection(), view.inverseProjection(), view.viewToWorld(),
                         view.worldToView(), originX, originY, originZ, view.width(), view.height(), radius);
                 GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, FarLayerPixels.HIT_BINDING, window.hits());
@@ -157,6 +230,14 @@ public final class FarLayerMainGuest {
         return pixels.ready() && GuestPipelines.farLayerReady(pipeline);
     }
 
+    /**
+     * {@link #ready} for the emissive records' passes.
+     */
+    static boolean emissiveReady(IrisRenderingPipeline pipeline) {
+        prepare();
+        return pixels.ready() && GuestPipelines.farLayerEmissiveReady(pipeline);
+    }
+
     private static void bindUniform(GpuBufferSlice slice) {
         GL30C.glBindBufferRange(GL31C.GL_UNIFORM_BUFFER, UBO_INSTANCE_DRAW, ((GlBuffer) slice.buffer()).handle(),
                 slice.offset(), slice.length());
@@ -176,8 +257,13 @@ public final class FarLayerMainGuest {
 
     /**
      * One record per pixel quad on its own plane, so the pack's vertex stage applies its own projection.
+     * {@code emissive}: the pack's emissive program, for the records of every distance.
      */
-    static void vertex(Compilation source) {
+    static void vertex(Compilation source, boolean emissive) {
+        if (emissive) {
+            source.define("_FLW_FAR_LAYER_EMISSIVE");
+            source.define("_FLW_FAR_LAYER_EMISSION_ALPHA", Integer.toUnsignedString(FarStore.LAYER_EMISSION_ALPHA) + "u");
+        }
         source.appendComponent(new RawSource("far layer records", FarLayerPixels.HITS));
         source.appendComponent(new RawSource("far layer guest vertex", """
                 layout(std430, binding = 25) readonly buffer _FlwFarHitMapping { uint _flw_farHitMapping[]; };
@@ -192,8 +278,6 @@ public final class FarLayerMainGuest {
                 flat out uint _flw_farTextureSlot;
                 flat out vec4 _flw_farLayerAlbedo;
                 flat out vec2 _flw_farLayerUv;
-                // TODO: records carry no UV scale; this is a 16-texel sprite on a 1024-texel atlas.
-                const float _flw_farLayerUvPerBlock = 1.0 / 64.0;
                 vec2 _flw_farLayerCorner;
                 vec3 _flw_farLayerView;
                 const vec2 _flw_farLayerCorners[6] = vec2[6](
@@ -202,7 +286,7 @@ public final class FarLayerMainGuest {
                 void _flw_guestVertex() {
                     _flw_guestTime(false);
                     _FlwFarHit hit = _flw_farHits[_flw_farHitMapping[uint(gl_BaseInstanceARB) + uint(gl_InstanceID)]];
-                    // The Voxy host pass's own radius test.
+                    // The Voxy host pass's own radius test; for emissive records, the depth fill's.
                     _flw_farLayerHost = length(hit.worldDepth.xz) > _flw_farLayerRadius;
                     uint pixel = hit.address.w;
                     uvec2 at = uvec2(pixel % uint(_flw_farHitSize.x), pixel / uint(_flw_farHitSize.x));
@@ -222,15 +306,23 @@ public final class FarLayerMainGuest {
                     flw_vertexNormal = normal;
                     // The record's colour is the sampled albedo, tint included: an untinted vertex, as packs see a
                     // texture sample (a tinted vertex without a block id is water to Sundial).
+                    #ifdef _FLW_FAR_LAYER_EMISSIVE
+                    // Light scales by alpha but for ADDITIVE.
+                    float weight = (hit.address.z & _FLW_FAR_LAYER_EMISSION_ALPHA) != 0u ? hit.color.a : 1.0;
+                    _flw_farLayerAlbedo = vec4(hit.color.rgb * weight * hit.light.w, 1.0);
+                    #else
                     _flw_farLayerAlbedo = vec4(hit.color.rgb, hit.color.a * hit.light.w);
+                    #endif
                     flw_vertexColor = vec4(1.0);
                     // Packs derive their TBN from texture-coordinate derivatives (Sundial's calcTbnMatrix), which a
-                    // per-record constant leaves 0/0: corners extend the record's UV along its tangent frame. Material
-                    // maps read the record's own UV at their base level, as the Voxy host pass's records do.
+                    // per-record constant leaves 0/0: corners extend the record's UV along its tangent frame by its
+                    // captured UV Jacobian. Material maps read the record's own UV at their base level, as the Voxy
+                    // host pass's records do.
                     _flw_farLayerUv = uintBitsToFloat(hit.material.xy);
                     vec3 offset = world - hit.worldDepth.xyz;
-                    flw_vertexTexCoord = _flw_farLayerUv + vec2(dot(offset, hit.tangent.xyz),
-                            dot(offset, cross(normal, hit.tangent.xyz) * hit.tangent.w)) * _flw_farLayerUvPerBlock;
+                    mat2 uvPerBlock = mat2(unpackHalf2x16(hit.uvJacobian.x), unpackHalf2x16(hit.uvJacobian.y));
+                    flw_vertexTexCoord = _flw_farLayerUv + uvPerBlock * vec2(dot(offset, hit.tangent.xyz),
+                            dot(offset, cross(normal, hit.tangent.xyz) * hit.tangent.w));
                     flw_vertexOverlay = ivec2(0, 10);
                     flw_vertexLight = mix(hit.light.xy, _FLW_GUEST_UNLIT_LIGHT, hit.light.z);
                     _flw_farTextureSlot = hit.material.z & 65535u;

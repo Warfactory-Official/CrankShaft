@@ -11,10 +11,9 @@ import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.engine_room.flywheel.backend.BackendConfig;
-import dev.engine_room.flywheel.backend.compile.FlwPrograms;
-import dev.engine_room.flywheel.backend.compile.NativeShaderPreprocessor;
+import dev.engine_room.flywheel.backend.FlwBackend;
 import dev.engine_room.flywheel.backend.compile.OitMode;
-import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
+import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.backend.engine.SodiumTerrainOitReplay;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
@@ -28,8 +27,6 @@ import dev.engine_room.flywheel.iris.compile.ExperimentalOit;
 import dev.engine_room.flywheel.iris.compile.ExperimentalPipelines;
 import dev.engine_room.flywheel.iris.compile.OitPass;
 import dev.engine_room.flywheel.iris.experimental.IndirectCommands;
-import dev.engine_room.flywheel.iris.mixin.IrisRenderingPipelineAccessor;
-import dev.engine_room.flywheel.iris.mixin.ProgramFallbackResolverAccessor;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
 import net.caffeinemc.mods.sodium.api.texture.SpriteUtil;
 import net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices;
@@ -37,20 +34,13 @@ import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
 import net.caffeinemc.mods.sodium.client.render.chunk.SharedQuadIndexBuffer;
 import net.caffeinemc.mods.sodium.client.render.chunk.region.RenderRegion;
 import net.irisshaders.iris.Iris;
-import net.irisshaders.iris.backend.ComputePipeline;
 import net.irisshaders.iris.backend.WorldPassCommands;
-import net.irisshaders.iris.pipeline.GraphicsBackend;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
-import net.irisshaders.iris.pipeline.transform.PatchShaderType;
-import net.irisshaders.iris.pipeline.transform.TransformPatcher;
-import net.irisshaders.iris.pipeline.transform.vulkan.VulkanShaderPatcher;
-import net.irisshaders.iris.samplers.ProgramResources;
-import net.irisshaders.iris.uniforms.buffer.BufferUniformHolder;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.resources.Identifier;
 import org.joml.Vector3i;
 import org.lwjgl.system.MemoryUtil;
-import org.lwjgl.util.shaderc.Shaderc;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -67,11 +57,14 @@ import java.util.Set;
 public final class ExperimentalTerrainDispatcher implements TerrainDispatcher, SodiumTerrainOitReplay {
     private static final int COMMANDS_PER_REGION = 256 * 7;
     private static final long COMMAND_BYTES = COMMANDS_PER_REGION * 20L;
+    private static final Identifier CULL = ResourceUtil.rl("iris/guest_terrain_cull.comp");
+    private static final Set<String> STORAGE = Set.of("_FlwTerrainRegions", "_FlwTerrainSections",
+            "_FlwTerrainVisibility", "_FlwTerrainCommands", "_FlwTerrainCounts");
     private final ExperimentalTerrainBuffers resident = new ExperimentalTerrainBuffers();
     private final TerrainSectionRegistry registry = new TerrainSectionRegistry(resident);
     private final SharedQuadIndexBuffer indices = new SharedQuadIndexBuffer(SharedQuadIndexBuffer.IndexFormat.INTEGER);
+    private static boolean initFailed;
     private final List<RenderRegion> regions = new ArrayList<>();
-    private final ComputePipeline[] cull;
     private final boolean capturesTerrain;
     private boolean translucentCommandsReady;
     private boolean captured;
@@ -82,47 +75,63 @@ public final class ExperimentalTerrainDispatcher implements TerrainDispatcher, S
     private GpuBuffer commands;
     private GpuBuffer counts;
     private ByteBuffer countData = ByteBuffer.allocateDirect(256);
-    private Map<String, List<GpuBufferSlice>> cullBuffers = Map.of();
     private ByteBuffer regionData = ByteBuffer.allocateDirect(256).order(ByteOrder.nativeOrder());
     private ByteBuffer masks = ByteBuffer.allocateDirect(256).order(ByteOrder.nativeOrder());
     private ByteBuffer clocks = ByteBuffer.allocateDirect(256).order(ByteOrder.nativeOrder());
 
     public ExperimentalTerrainDispatcher() {
-        var pipelines = new ArrayList<ComputePipeline>();
+        var parent = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
         try {
-            String source = ShaderAssembly.assemble(_ -> {
-            }, List.of(
-                    FlwPrograms.SOURCES.get(ResourceUtil.rl("iris/guest_terrain_cull.comp"))));
-            source = NativeShaderPreprocessor.preprocessKind(source, "flywheel_terrain_cull",
-                    Shaderc.shaderc_compute_shader, Map.of());
-            var sources = Map.of(PatchShaderType.COMPUTE, source);
-            var layout = VulkanShaderPatcher.discover(sources).layout();
-            var parent = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
-            var resolver = ((IrisRenderingPipelineAccessor) parent).flywheel$resolver();
-            var programs = ((ProgramFallbackResolverAccessor) resolver).flywheel$programs();
-            var deferred = programs.flywheel$deferredOit();
-            var wavelet = ExperimentalOit.get(parent, false);
-            capturesTerrain = deferred != null && deferred.capturesTerrain() || wavelet != null;
-            var uniforms = new BufferUniformHolder(layout);
-            var resources = new ProgramResources(parent.getPackSamplers(), layout);
-            resources.flywheel$externalStorage(Set.of(
-                    "_FlwTerrainRegions", "_FlwTerrainSections", "_FlwTerrainVisibility", "_FlwTerrainCommands",
-                    "_FlwTerrainCounts"));
-            resources.setUniformBuffers(() -> cullBuffers);
-            resources.finish();
-            var patched = TransformPatcher.patchProgram("flywheel_terrain_cull", sources, resources, uniforms, null);
-            // Iris caches Vulkan storage bindings once per submission. Each pass/view must retain its own set.
-            int pipelineCount = GraphicsBackend.isVulkan() ? 6 : 1;
-            for (int index = 0; index < pipelineCount; index++)
-                pipelines.add(Iris.getRenderBackend().createComputePipeline("flywheel_terrain_cull", patched,
-                        resources, uniforms));
-            cull = pipelines.toArray(ComputePipeline[]::new);
+            capturesTerrain = ExperimentalPipelines.deferredCapture(parent)
+                    || ExperimentalOit.get(parent, false) != null;
+            // Warmed, or built here: the terrain owner leaves terrain to Sodium when initialization fails.
+            ExperimentalPipelines.compute(CULL, null, STORAGE);
         } catch (RuntimeException failure) {
-            // The terrain owner catches initialization failures and keeps Sodium drawing.
-            for (var pipeline : pipelines) Iris.getRenderBackend().retire(pipeline::close);
             registry.delete();
             indices.delete();
             throw failure;
+        }
+    }
+
+    /**
+     * Guest terrain draws no more this session: Sodium's terrain stands in. Render thread.
+     */
+    public static void disableAfterInitFailure(RuntimeException failure) {
+        if (initFailed) return;
+        initFailed = true;
+        FlwBackend.LOGGER.warn("Experimental Iris guest terrain disabled after a program initialization failure; "
+                + "Sodium terrain will render normally", failure);
+    }
+
+    public static boolean initFailed() {
+        return initFailed;
+    }
+
+    /**
+     * Warm-up: the cull kernel and the programs this dispatcher's draws take under the terrain mode, in every overlay
+     * variant; shadow draws take none.
+     */
+    static void warm(IrisRenderingPipeline pipeline, boolean gpuDriven, boolean shadows) {
+        var mode = BackendConfig.INSTANCE.terrainMode();
+        boolean opaque = mode.ownsOpaque() && gpuDriven;
+        boolean captured = mode.compositesTranslucent() && ExperimentalPipelines.deferredCapture(pipeline);
+        var wavelet = mode.compositesTranslucent() ? ExperimentalOit.get(pipeline, false) : null;
+        if (!opaque && !captured && wavelet == null) return;
+        ExperimentalPipelines.compute(CULL, null, STORAGE);
+        for (var overlays : TerrainOverlayPipelines.warmVariants()) {
+            if (opaque) {
+                ExperimentalPipelines.warmTerrain(false, false, false, null, overlays);
+                ExperimentalPipelines.warmTerrain(true, false, false, null, overlays);
+            }
+            if (captured) ExperimentalPipelines.warmTerrain(true, true, false, null, overlays);
+            if (wavelet != null) for (var pass : OitPass.values()) {
+                if (pass != OitPass.COEFFICIENTS || wavelet.hasCoefficients())
+                    ExperimentalPipelines.warmTerrain(true, true, false, pass, overlays);
+            }
+        }
+        if (opaque && shadows) {
+            ExperimentalPipelines.warmTerrain(false, false, true, null, List.of());
+            ExperimentalPipelines.warmTerrain(true, false, true, null, List.of());
         }
     }
 
@@ -146,7 +155,8 @@ public final class ExperimentalTerrainDispatcher implements TerrainDispatcher, S
 
     @Override
     public boolean drawShadowTerrain(ChunkRenderMatrices _, RenderSectionManager manager) {
-        return draw(manager, true);
+        // A dispatcher outliving a terrain warm-up failure; the main view checks support itself.
+        return !initFailed && draw(manager, true);
     }
 
     private boolean draw(RenderSectionManager manager, boolean shadow) {
@@ -232,14 +242,12 @@ public final class ExperimentalTerrainDispatcher implements TerrainDispatcher, S
         var params = encoder.transientMemory().uploadGpu(parameters,
                 RenderSystem.getDevice().getDeviceInfo().limits().minUniformOffsetAlignment(), GpuBuffer.USAGE_UNIFORM);
         encoder.writeToBuffer(counts.slice(0, count * 4L), countData.position(0).limit(count * 4));
-        cullBuffers = Map.of("_FlwTerrainRegions", List.of(regionBuffer.slice()),
-                "_FlwTerrainSections",
+        ExperimentalPipelines.compute(CULL, null, STORAGE).dispatch(Map.of("_FlwTerrainRegions",
+                List.of(regionBuffer.slice()), "_FlwTerrainSections",
                 List.of(translucent ? registry.translucentSectionDataSlice() : registry.sectionDataSlice(terrainPass)),
                 "_FlwTerrainVisibility", List.of(visibility.slice()), "_FlwTerrainCommands", List.of(commands.slice()),
                 "_FlwTerrainCounts", List.of(counts.slice()),
-                "_FlwTerrainCull", List.of(params));
-        int cullIndex = cull.length == 1 ? 0 : terrainPass + (shadow ? 3 : 0);
-        Iris.getRenderBackend().commands().dispatch(cull[cullIndex], new Vector3i(count, 1, 1), null);
+                "_FlwTerrainCull", List.of(params)), new Vector3i(count, 1, 1));
     }
 
     private void record(ExperimentalPipelines.Program program) {
@@ -371,7 +379,6 @@ public final class ExperimentalTerrainDispatcher implements TerrainDispatcher, S
         GuestTerrainGate.packActive = false;
         registry.delete();
         indices.delete();
-        for (var pipeline : cull) Iris.getRenderBackend().retire(pipeline::close);
         for (var buffer : new GpuBuffer[]{regionBuffer, visibility, times, commands, counts}) {
             if (buffer != null) Iris.getRenderBackend().retire(buffer::close);
         }

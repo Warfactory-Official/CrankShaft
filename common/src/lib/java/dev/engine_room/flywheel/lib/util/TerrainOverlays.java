@@ -4,6 +4,7 @@ import dev.engine_room.flywheel.api.material.TerrainOverlay;
 import net.minecraft.client.multiplayer.ClientLevel;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,8 +15,18 @@ import java.util.Map;
 public final class TerrainOverlays {
     private static final Map<ClientLevel, State> LEVELS = new IdentityHashMap<>();
     private static long revision;
+    private static Runnable changeListener = () -> {
+    };
 
     private TerrainOverlays() {
+    }
+
+    /**
+     * Client initialization; the listener runs on the render thread after each successful add or removal, including
+     * from inside {@link TerrainOverlay#prepare} and between a frame's draws.
+     */
+    public static void setChangeListener(Runnable listener) {
+        changeListener = listener;
     }
 
     public static void add(ClientLevel level, TerrainOverlay overlay) {
@@ -26,6 +37,7 @@ public final class TerrainOverlays {
         state.overlays.add(overlay);
         state.registrations.add(new Registration(overlay));
         revision++;
+        changeListener.run();
     }
 
     public static void remove(ClientLevel level, TerrainOverlay overlay) {
@@ -37,6 +49,7 @@ public final class TerrainOverlays {
         state.overlays.remove(index);
         if (state.overlays.isEmpty()) LEVELS.remove(level);
         revision++;
+        changeListener.run();
     }
 
     /**
@@ -45,6 +58,14 @@ public final class TerrainOverlays {
     public static List<TerrainOverlay> get(ClientLevel level) {
         var state = LEVELS.get(level);
         return state == null ? List.of() : state.overlays;
+    }
+
+    /**
+     * Every level's registrations, each borrowed until the next registration change; render thread, or a thread the
+     * render thread waits for.
+     */
+    public static Collection<List<TerrainOverlay>> all() {
+        return LEVELS.values().stream().map(state -> state.overlays).toList();
     }
 
     /**

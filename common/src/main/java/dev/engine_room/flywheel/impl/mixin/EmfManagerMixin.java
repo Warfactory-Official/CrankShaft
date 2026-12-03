@@ -10,6 +10,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import traben.entity_model_features.EMFManager;
 import traben.entity_model_features.models.parts.EMFModelPartRoot;
 
+// Compat with EMF 3.3.12 and earlier, before EMFModelHandler.
 @Mixin(EMFManager.class)
 abstract class EmfManagerMixin {
     // Every EMF model substitution.

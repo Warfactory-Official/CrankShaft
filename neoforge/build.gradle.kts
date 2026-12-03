@@ -1,7 +1,7 @@
 plugins {
     id("multiloader-platform")
 
-    id("net.neoforged.moddev") version ("2.0.148")
+    id("net.neoforged.moddev") version ("2.0.149")
     `maven-publish`
 }
 
@@ -9,16 +9,6 @@ val quickPlay: String? = providers.gradleProperty("quickPlay").orNull
 val vulkan = providers.gradleProperty("vulkan").isPresent
 val experimentalIris = minecraftVersion == "26.3" && providers.gradleProperty("iris.experimental").isPresent
 val iris = providers.gradleProperty("iris").isPresent || experimentalIris
-
-if (experimentalIris) {
-    tasks.matching { it.name.startsWith("run") }.configureEach {
-        doFirst {
-            check(providers.gradleProperty("iris.experimental.neoforgeJar").isPresent) {
-                "The public experimental Iris reference is Fabric-only; set -Piris.experimental.neoforgeJar=<NeoForge build> for this run"
-            }
-        }
-    }
-}
 
 evaluationDependsOn(siblingProjectPath("common"))
 
@@ -104,11 +94,18 @@ dependencies {
 
     jarJar(project(path = siblingProjectPath("iris"), configuration = "neoforgeRuntimeElements"))
 
-    if (project.hasProperty("sodium") || iris) {
+    if (experimentalIris || project.hasProperty("sodium") && !iris) {
         runtimeOnly("net.caffeinemc:sodium-neoforge:${sodiumVersion}")
+    } else if (iris) {
+        runtimeOnly("net.caffeinemc:sodium-neoforge:${irisSodiumVersion}")
     }
-    if (experimentalIris) {
-        runtimeOnly(files(providers.gradleProperty("iris.experimental.neoforgeJar").map { rootProject.file(it) }))
+    val experimentalIrisJar = providers.gradleProperty("iris.experimental.neoforgeJar")
+    if (experimentalIris && experimentalIrisJar.isPresent) {
+        runtimeOnly(files(rootProject.file(experimentalIrisJar.get())))
+    } else if (experimentalIris) {
+        runtimeOnly("dev.engine_room:iris-neoforge-reference:${property("iris_experimental_version")}") {
+            isTransitive = false
+        }
     } else if (iris) {
         runtimeOnly("maven.modrinth:iris:${irisVersion}-neoforge")
     }

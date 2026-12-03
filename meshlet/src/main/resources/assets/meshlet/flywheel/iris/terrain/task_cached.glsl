@@ -31,6 +31,10 @@ void main() {
     barrier();
     uint lane = gl_LocalInvocationID.x;
     uint meshCount = 0u;
+#ifdef _FLW_TASK_DEPTH_SAFE
+    // Phase-2 lanes past the command load its last quad (recovery.comp).
+    uint lastQuad = (payload.baseVertex >> 2u) + quads - 1u;
+#endif
     for (uint group = 0u; group < uint(_FLW_TASK_QUADS / _FLW_MESH_QUADS); ++group) {
         uint firstQuad = payload.firstQuad + group * _FLW_MESH_QUADS;
         uint count = firstQuad < quads ? min(uint(_FLW_MESH_QUADS), quads - firstQuad) : 0u;
@@ -39,7 +43,7 @@ void main() {
         bool evaluateVertex = lane < count * 4u;
 #ifdef _FLW_TASK_DEPTH_SAFE
         if (evaluateVertex && _flw_taskPhase == 2u) {
-            evaluateVertex = (payload.visibility[(firstVertex >> 2u) + (lane >> 2u)].x & 3u) == 3u;
+            evaluateVertex = (payload.visibility[min((firstVertex >> 2u) + (lane >> 2u), lastQuad)].x & 3u) == 3u;
         }
 #endif
         if (evaluateVertex) {
@@ -55,7 +59,7 @@ void main() {
 #ifdef _FLW_TASK_DEPTH_SAFE
         if (lane < count && _flw_taskPhase == 2u) {
             // The recovery compute already tested current depth; only its accepted quads need pack vertex work.
-            test.x = (payload.visibility[(firstVertex >> 2u) + lane].x & 3u) == 3u ? 1u : 2u;
+            test.x = (payload.visibility[min((firstVertex >> 2u) + lane, lastQuad)].x & 3u) == 3u ? 1u : 2u;
         } else
 #endif
         if (lane < count) {

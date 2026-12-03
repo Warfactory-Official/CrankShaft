@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout.*;
@@ -58,6 +59,7 @@ public class VkPrograms extends AtomicReferenceCounted {
     @Nullable
     private static VkPrograms instance;
     private static boolean activeBindlessTextures;
+    private static @Nullable Function<VkPrograms, VkMeshTerrainPrograms> meshTerrainFactory;
 
     public enum InstanceRoute {
         INDIRECT,
@@ -87,6 +89,7 @@ public class VkPrograms extends AtomicReferenceCounted {
     private final VkTerrainPrograms terrain;
     private final ProgramVersions<VkAsyncBuilds.Build<?>[]> cull = new ProgramVersions<>(VkAsyncBuilds.GROUP);
     private final Map<GpuProgramKey, VkComputePipeline> gpuComputePipelines = new HashMap<>();
+    private final @Nullable VkMeshTerrainPrograms meshTerrain;
     @Nullable
     private VkComputePipeline applyPipeline;
     @Nullable
@@ -106,7 +109,7 @@ public class VkPrograms extends AtomicReferenceCounted {
         this.sources = sources;
         depthFormat = VkContext.mainDepthFormat();
         uber = new VkUberPipelines(depthFormat);
-        oit = new VkOitPipelines(depthFormat);
+        oit = new VkOitPipelines(depthFormat, VkContext.mainColorFormat());
         terrain = new VkTerrainPrograms(sources, depthFormat);
         hiZRoute = VkCaps.MULTI_MIP_HIZ && ProgramAvailability.allows(ProgramAvailability.Feature.HIZ_MULTI)
                 ? HiZRoute.MULTI_MIP
@@ -127,6 +130,18 @@ public class VkPrograms extends AtomicReferenceCounted {
         scatterUploads = VkCaps.MAX_PER_STAGE_DESCRIPTOR_STORAGE_BUFFERS >= 3
                 && VkCaps.canComputeWorkgroup(32, 1, 1)
                 && ProgramAvailability.allows(ProgramAvailability.Feature.INSTANCE_SCATTER);
+        meshTerrain = meshTerrainFactory != null && VkCaps.MESH_SHADER_NEGOTIATED ? meshTerrainFactory.apply(this) : null;
+    }
+
+    /**
+     * Mesh terrain tier registration at backend initialization, before the first program set.
+     */
+    public static void registerMeshTerrain(Function<VkPrograms, VkMeshTerrainPrograms> factory) {
+        meshTerrainFactory = factory;
+    }
+
+    public @Nullable VkMeshTerrainPrograms meshTerrain() {
+        return meshTerrain;
     }
 
     public InstanceRoute instanceRoute() {
@@ -555,6 +570,7 @@ public class VkPrograms extends AtomicReferenceCounted {
         gpuComputePipelines.values().forEach(VkComputePipeline::delete);
         gpuComputePipelines.clear();
         VkAsyncBuilds.join();
+        if (meshTerrain != null) meshTerrain.delete();
         cull.release();
         if (applyPipeline != null) {
             applyPipeline.delete();

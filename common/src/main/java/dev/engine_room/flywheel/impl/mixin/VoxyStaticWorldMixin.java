@@ -1,7 +1,5 @@
 package dev.engine_room.flywheel.impl.mixin;
 
-#if MC >= 26.3
-
 import dev.engine_room.flywheel.impl.compat.VoxyStaticVisuals;
 import dev.engine_room.flywheel.impl.far.VoxyStaticSections;
 import me.cortex.voxy.client.core.VoxyRenderSystem;
@@ -35,5 +33,3 @@ abstract class VoxyStaticWorldMixin implements VoxyStaticVisuals.WorldAccess {
         flywheel$staticSections().close();
     }
 }
-
-#endif

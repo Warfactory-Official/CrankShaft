@@ -1,7 +1,7 @@
 package dev.engine_room.flywheel.impl.compat;
 
 import com.mojang.renderpearl.backend.opengl.GlTexture;
-import com.seibel.distanthorizons.core.render.RenderParams;
+import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticMeshes;
@@ -50,7 +50,7 @@ public final class DhStaticDrawProvider implements DhStaticVisuals.DrawProvider 
     }
 
     @Override
-    public void draw(FarStaticMeshes meshes, List<DhStaticVisuals.Batch> batches, RenderParams params) {
+    public void draw(FarStaticMeshes meshes, List<DhStaticVisuals.Batch> batches, DhApiRenderParam params) {
         if (draw == null) draw = new FarStaticDraw(false);
         var mc = Minecraft.getInstance();
         var context = VisualizationManagerImpl.getOrThrow(mc.level).currentFrameContext();

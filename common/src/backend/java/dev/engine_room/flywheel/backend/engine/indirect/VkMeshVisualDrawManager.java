@@ -172,10 +172,10 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
     void drawSolid(VkCommandBuffer cmd, GpuBufferSlice projection, GpuBufferSlice dynamicTransforms,
                    GpuBufferSlice fog, GpuBufferSlice lights, GpuBuffer globals, GpuBufferSlice renderOriginSlice,
                    TextureManager textureManager, long overlayView, long overlaySampler, long lightmapView,
-                   boolean pass2) {
+                   int colorFormat, boolean pass2) {
         if (pass2) {
             super.drawSolid(cmd, projection, dynamicTransforms, fog, lights, globals, renderOriginSlice,
-                    textureManager, overlayView, overlaySampler, lightmapView, true);
+                    textureManager, overlayView, overlaySampler, lightmapView, colorFormat, true);
             return;
         }
         if (meshMultiDraws.isEmpty()) {
@@ -194,7 +194,7 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
         for (MeshDrawRun multiDraw : meshMultiDraws) {
             Material material = multiDraw.material();
             var selection = meshVisualPipelines().solidPipeline(multiDraw.type(), material, multiDraw.embedded(),
-                    COLOR_FORMAT, programs.depthFormat());
+                    colorFormat, programs.depthFormat());
             if (selection == null) {
                 skipped(multiDraw.start(), multiDraw.end());
                 continue;
@@ -269,12 +269,18 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
     @Override
     void drawMlabProducerGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
                                   VkMlabBuffers mlab) {
-        drawMlabProducerGeometry(oitMode, cmd, f, mlab, meshOitMultiDraws);
-        drawMlabProducerGeometry(oitMode, cmd, f, mlab, meshOitAdditiveMultiDraws);
+        drawMlabGeometry(oitMode, cmd, f, mlab, meshOitMultiDraws #if MC < 26.3 , null #endif);
     }
 
-    private void drawMlabProducerGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
-                                          VkMlabBuffers mlab, List<MeshDrawRun> draws) {
+    @Override
+    void drawMlabEmissionGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
+                                  VkMlabBuffers mlab #if MC < 26.3 , Runnable layers #endif) {
+        drawMlabGeometry(oitMode, cmd, f, mlab, meshOitAdditiveMultiDraws #if MC < 26.3 , layers #endif);
+    }
+
+    private void drawMlabGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
+                                  VkMlabBuffers mlab, List<MeshDrawRun> draws
+                                  #if MC < 26.3 , @Nullable Runnable layers #endif) {
         if (draws.isEmpty()) {
             return;
         }
@@ -309,6 +315,9 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
             writeLight(fs);
             writer.uniform(18, f.fog()).uniform(19, f.lights()).uniform(22, f.renderOriginSlice());
             mlab.bind(writer);
+            #if MC < 26.3
+            if (layers != null) layers.run();
+            #endif
             writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             drawCovered(cmd, pipeline, in, multiDraw, selection.generation());
         }
@@ -326,7 +335,7 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
         if (triCount == 0) {
             return true;
         }
-        VkMeshPipeline pipeline = meshVisualPipelines().crumblingPipeline(instanceType, COLOR_FORMAT,
+        VkMeshPipeline pipeline = meshVisualPipelines().crumblingPipeline(instanceType, cf.colorFormat(),
                 programs.depthFormat());
         if (pipeline == null) {
             ShaderWarmup.skipped(draw.material(), instanceType);

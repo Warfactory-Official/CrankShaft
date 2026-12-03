@@ -126,8 +126,6 @@ void main() {
     _flw_writeDepthRange(linearDepth, gl_FragCoord.z);
     #elif defined(_FLW_MLAB_EMISSION)
     _flw_mlabEmit(color.rgb * color.a, gl_FragCoord.z);
-    #elif defined(_FLW_OIT_EMISSION) && defined(_FLW_OIT_INSERT)
-    _flw_mlabInsertPremul(color.rgb * color.a, 0., gl_FragCoord.z);
     #elif defined(_FLW_OIT_EMISSION)
     _flw_oitEmitAdditive(color.rgb * color.a, linearDepth);
     #else

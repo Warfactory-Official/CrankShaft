@@ -18,7 +18,6 @@ import io.github.douira.glsl_transformer.ast.transform.JobParameters;
 import io.github.douira.glsl_transformer.ast.transform.SingleASTTransformer;
 import io.github.douira.glsl_transformer.ast.traversal.ASTBaseVisitor;
 
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -93,26 +92,7 @@ final class FarVoxyNormals {
     }
 
     static Set<FunctionDefinition> reachable(Root root) {
-        return reachable(root, "voxy_emitFragment");
-    }
-
-    static Set<FunctionDefinition> reachable(Root root, String entry) {
-        var functions = root.nodeIndex.getStream(FunctionDefinition.class).toList();
-        var byName = functions.stream().collect(Collectors.groupingBy(
-                candidate -> candidate.getFunctionPrototype().getName().getName()));
-        var calls = root.nodeIndex.getStream(FunctionCallExpression.class).toList();
-        Set<FunctionDefinition> reachable = new HashSet<>();
-        var queued = new ArrayList<>(byName.get(entry));
-        for (int i = 0; i < queued.size(); i++) {
-            var caller = queued.get(i);
-            if (!reachable.add(caller)) continue;
-            for (var call : calls) {
-                if (call.hasAncestor(caller) && call.getFunctionName() != null) {
-                    queued.addAll(byName.getOrDefault(call.getFunctionName().getName(), List.of()));
-                }
-            }
-        }
-        return reachable;
+        return GlslScopes.reachable(root, "voxy_emitFragment");
     }
 
     /**

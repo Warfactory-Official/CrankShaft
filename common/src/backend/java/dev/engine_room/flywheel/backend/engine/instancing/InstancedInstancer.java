@@ -146,9 +146,7 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
             uploadHistory(kept, count);
         }
         historyDiffers = keepHistory;
-        uploadedCount = count;
-        freshFrom = Integer.MAX_VALUE;
-        remapped = false;
+        finishInstanceUpload(count);
         texelsValid = true;
         texelsReady = true;
     }
@@ -233,6 +231,38 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
         uploadMoved(moved, count);
         moved.clear();
         movesTracked = true;
+    }
+
+    /** Gather only changed occupants before a producer overwrites its current instance buffer. */
+    protected final void gatherMovedHistory(int count) {
+        int kept = Math.min(Math.min(uploadedCount, count), freshFrom);
+        for (int i = changed.nextSetBit(0); i >= 0 && i < kept; i = changed.nextSetBit(i + 1)) {
+            moved.set(i);
+        }
+        if (moved.length() > kept) moved.clear(kept, moved.length());
+        if (!moved.isEmpty()) {
+            prepareHistory(count);
+            for (int start = moved.nextSetBit(0); start >= 0; ) {
+                int from = remapped ? previous[start] : start;
+                int end = moved.nextClearBit(start);
+                if (remapped) {
+                    int run = start + 1;
+                    while (run < end && previous[run] == from + run - start) run++;
+                    end = run;
+                }
+                copyHistory(from, start, end - start);
+                start = moved.nextSetBit(end);
+            }
+            uploadMoved(moved, count);
+            moved.clear();
+        }
+        movesTracked = true;
+    }
+
+    protected final void finishInstanceUpload(int count) {
+        uploadedCount = count;
+        freshFrom = Integer.MAX_VALUE;
+        remapped = false;
     }
 
     protected void uploadMoved(BitSet bits, int count) {
@@ -360,6 +390,7 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
             }
             changed.clear();
             texelsValid = false;
+            onTrackedCompaction(writePos);
             if (!remapped) {
                 if (previous.length < fresh) {
                     previous = new int[fresh];
@@ -418,6 +449,10 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
                  .clear();
         handles.subList(newSize, oldSize)
                .clear();
+    }
+
+    /** Tracked compaction changes upload locations independently of the moved-instance bits. */
+    protected void onTrackedCompaction(int firstShifted) {
     }
 
     @Override

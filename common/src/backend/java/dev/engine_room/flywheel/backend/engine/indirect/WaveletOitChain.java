@@ -129,7 +129,8 @@ public final class WaveletOitChain {
         submitProducerPass(frame, framebuffer.accumulateDescriptor(depthView), OitMode.EVALUATE, false, chunks, ber,
                 #if MC < 26.3 fabulous, #endif terrain, nativeReplay, producer, mainProducer, mainTarget);
 
-        hasAdditive |= nativeReplay != null && nativeReplay.hasAdditive();
+        hasAdditive |= nativeReplay != null && nativeReplay.hasAdditive()
+                || mainProducer != null && mainProducer.hasEmission();
 
         // Before the depth writeback: the nearest OIT depth would cull emission behind it.
         if (hasAdditive) {
@@ -239,9 +240,10 @@ public final class WaveletOitChain {
         if (nativeReplay != null) {
             nativeReplay.replayWavelet(descriptor, mode, additive, framebuffer, f);
         }
-        if (mainProducer != null && !additive) {
+        if (mainProducer != null && (!additive || mainProducer.hasEmission())) {
             try (var state = FarGlState.capture()) {
-                var window = mainProducers.borrowedPass(mainTarget, mode, null);
+                var window = additive ? mainProducers.borrowedEmission(mainTarget, null, () -> {
+                }) : mainProducers.borrowedPass(mainTarget, mode, null);
                 window.bind();
                 mainProducer.draw(window);
             }

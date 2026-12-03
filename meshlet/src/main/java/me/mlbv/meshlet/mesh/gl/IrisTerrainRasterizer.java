@@ -9,8 +9,6 @@ import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import dev.engine_room.flywheel.backend.Samplers;
-import dev.engine_room.flywheel.backend.compile.FlwPrograms;
-import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.backend.engine.terrain.*;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
@@ -19,7 +17,6 @@ import dev.engine_room.flywheel.backend.gl.buffer.GlBuffer;
 import dev.engine_room.flywheel.backend.gl.buffer.GlBufferType;
 import dev.engine_room.flywheel.backend.gl.buffer.GlBufferUsage;
 import dev.engine_room.flywheel.backend.gl.buffer.GlResidentBuffer;
-import dev.engine_room.flywheel.backend.gl.shader.MeshGlPrograms;
 import dev.engine_room.flywheel.compat.backend.RenderPassOps;
 import dev.engine_room.flywheel.iris.compile.GuestPipelines;
 import dev.engine_room.flywheel.iris.compile.GuestProgram;
@@ -31,20 +28,19 @@ import net.irisshaders.iris.shadows.ShadowRenderer;
 import net.irisshaders.iris.uniforms.CapturedRenderingState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureAtlas;
-import net.minecraft.resources.Identifier;
 import org.lwjgl.opengl.*;
 import org.lwjgl.system.MemoryUtil;
 
-import java.util.List;
 #if MC < 26.3
 import java.util.Optional;
 import java.util.OptionalDouble;
 #endif
 
-final class IrisTerrainRasterizer {
+final class IrisTerrainRasterizer implements TerrainMeshDrawStrategy {
     private static final int SHADER_GLOBAL_ACCESS_BARRIER_BIT_NV = 0x10;
     private static final int OPAQUE_COMMANDS = ModelQuadFacing.COUNT * RenderRegion.REGION_SIZE;
     private static final int TRANSLUCENT_COMMANDS = RenderRegion.REGION_SIZE;
+    private final GlMeshPipelines pipelines;
     private final GlResidentAddressCache addresses = new GlResidentAddressCache();
     private final Reference2ObjectOpenHashMap<GpuBuffer, GlResidentBuffer> visibility = new Reference2ObjectOpenHashMap<>();
     private final GlResidentBuffer geometryPointers = new GlResidentBuffer();
@@ -59,16 +55,14 @@ final class IrisTerrainRasterizer {
     private MemoryBlock receivers = MemoryBlock.malloc(8);
     private int[] runs = new int[4];
     private int runCount;
-    private int converter;
-    private int converterQuads;
-    private int recovery;
-    private int recoveryQuads;
-    private int recoveryRun;
-    private int recoveryDepth;
-    private int compactor;
     private boolean runsWritten;
 
-    void draw(TerrainDrawDispatcher dispatcher, int passIndex) {
+    IrisTerrainRasterizer(GlMeshPipelines pipelines) {
+        this.pipelines = pipelines;
+    }
+
+    @Override
+    public void draw(TerrainDrawDispatcher dispatcher, int passIndex) {
         boolean oit = passIndex >= 2;
         int count = oit ? dispatcher.translucentRegionBatch.count : dispatcher.boundBatch.count;
         int maxIndices = oit ? dispatcher.translucentRegionBatch.maxIndexCount : dispatcher.boundBatch.maxIndexCount;
@@ -118,33 +112,32 @@ final class IrisTerrainRasterizer {
         GL30C.glBindBufferRange(GL31C.GL_UNIFORM_BUFFER, 7, sceneBuffer.handle(), 0, sceneBytes);
         // Convert once for wavelet depth-range or for the independent single-pass deferred capture.
         if (!oit || passIndex == 2 || passIndex == 5) {
-            ensureConverter();
+            var converter = pipelines.converter();
             GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT
                     | SHADER_GLOBAL_ACCESS_BARRIER_BIT_NV);
-            GlStateTracker.useProgram(converter);
-            GL30C.glUniform1ui(converterQuads, program.meshTaskQuads());
+            GlStateTracker.useProgram(converter.program());
+            GL30C.glUniform1ui(converter.quadsPerTask(), program.meshTaskQuads());
             GL43C.glDispatchCompute(runCount, 1, 1);
             GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT | GL42C.GL_COMMAND_BARRIER_BIT
                     | SHADER_GLOBAL_ACCESS_BARRIER_BIT_NV);
             if (!shadow && !oit && dispatcher.boundPhase == 2) {
                 runsWritten = true;
-                ensureRecovery();
-                GlStateTracker.useProgram(recovery);
-                GL30C.glUniform1ui(recoveryQuads, program.meshTaskQuads());
+                var recovery = pipelines.recovery();
+                GlStateTracker.useProgram(recovery.program());
+                GL30C.glUniform1ui(recovery.quadsPerTask(), program.meshTaskQuads());
                 if (GuestTerrainGate.CACHE_RECOVERY) {
-                    GL20C.glUniform1i(recoveryDepth, Samplers.DEPTH_PYRAMID.number);
+                    GL20C.glUniform1i(recovery.taskDepth(), Samplers.DEPTH_PYRAMID.number);
                     Samplers.DEPTH_PYRAMID.makeActive();
                     GlStateManager._bindTexture(GuestTerrainGate.meshDepthTexture);
                 }
                 GlBufferType.DISPATCH_INDIRECT_BUFFER.bind(runBuffer.handle());
                 for (int run = 0; run < runCount; run++) {
-                    GL30C.glUniform1ui(recoveryRun, run);
+                    GL30C.glUniform1ui(recovery.runIndex(), run);
                     GL43C.glDispatchComputeIndirect((long) run * 32 + 16);
                 }
                 GL42C.glMemoryBarrier(GL42C.GL_COMMAND_BARRIER_BIT | SHADER_GLOBAL_ACCESS_BARRIER_BIT_NV);
                 if (compact) {
-                    ensureCompactor();
-                    GlStateTracker.useProgram(compactor);
+                    GlStateTracker.useProgram(pipelines.compactor());
                     GL43C.glDispatchCompute(runCount, 1, 1);
                     GL42C.glMemoryBarrier(GL42C.GL_COMMAND_BARRIER_BIT | SHADER_GLOBAL_ACCESS_BARRIER_BIT_NV);
                     commands = compactedCommands;
@@ -263,28 +256,8 @@ final class IrisTerrainRasterizer {
         runs[offset + 3] = 0;
     }
 
-    private void ensureConverter() {
-        if (converter != 0) return;
-        String source = ShaderAssembly.assemble(ctx -> {
-            ctx.requireExtension("GL_NV_gpu_shader5");
-            ctx.requireExtension("GL_NV_shader_buffer_load");
-            ctx.define("_FLW_VERTEX_WORDS", Integer.toString(TerrainVertexFormat.strideBytes() / 4));
-            if (GuestTerrainGate.CACHE_RECOVERY) ctx.define("_FLW_CACHE_RECOVERY");
-        }, List.of(FlwPrograms.SOURCES.get(Identifier.fromNamespaceAndPath("meshlet", "iris/terrain/convert.comp"))));
-        int shader = MeshGlPrograms.compileShader("iris_mesh_shader", GL43C.GL_COMPUTE_SHADER,
-                "convert terrain commands", source);
-        if (shader == 0) throw new IllegalStateException("Iris mesh command conversion did not compile");
-        converter = MeshGlPrograms.linkProgram("iris_mesh_shader", "convert terrain commands", shader);
-        if (converter != 0) GL20C.glDetachShader(converter, shader);
-        GL20C.glDeleteShader(shader);
-        if (converter == 0) throw new IllegalStateException("Iris mesh command conversion did not link");
-        converterQuads = GL20C.glGetUniformLocation(converter, "_flw_quadsPerTask");
-    }
-
-    void delete() {
-        if (converter != 0) GL20C.glDeleteProgram(converter);
-        if (recovery != 0) GL20C.glDeleteProgram(recovery);
-        if (compactor != 0) GL20C.glDeleteProgram(compactor);
+    @Override
+    public void delete() {
         compactedCommands.delete();
         receiverPointers.delete();
         receivers.free();
@@ -297,47 +270,5 @@ final class IrisTerrainRasterizer {
         addresses.clear();
         visibility.values().forEach(GlResidentBuffer::delete);
         visibility.clear();
-    }
-
-    private void ensureRecovery() {
-        if (recovery != 0) return;
-        String source = ShaderAssembly.assemble(ctx -> {
-            ctx.requireExtension("GL_NV_gpu_shader5");
-            ctx.requireExtension("GL_NV_shader_buffer_load");
-            ctx.requireExtension("GL_KHR_shader_subgroup_basic");
-            ctx.requireExtension("GL_KHR_shader_subgroup_arithmetic");
-            ctx.define("_FLW_VERTEX_WORDS", Integer.toString(TerrainVertexFormat.strideBytes() / 4));
-            if (GuestTerrainGate.CACHE_RECOVERY) ctx.define("_FLW_CACHE_RECOVERY");
-        }, List.of(FlwPrograms.SOURCES.get(Identifier.fromNamespaceAndPath("meshlet", GuestTerrainGate.CACHE_RECOVERY
-                ? "iris/terrain/recovery_cached.comp" : "iris/terrain/recovery.comp"))));
-        int shader = MeshGlPrograms.compileShader("iris_mesh_shader", GL43C.GL_COMPUTE_SHADER,
-                "filter terrain recovery", source);
-        if (shader == 0) throw new IllegalStateException("Iris mesh recovery filtering did not compile");
-        recovery = MeshGlPrograms.linkProgram("iris_mesh_shader", "filter terrain recovery", shader);
-        if (recovery != 0) GL20C.glDetachShader(recovery, shader);
-        GL20C.glDeleteShader(shader);
-        if (recovery == 0) throw new IllegalStateException("Iris mesh recovery filtering did not link");
-        recoveryQuads = GL20C.glGetUniformLocation(recovery, "_flw_quadsPerTask");
-        recoveryRun = GL20C.glGetUniformLocation(recovery, "_flw_runIndex");
-        recoveryDepth = GL20C.glGetUniformLocation(recovery, "_flw_taskDepth");
-    }
-
-    private void ensureCompactor() {
-        if (compactor != 0) return;
-        String source = ShaderAssembly.assemble(ctx -> {
-            ctx.requireExtension("GL_NV_gpu_shader5");
-            ctx.requireExtension("GL_NV_shader_buffer_load");
-            ctx.requireExtension("GL_KHR_shader_subgroup_basic");
-            ctx.requireExtension("GL_KHR_shader_subgroup_arithmetic");
-            ctx.define("_FLW_VERTEX_WORDS", Integer.toString(TerrainVertexFormat.strideBytes() / 4));
-            if (GuestTerrainGate.CACHE_RECOVERY) ctx.define("_FLW_CACHE_RECOVERY");
-        }, List.of(FlwPrograms.SOURCES.get(Identifier.fromNamespaceAndPath("meshlet", "iris/terrain/compact.comp"))));
-        int shader = MeshGlPrograms.compileShader("iris_mesh_shader", GL43C.GL_COMPUTE_SHADER,
-                "compact terrain recovery", source);
-        if (shader == 0) throw new IllegalStateException("Iris mesh recovery compaction did not compile");
-        compactor = MeshGlPrograms.linkProgram("iris_mesh_shader", "compact terrain recovery", shader);
-        if (compactor != 0) GL20C.glDetachShader(compactor, shader);
-        GL20C.glDeleteShader(shader);
-        if (compactor == 0) throw new IllegalStateException("Iris mesh recovery compaction did not link");
     }
 }

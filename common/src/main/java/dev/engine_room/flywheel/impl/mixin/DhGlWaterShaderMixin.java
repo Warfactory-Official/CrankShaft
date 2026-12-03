@@ -1,7 +1,7 @@
 package dev.engine_room.flywheel.impl.mixin;
 
 import com.seibel.distanthorizons.common.render.openGl.terrain.GlDhTerrainShaderProgram;
-import com.seibel.distanthorizons.core.render.RenderParams;
+import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
 import dev.engine_room.flywheel.impl.compat.NativeLodWater;
 import dev.engine_room.flywheel.impl.compat.NativeWaterRenderer;
 import dev.engine_room.flywheel.impl.compat.NativeWaterShaders;
@@ -36,10 +36,10 @@ abstract class DhGlWaterShaderMixin implements NativeWaterRenderer {
     }
 
     @Override
-    public void flywheel$prepareWater(RenderParams params) {
+    public void flywheel$prepareWater(DhApiRenderParam params) {
         int frame = frameIndexMod8;
         if (frame >= 0) frameIndexMod8 = (frame + 7) % 8;
-        ((GlDhTerrainShaderProgram) (Object) this).fillUniformData(params.apiCopy);
+        ((GlDhTerrainShaderProgram) (Object) this).fillUniformData(params);
         frameIndexMod8 = frame;
     }
 

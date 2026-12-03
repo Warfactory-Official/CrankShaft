@@ -142,7 +142,7 @@ public final class VkShaderTransform {
         out = decorateBlocks(out, UBO_BLOCK, match -> {
             var name = match.group(1);
             Integer b = UBO_BINDINGS.get(name);
-            if (b == null) b = TerrainOverlayPipelines.vulkanBinding(name);
+            if (b == null) b = TerrainOverlayPipelines.fixedBinding(name);
             return b == null ? null : "layout(std140, set = 0, binding = " + b + ") uniform " + name + " {";
         });
 
@@ -150,7 +150,7 @@ public final class VkShaderTransform {
             var type = match.group(1);
             var name = match.group(2);
             Integer b = SAMPLER_BINDINGS.get(name);
-            if (b == null) b = TerrainOverlayPipelines.vulkanBinding(name);
+            if (b == null) b = TerrainOverlayPipelines.fixedBinding(name);
             return b == null ? null : "layout(set = 0, binding = " + b + ") uniform " + type + " " + name + ";";
         });
 

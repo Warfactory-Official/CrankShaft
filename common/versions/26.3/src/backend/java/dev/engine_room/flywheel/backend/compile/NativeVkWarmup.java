@@ -85,7 +85,7 @@ final class NativeVkWarmup {
                     continue;
                 }
                 if (phase.insert()) {
-                    VkNativeOitPipelines.precompileInsert(base, insert, compatibility);
+                    VkNativeOitPipelines.precompileInsert(base, insert, phase.emission(), compatibility);
                 } else {
                     VkNativeOitPipelines.precompileWavelet(base, phase.mode(), emission, !emission, compatibility);
                 }
@@ -109,13 +109,13 @@ final class NativeVkWarmup {
                 RenderSystem.getCompiledPipeline(base);
                 continue;
             }
-            boolean producerDepth = terrain(base) || cloud(base);
+            boolean producerDepth = NativeOitPipelines.terrain(base) || cloud(base);
             VkNativeOitPipelines.precompileSeparate(base, mode, false, insert, mainDepth);
             if (producerDepth && mainDepth != PRODUCER_DEPTH) {
                 VkNativeOitPipelines.precompileSeparate(base, mode, false, insert, PRODUCER_DEPTH);
             }
-            if (insert == null && mode == OitMode.EVALUATE) {
-                VkNativeOitPipelines.precompileSeparate(base, mode, true, null, mainDepth);
+            if (mode == OitMode.EVALUATE) {
+                VkNativeOitPipelines.precompileSeparate(base, mode, true, insert, mainDepth);
             }
         }
     }
@@ -125,23 +125,18 @@ final class NativeVkWarmup {
     }
 
     private static boolean category(RenderPipeline base, VkNativeOitPass.Phase phase, boolean customClouds) {
-        boolean terrain = terrain(base);
+        boolean terrain = NativeOitPipelines.terrain(base);
         boolean cloud = cloud(base);
         return switch (phase) {
             case DEPTH_TERRAIN, COEFFICIENT_TERRAIN, EVALUATE_TERRAIN, INSERT_TERRAIN -> terrain;
             case DEPTH_CLOUD, COEFFICIENT_CLOUD, EVALUATE_CLOUD, INSERT_CLOUD -> cloud;
             case DEPTH_MAIN -> !terrain && !cloud;
             // Custom cloud callbacks use main depth and may reuse the stock cloud declarations.
-            case COEFFICIENT_MAIN, EVALUATE_MAIN, INSERT_MAIN, EMISSION_MAIN -> !terrain && (!cloud || customClouds);
+            case COEFFICIENT_MAIN, EVALUATE_MAIN, INSERT_MAIN, INSERT_EMISSION, EMISSION_MAIN ->
+                    !terrain && (!cloud || customClouds);
             case DEPTH_CUSTOM_CLOUD -> true;
             default -> throw new IllegalArgumentException("Utility phase has no native producer category: " + phase);
         };
-    }
-
-    private static boolean terrain(RenderPipeline base) {
-        var vertex = base.getShaders().get(ShaderType.VERTEX);
-        return vertex.getNamespace().equals("sodium")
-                || vertex.getNamespace().equals("minecraft") && vertex.getPath().equals("core/terrain");
     }
 
     private static boolean cloud(RenderPipeline base) {

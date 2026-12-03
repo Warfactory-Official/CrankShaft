@@ -35,4 +35,4 @@ void main() {
             * GI_LIGHT_BLOCK_INTENSITY, 0.0);
 }
 
-/* RENDERTARGETS: 17 */
+/* RENDERTARGETS: 16 */

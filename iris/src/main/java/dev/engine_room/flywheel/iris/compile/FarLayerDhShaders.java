@@ -1,8 +1,8 @@
 package dev.engine_room.flywheel.iris.compile;
 
+import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
-import io.github.douira.glsl_transformer.ast.node.Version;
 import io.github.douira.glsl_transformer.ast.node.declaration.TypeAndInitDeclaration;
 import dev.engine_room.flywheel.api.material.Transparency;
 import io.github.douira.glsl_transformer.ast.node.expression.unary.FunctionCallExpression;
@@ -21,8 +21,7 @@ public final class FarLayerDhShaders {
     public static String vertex(String source) {
         var parser = GuestShaders.versionedTransformer();
         parser.setTransformation((tree, root) -> {
-            if (tree.getVersionStatement().version.compareTo(Version.fromNumber(430)) < 0)
-                tree.getVersionStatement().version = Version.fromNumber(430);
+            GuestShaders.requireFarVersion(tree);
             GuestShaders.preamble(parser, tree,
                     compilation -> compilation.requireExtension("GL_ARB_shader_draw_parameters"));
             for (var external : tree.getChildren()) {
@@ -38,7 +37,7 @@ public final class FarLayerDhShaders {
                     call.replaceByAndDelete(parser.parseExpression(root, "_flw_farLayerInit()"));
             }
             var library = new Compilation();
-            library.version(GuestShaders.glslVersion());
+            library.version(ShaderAssembly.glslVersion());
             library.appendComponent(new RawSource("far layer records", FarLayerPixels.HITS));
             library.appendComponent(new RawSource("far layer DH inputs", INPUTS));
             var declarations = parser.parseTranslationUnit(root, library.assembledSource());
@@ -57,10 +56,9 @@ public final class FarLayerDhShaders {
     private static String fragment(String source, boolean[] materialMaps) {
         var parser = GuestShaders.versionedTransformer();
         parser.setTransformation((tree, root) -> {
-            if (tree.getVersionStatement().version.compareTo(Version.fromNumber(430)) < 0)
-                tree.getVersionStatement().version = Version.fromNumber(430);
+            GuestShaders.requireFarVersion(tree);
             var library = new Compilation();
-            library.version(GuestShaders.glslVersion());
+            library.version(ShaderAssembly.glslVersion());
             FarVoxyNormals.patchDhGeometry(parser, tree);
             materialMaps[0] = FarMaterialTextures.redirect(parser, tree, root, "_flw_farLayerUv");
             library.appendComponent(new RawSource("far layer coverage", """

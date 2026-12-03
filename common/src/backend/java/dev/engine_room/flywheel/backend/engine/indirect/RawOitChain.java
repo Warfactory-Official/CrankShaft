@@ -55,8 +55,13 @@ public final class RawOitChain implements AutoCloseable {
         return new RawOitChain(framebuffer, insert);
     }
 
+    private static final OitMode[] WAVELET = {OitMode.DEPTH_RANGE, OitMode.GENERATE_COEFFICIENTS, OitMode.EVALUATE};
     private final EnumMap<OitInsertMode, AsyncGlProgram> resolves = new EnumMap<>(OitInsertMode.class);
+    private final EnumMap<OitInsertMode, AsyncGlProgram> emissionResolves = new EnumMap<>(OitInsertMode.class);
     private @Nullable AsyncGlProgram composite;
+    private @Nullable AsyncGlProgram compositeEmission;
+    // Emission over the pixels the wavelet composite discards: no occluding layer.
+    private @Nullable AsyncGlProgram emissionComposite;
     private @Nullable AsyncGlProgram depthWrite;
     private @Nullable ShaderSources sources;
     private int framebufferId;
@@ -67,30 +72,41 @@ public final class RawOitChain implements AutoCloseable {
     private int snapshotHeight;
 
     /**
-     * Requests only the selected resolve and publishes no incomplete group. Null selects wavelet.
+     * Requests only the selected resolve and publishes no incomplete group. Null selects wavelet. {@code emission}:
+     * frames with emissive producers, whose emission window the resolve adds.
      */
-    public boolean ready(@Nullable OitInsertMode mode) {
+    public boolean ready(@Nullable OitInsertMode mode, boolean emission) {
         if (sources != FlwPrograms.SOURCES) {
             closePrograms();
             sources = FlwPrograms.SOURCES;
         }
         if (depthWrite == null) depthWrite = depthProgram();
-        boolean snapshotReady = snapshotReady();
+        boolean ready = snapshotReady() && depthWrite.get() != null;
         if (mode == null) {
-            if (composite == null) {
-                var fragment = stage();
-                RawOitShaders.append(fragment, "internal/wavelet.glsl", "internal/oit_composite.frag");
-                composite = program("composite", fragment);
+            if (composite == null) composite = compositeProgram("composite", false, "internal/oit_composite.frag");
+            ready &= composite.get() != null && NoiseTextures.BLUE_NOISE != null;
+            if (!emission) return ready;
+            if (compositeEmission == null) {
+                compositeEmission = compositeProgram("composite_emission", true, "internal/oit_composite.frag");
+                emissionComposite = compositeProgram("emission", false, "internal/oit_emission.frag");
             }
-            return snapshotReady && composite.get() != null && depthWrite.get() != null && NoiseTextures.BLUE_NOISE != null;
+            return ready && compositeEmission.get() != null && emissionComposite.get() != null;
         }
-        var resolve = resolves.computeIfAbsent(mode, selected -> {
+        var resolve = (emission ? emissionResolves : resolves).computeIfAbsent(mode, selected -> {
             var fragment = stage();
             RenderPassShaders.mlabResolveDefines(fragment, selected);
+            if (emission) RenderPassShaders.EMISSION_PRODUCER.accept(fragment);
             RawOitShaders.append(fragment, "internal/mlab.glsl", "internal/mlab_resolve.frag");
-            return program(selected.name(), fragment);
+            return program(selected.name() + (emission ? "_emission" : ""), fragment);
         });
-        return snapshotReady && resolve.get() != null && depthWrite.get() != null;
+        return ready && resolve.get() != null;
+    }
+
+    private static AsyncGlProgram compositeProgram(String label, boolean emission, String path) {
+        var fragment = stage();
+        if (emission) RenderPassShaders.EMISSION_PRODUCER.accept(fragment);
+        RawOitShaders.append(fragment, "internal/wavelet.glsl", path);
+        return program(label, fragment);
     }
 
     /**
@@ -152,34 +168,47 @@ public final class RawOitChain implements AutoCloseable {
     }
 
     /**
-     * Returns false without taking ownership while asynchronous resolve programs are pending.
+     * Returns false without taking ownership while asynchronous resolve programs are pending. {@code emission}: the
+     * producer also receives the emission window after the occluding passes.
      */
-    public boolean render(RawOitTarget target, @Nullable OitInsertMode mode, Consumer<RawOitPass> producer) {
-        if (!ready(mode)) return false;
+    public boolean render(RawOitTarget target, @Nullable OitInsertMode mode, boolean emission,
+                          Consumer<RawOitPass> producer) {
+        if (!ready(mode, emission)) return false;
         try (var _ = FarGlState.capture()) {
             prepare(target.width(), target.height(), mode);
             captureOpaque(target);
             if (mode == null) {
-                for (OitMode pass : new OitMode[]{OitMode.DEPTH_RANGE, OitMode.GENERATE_COEFFICIENTS, OitMode.EVALUATE}) {
+                for (OitMode pass : WAVELET) {
                     attachWavelet(target, pass);
                     if (pass == OitMode.DEPTH_RANGE)
                         clear(0, -Float.MAX_VALUE, -Float.MAX_VALUE, 0, 0);
                     else for (int i = 0; i < (pass == OitMode.GENERATE_COEFFICIENTS ? 4 : 1); i++)
                         clear(i, 0, 0, 0, 0);
-                    var window = new RawOitPass(target, pass, null, opaqueDepth,
-                            () -> bindProducer(target, pass, null));
+                    var window = new RawOitPass(target, pass, null, false, opaqueDepth,
+                            () -> bindProducer(target, pass, null, false));
                     window.bind();
                     producer.accept(window);
                     GL42C.glMemoryBarrier(GL42C.GL_FRAMEBUFFER_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
                 }
             } else {
                 insert.beginStorage(mode, target.width(), target.height(), 0);
-                var window = new RawOitPass(target, null, mode, opaqueDepth, () -> bindProducer(target, null, mode));
+                var window = new RawOitPass(target, null, mode, false, opaqueDepth,
+                        () -> bindProducer(target, null, mode, false));
                 window.bind();
                 producer.accept(window);
                 GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
             }
-            resolve(target, mode);
+            if (emission) {
+                framebuffer.prepareEmission();
+                attach(target, id(framebuffer.emissionView()));
+                clear(0, 0, 0, 0, 0);
+                var window = borrowedEmission(target, mode, () -> {
+                });
+                window.bind();
+                producer.accept(window);
+                GL42C.glMemoryBarrier(GL42C.GL_FRAMEBUFFER_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+            }
+            resolve(target, mode, emission);
         }
         return true;
     }
@@ -198,7 +227,20 @@ public final class RawOitChain implements AutoCloseable {
      * Rebinds borrowed producer attachments/read textures/storage; never starts or finishes a separate graph.
      */
     public RawOitPass borrowedPass(RawOitTarget target, @Nullable OitMode wavelet, @Nullable OitInsertMode mode) {
-        return new RawOitPass(target, wavelet, mode, opaqueDepth, () -> bindProducer(target, wavelet, mode));
+        return new RawOitPass(target, wavelet, mode, false, opaqueDepth,
+                () -> bindProducer(target, wavelet, mode, false));
+    }
+
+    /**
+     * The emission window into the chain's emission target, after its occluding passes; {@code hostBindings} adds
+     * what the host's resolve also reads (26.2: the insert resolve's Fabulous layers).
+     */
+    public RawOitPass borrowedEmission(RawOitTarget target, @Nullable OitInsertMode mode, Runnable hostBindings) {
+        OitMode wavelet = mode == null ? OitMode.EVALUATE : null;
+        return new RawOitPass(target, wavelet, mode, true, opaqueDepth, () -> {
+            bindProducer(target, wavelet, mode, true);
+            hostBindings.run();
+        });
     }
 
     private void captureOpaque(RawOitTarget target) {
@@ -213,8 +255,10 @@ public final class RawOitChain implements AutoCloseable {
         GL42C.glMemoryBarrier(GL42C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
     }
 
-    private void bindProducer(RawOitTarget target, @Nullable OitMode wavelet, @Nullable OitInsertMode mode) {
-        if (mode == null) attachWavelet(target, wavelet);
+    private void bindProducer(RawOitTarget target, @Nullable OitMode wavelet, @Nullable OitInsertMode mode,
+                              boolean emission) {
+        if (emission) attach(target, id(framebuffer.emissionView()));
+        else if (mode == null) attachWavelet(target, wavelet);
         else attach(target, target.color());
         GlStateManager._viewport(0, 0, target.width(), target.height());
         // Host setup uses raw setters; reinstall the producer contract through tracked entry points.
@@ -229,16 +273,18 @@ public final class RawOitChain implements AutoCloseable {
         GlStateManager._depthMask(false);
         GlStateManager._disableCull();
         stencil(target);
-        int outputs = wavelet == OitMode.GENERATE_COEFFICIENTS ? 4 : 1;
+        // Inserts write storage only; wavelet and emission targets add.
+        boolean color = mode == null || emission;
+        int outputs = wavelet == OitMode.GENERATE_COEFFICIENTS && !emission ? 4 : 1;
         for (int i = 0; i < outputs; i++) {
             GlStateManager.COLOR_MASK[i] = -1;
             #if MC >= 26.3
-            GlStateManager.BLEND_ENABLE[i] = mode != null;
+            GlStateManager.BLEND_ENABLE[i] = !color;
             #else
-            if (i == 0) GlStateManager.BLEND[0].mode.enabled = mode != null;
+            if (i == 0) GlStateManager.BLEND[0].mode.enabled = !color;
             #endif
-            GlStateManager._colorMask(i, mode == null ? 15 : 0);
-            if (mode == null) GlStateManager._enableBlend(i);
+            GlStateManager._colorMask(i, color ? 15 : 0);
+            if (color) GlStateManager._enableBlend(i);
             else GlStateManager._disableBlend(i);
         }
         #if MC >= 26.3
@@ -265,7 +311,7 @@ public final class RawOitChain implements AutoCloseable {
             for (int i = 0; i < 4; i++) texture(RawOitShaders.COEFFICIENT_UNIT + i, framebuffer.coefficientsView(i));
     }
 
-    private void resolve(RawOitTarget target, @Nullable OitInsertMode mode) {
+    private void resolve(RawOitTarget target, @Nullable OitInsertMode mode, boolean emission) {
         if (mode == null) {
             attach(target, target.color());
             bindWaveletReads(null);
@@ -275,6 +321,7 @@ public final class RawOitChain implements AutoCloseable {
             clear(1, -1, 0, 0, 0);
             insert.bindStorage(mode);
         }
+        if (emission) texture(RawOitShaders.EMISSION_UNIT, framebuffer.emissionView());
         GlStateManager._glBindVertexArray(vertexArray);
         GlStateManager._viewport(0, 0, target.width(), target.height());
         GlStateManager._disableDepthTest();
@@ -294,12 +341,21 @@ public final class RawOitChain implements AutoCloseable {
             GlStateManager._colorMask(1, 15);
         }
         GlStateManager._blendEquationSeparate(GL14C.GL_FUNC_ADD, GL14C.GL_FUNC_ADD);
-        GlStateManager._blendFuncSeparate(mode == null ? GL11C.GL_SRC_ALPHA : GL11C.GL_ONE,
+        // The wavelet composite writes straight colour; its emission variant and every resolve, premultiplied.
+        GlStateManager._blendFuncSeparate(mode == null && !emission ? GL11C.GL_SRC_ALPHA : GL11C.GL_ONE,
                 GL11C.GL_ONE_MINUS_SRC_ALPHA, GL11C.GL_ONE, GL11C.GL_ONE_MINUS_SRC_ALPHA);
-        GlProgram program = mode == null ? composite.get() : resolves.get(mode).get();
+        GlProgram program = mode == null ? (emission ? compositeEmission : composite).get()
+                : (emission ? emissionResolves : resolves).get(mode).get();
         program.bind();
         RawOitShaders.samplers(program);
         GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
+        if (mode == null && emission) {
+            GlStateManager._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
+            program = emissionComposite.get();
+            program.bind();
+            RawOitShaders.samplers(program);
+            GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
+        }
 
         GL42C.glMemoryBarrier(GL42C.GL_FRAMEBUFFER_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
         attach(target, target.color());
@@ -420,12 +476,18 @@ public final class RawOitChain implements AutoCloseable {
 
     private void closePrograms() {
         if (composite != null) composite.close();
+        if (compositeEmission != null) {
+            compositeEmission.close();
+            emissionComposite.close();
+        }
         if (depthWrite != null) depthWrite.close();
         if (snapshotBuild != null) snapshotBuild.close();
         snapshotBuild = null;
         resolves.values().forEach(AsyncGlProgram::close);
         resolves.clear();
-        composite = depthWrite = null;
+        emissionResolves.values().forEach(AsyncGlProgram::close);
+        emissionResolves.clear();
+        composite = compositeEmission = emissionComposite = depthWrite = null;
     }
 
     @Override

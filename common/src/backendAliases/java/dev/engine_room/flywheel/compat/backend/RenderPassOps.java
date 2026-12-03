@@ -4,7 +4,6 @@ package dev.engine_room.flywheel.compat.backend;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
-import dev.engine_room.flywheel.backend.compile.RenderPipelineCompiler;
 #else
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.systems.RenderPass;
@@ -12,6 +11,7 @@ import com.mojang.blaze3d.systems.RenderPassDescriptor;
 import com.mojang.blaze3d.textures.GpuSampler;
 import com.mojang.blaze3d.textures.GpuTextureView;
 #endif
+import dev.engine_room.flywheel.backend.compile.RenderPipelineCompiler;
 
 import java.util.function.Supplier;
 
@@ -23,7 +23,7 @@ public macro class RenderPassOps {
     }
 
     void RenderPass.setRenderPipeline(RenderPipeline pipeline) {
-        this.setPipeline(RenderPipelineCompiler.get(pipeline));
+        this.setPipeline(RenderPipelineCompiler.getForPass(pipeline, this));
     }
     #else
     RenderPassDescriptor builder(Supplier<String> label) {
@@ -40,7 +40,7 @@ public macro class RenderPassOps {
     }
 
     void RenderPass.setRenderPipeline(RenderPipeline pipeline) {
-        this.setPipeline(pipeline);
+        this.setPipeline(RenderPipelineCompiler.getForPass(pipeline, this));
     }
 
     void RenderPass.setUniform(String name, GpuTextureView texture, GpuSampler sampler) {

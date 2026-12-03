@@ -25,6 +25,26 @@ public final class RawOitShaders {
     public static final int COEFFICIENT_UNIT = 18;
     public static final int NOISE_UNIT = 22;
     public static final int ACCUMULATE_UNIT = 23;
+    public static final int EMISSION_UNIT = 24;
+    #if MC < 26.3
+    // 26.2: the insert resolve's Fabulous layers, in OitPipelines.MLAB_LAYER_SAMPLERS order.
+    public static final int LAYER_UNIT = 25;
+    #endif
+    private static final RawSource VIEW = new RawSource("raw OIT view", """
+            uniform mat4 _flw_rawInverseProjection;
+            uniform vec2 _flw_rawSize;
+            uniform bool _flw_rawZeroToOne;
+            uniform bool _flw_rawReverseZ;
+            float _flw_rawDeviceDepth(float depth) {
+                return _flw_rawReverseZ ? depth : 1.0 - depth;
+            }
+            float _flw_rawLinearDepth(float depth) {
+                vec4 view = _flw_rawInverseProjection * vec4(
+                        gl_FragCoord.xy / _flw_rawSize * 2.0 - 1.0,
+                        _flw_rawZeroToOne ? depth : depth * 2.0 - 1.0, 1.0);
+                return -view.z / view.w;
+            }
+            """);
 
     private RawOitShaders() {
     }
@@ -39,33 +59,8 @@ public final class RawOitShaders {
         else compilation.define(wavelet.define);
         compilation.define("_flw_rawLock()", insert == OitInsertMode.MLAB ? "beginInvocationInterlockARB()" : "");
         compilation.define("_flw_rawUnlock()", insert == OitInsertMode.MLAB ? "endInvocationInterlockARB()" : "");
-        compilation.appendComponent(new RawSource("raw OIT output declarations", """
-                vec4 _flw_depthRange_out;
-                vec4 _flw_coeffs0, _flw_coeffs1, _flw_coeffs2, _flw_coeffs3;
-                vec4 _flw_accumulate;
-                """ + (externalFirstOutput ? "" : "layout(location=0) out vec4 _flw_rawOut0;\n") + """
-                #ifdef _FLW_COLLECT_COEFFS
-                layout(location=1) out vec4 _flw_rawOut1;
-                layout(location=2) out vec4 _flw_rawOut2;
-                layout(location=3) out vec4 _flw_rawOut3;
-                #endif
-                """));
-        if (insert != null) append(compilation, "internal/mlab.glsl");
-        else append(compilation, "internal/wavelet.glsl", "internal/oit_producer.glsl");
-        compilation.appendComponent(new RawSource("raw OIT view and emission", """
-                uniform mat4 _flw_rawInverseProjection;
-                uniform vec2 _flw_rawSize;
-                uniform bool _flw_rawZeroToOne;
-                uniform bool _flw_rawReverseZ;
-                float _flw_rawDeviceDepth(float depth) {
-                    return _flw_rawReverseZ ? depth : 1.0 - depth;
-                }
-                float _flw_rawLinearDepth(float depth) {
-                    vec4 view = _flw_rawInverseProjection * vec4(
-                            gl_FragCoord.xy / _flw_rawSize * 2.0 - 1.0,
-                            _flw_rawZeroToOne ? depth : depth * 2.0 - 1.0, 1.0);
-                    return -view.z / view.w;
-                }
+        appendOutputs(compilation, insert, externalFirstOutput);
+        compilation.appendComponent(new RawSource("raw OIT emission", """
                 void _flw_rawBegin() {
                     #ifdef _FLW_DEPTH_RANGE
                     _flw_rawOut0 = vec4(-3.402823e38, -3.402823e38, 0.0, 0.0);
@@ -101,6 +96,55 @@ public final class RawOitShaders {
                 """));
     }
 
+    /**
+     * Appends the emission reader of the chain's finished occluding layers: {@code _flw_rawEmitAdditive} adds
+     * premultiplied light, attenuated by the layers in front of it, into the emission target. Wavelet when
+     * {@code insert} is null, else after the inserts. A host's location-0 output may supply _flw_rawOut0.
+     */
+    public static void appendEmission(Compilation compilation, @Nullable OitInsertMode insert,
+                                      boolean externalFirstOutput) {
+        compilation.define("_FLW_OIT_OUTPUTS_EXTERNAL");
+        if (insert != null) RenderPassShaders.mlabEmissionDefines(compilation, insert);
+        else {
+            compilation.define(OitMode.EVALUATE.define);
+            RenderPassShaders.EMISSION_PRODUCER.accept(compilation);
+        }
+        compilation.define("_flw_rawLock()", "");
+        compilation.define("_flw_rawUnlock()", "");
+        appendOutputs(compilation, insert, externalFirstOutput);
+        compilation.appendComponent(new RawSource("raw OIT additive emission", """
+                void _flw_rawBegin() {
+                    _flw_rawOut0 = vec4(0.0);
+                }
+                void _flw_rawEmitAdditive(vec3 premultiplied, float linearDepth, float reverseDeviceDepth) {
+                    #ifdef _FLW_MLAB_EMISSION
+                    _flw_rawOut0.rgb += premultiplied * _flw_mlabFrontTransmittance(reverseDeviceDepth);
+                    #else
+                    _flw_oitEmitAdditive(premultiplied, linearDepth);
+                    _flw_rawOut0 += _flw_accumulate;
+                    #endif
+                }
+                """));
+    }
+
+    private static void appendOutputs(Compilation compilation, @Nullable OitInsertMode insert,
+                                      boolean externalFirstOutput) {
+        compilation.appendComponent(new RawSource("raw OIT output declarations", """
+                vec4 _flw_depthRange_out;
+                vec4 _flw_coeffs0, _flw_coeffs1, _flw_coeffs2, _flw_coeffs3;
+                vec4 _flw_accumulate;
+                """ + (externalFirstOutput ? "" : "layout(location=0) out vec4 _flw_rawOut0;\n") + """
+                #ifdef _FLW_COLLECT_COEFFS
+                layout(location=1) out vec4 _flw_rawOut1;
+                layout(location=2) out vec4 _flw_rawOut2;
+                layout(location=3) out vec4 _flw_rawOut3;
+                #endif
+                """));
+        if (insert != null) append(compilation, "internal/mlab.glsl");
+        else append(compilation, "internal/wavelet.glsl", "internal/oit_producer.glsl");
+        compilation.appendComponent(VIEW);
+    }
+
     public static void append(Compilation compilation, String... paths) {
         ShaderAssembly.appendComponents(compilation,
                 Arrays.stream(paths).<SourceComponent>map(path -> FlwPrograms.SOURCES.get(ResourceUtil.rl(path)))
@@ -126,9 +170,13 @@ public final class RawOitShaders {
         GL20C.glUniform1i(program.getUniformLocation("_flw_blueNoise"), NOISE_UNIT);
         GL20C.glUniform1i(program.getUniformLocation("_flw_accumulate"), ACCUMULATE_UNIT);
         GL20C.glUniform1i(program.getUniformLocation("_flw_mlabNearest"), ACCUMULATE_UNIT);
+        GL20C.glUniform1i(program.getUniformLocation("_flw_emission"), EMISSION_UNIT);
         for (int i = 0; i < 4; i++)
             GL20C.glUniform1i(program.getUniformLocation("_flw_coefficients" + i), COEFFICIENT_UNIT + i);
-        for (String sampler : OitPipelines.MLAB_LAYER_SAMPLERS)
-            GL20C.glUniform1i(program.getUniformLocation(sampler), DEPTH_RANGE_UNIT);
+        #if MC < 26.3
+        // Read only where the insert uniforms' layer mask names a bound layer.
+        for (int i = 0; i < OitPipelines.MLAB_LAYER_SAMPLERS.size(); i++)
+            GL20C.glUniform1i(program.getUniformLocation(OitPipelines.MLAB_LAYER_SAMPLERS.get(i)), LAYER_UNIT + i);
+        #endif
     }
 }
