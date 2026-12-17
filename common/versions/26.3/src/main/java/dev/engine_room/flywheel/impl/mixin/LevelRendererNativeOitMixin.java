@@ -1,5 +1,8 @@
 package dev.engine_room.flywheel.impl.mixin;
 
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+import com.mojang.renderpearl.api.GpuFormat;
+import org.objectweb.asm.Opcodes;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.commands.RenderPass;
@@ -81,6 +84,13 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
     @Unique private Runnable flywheel$drawStage;
     @Unique private Runnable flywheel$drawVulkanCategory;
     @Unique private VkNativeOitPass.BackendFactory flywheel$vulkanBackendFactory;
+
+    @ModifyExpressionValue(method = "render", at = @At(value = "FIELD", opcode = Opcodes.GETSTATIC,
+            target = "Lcom/mojang/renderpearl/api/GpuFormat;RGBA32_FLOAT:Lcom/mojang/renderpearl/api/GpuFormat;"),
+            require = 2)
+    private GpuFormat flywheel$depthBoundsFormat(GpuFormat original) {
+        return OitFramebuffer.depthBoundsFormat();
+    }
 
     @Inject(method = "<init>", at = @At("RETURN"))
     private void flywheel$initializeNativeOitCallbacks(CallbackInfo _) {
@@ -233,8 +243,8 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
     public void replayVulkanCategory(VkNativeOitPass owner, @Nullable OitInsertMode insertMode,
                                      @Nullable VkMlabBuffers storage, OitFramebuffer framebuffer, OitFrame frame) {
         VkNativeOitPass.Phase phase = owner.phase();
-        if (phase.insert()) NativeOitScope.runInsert(null, owner, insertMode, phase.emission(), storage, frame,
-                flywheel$drawVulkanCategory);
+        if (phase.insert() || phase.emission() && insertMode != null) NativeOitScope.runInsert(null, owner,
+                insertMode, phase.emission(), storage, frame, flywheel$drawVulkanCategory);
         else NativeOitScope.runWavelet(null, owner, phase.mode(), phase.emission(), framebuffer, frame,
                 flywheel$drawVulkanCategory);
     }
@@ -260,7 +270,7 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
                     } else level.chunks.renderOit(chunkLayerSampler, stage, parameters.terrain(),
                             parameters.blockAtlas(), gameRenderer.lightmap());
                 }
-                case DEPTH_MAIN, COEFFICIENT_MAIN, EVALUATE_MAIN, INSERT_MAIN, INSERT_EMISSION, EMISSION_MAIN -> {
+                case DEPTH_MAIN, COEFFICIENT_MAIN, EVALUATE_MAIN, INSERT_MAIN, EMISSION_MAIN -> {
                     flywheel$replayMainFeatures(stage, pass);
                     if (parameters.renderClouds() && stage != OitStage.DEPTH_BOUNDS) {
                         level.customCloudHandled = FlwImplXplat.INSTANCE.renderCustomCloudsOit(levelRenderState,

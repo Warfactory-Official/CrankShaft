@@ -1,7 +1,16 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
+import dev.engine_room.flywheel.compat.backend.GameTexture;
 #if MC >= 26.3
 import dev.engine_room.flywheel.backend.engine.ChunkReplayData;
+#endif
+#if MC >= 26.3 && MC < 26.4
+import com.mojang.renderpearl.backend.vulkan.VulkanConst;
+#endif
+#if MC >= 26.4
+import com.mojang.blaze3d.systems.RenderSystem;
+import dev.engine_room.flywheel.backend.compile.NativeOitScope;
+import net.minecraft.client.renderer.oit.OitStage;
 #endif
 
 import com.mojang.renderpearl.api.commands.CommandEncoder;
@@ -34,7 +43,6 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
-import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureManager;
 #endif
 
@@ -75,7 +83,7 @@ abstract class VkInsertOitChain extends VkOitChain {
     /**
      * {@code instanceAdditive}: engine {@code ORDER_INDEPENDENT_ADDITIVE} draws, read after every insert.
      */
-    void render(VkOitRenderer.ChainInputs in, boolean instanceAdditive, boolean fused) {
+    void render(VkOitRenderer.ChainInputs in, boolean instanceAdditive #if MC < 26.4 , boolean fused #endif) {
         #if MC < 26.3
         FabulousCaptures fabulous = in.replay().fabulous();
         int layerMask = fabulous != null ? fabulous.layerMask(!OitConfig.exactFabulous()) : 0;
@@ -90,7 +98,7 @@ abstract class VkInsertOitChain extends VkOitChain {
         } catch (BackendUnavailableException failure) {
             throw new ProgramAvailability.Failure(ProgramAvailability.insert(mode), failure);
         }
-        boolean emission = producers(in, mlab, instanceAdditive, fused);
+        boolean emission = producers(in, mlab, instanceAdditive #if MC < 26.4 , fused #endif);
         framebuffer.prepareNearestDepth();
         RenderPassDescriptor resolveDescriptor = RenderPassOps.builder(() -> "flywheel:vk/oit/resolve")
                                                               .withColorAttachment(in.colorView())
@@ -134,18 +142,14 @@ abstract class VkInsertOitChain extends VkOitChain {
     /**
      * Returns whether the emission target holds additive emission.
      */
-    private boolean producers(VkOitRenderer.ChainInputs in, VkMlabBuffers mlab, boolean instanceAdditive,
-                              boolean fused) {
+    private boolean producers(VkOitRenderer.ChainInputs in, VkMlabBuffers mlab, boolean instanceAdditive
+                              #if MC < 26.4 , boolean fused #endif) {
         int width = in.width();
         int height = in.height();
         long pixels = (long) width * height;
         NativeOitReplay nativeReplay = in.nativeReplay();
-        boolean graph = fused && nativeReplay != null;
-        if (graph) {
-            // Every fused insert graph ends in its emission subpass.
-            framebuffer.prepareSize();
-            framebuffer.prepareEmission();
-        }
+        // 26.4: no fused insert graph; native producers replay into separate passes.
+        boolean graph = #if MC >= 26.4 false #else fused && nativeReplay != null #endif;
 
         VkCommandBuffer cmd = VkContext.beginCommands();
         VkContext.pushLabel(cmd, "flywheel:vk/oit/" + mode);
@@ -164,7 +168,9 @@ abstract class VkInsertOitChain extends VkOitChain {
         VkContext.popLabel(cmd);
 
         if (graph) {
-            nativeProducers(in, nativeReplay, mlab, instanceAdditive);
+            #if MC < 26.4
+            nativeProducers(in, nativeReplay, mlab);
+            #endif
         } else {
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 VkRenderingInfo rendering = VkRenderingInfo.calloc(stack).sType$Default();
@@ -184,12 +190,16 @@ abstract class VkInsertOitChain extends VkOitChain {
                     m.drawMlabProducerGeometry(mode, cmd, frame, mlab);
                     VkContext.popLabel(cmd);
                 }
+                in.producers().draw(cmd, null, mode, false, VkRawOitPass.Route.INSERT, _ -> {
+                }, mlab);
                 if (replay.terrain() instanceof VkFoldedOitReplay t) {
                     t.replayMlab(cmd, mode, mlab, replay.lightmapView(), replay.loSampler());
                 }
+                #if MC < 26.4
                 if (replay.chunks() != null) {
                     insertChunks(cmd, frame, replay.chunks(), mlab);
                 }
+                #endif
                 if (replay.ber() != null && !replay.ber().isEmpty()) {
                     insertBer(cmd, frame, replay.ber(), mlab);
                 }
@@ -202,6 +212,24 @@ abstract class VkInsertOitChain extends VkOitChain {
             } finally {
                 KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
             }
+            #if MC >= 26.4
+            ChunkSectionsToRender chunks = in.replay().chunks();
+            if (chunks != null) {
+                // Vanilla chunks replay through their own accumulate producers, adapted in a renderpearl pass.
+                memoryBarrier(cmd, VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        VK10.VK_ACCESS_SHADER_WRITE_BIT,
+                        VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_SHADER_WRITE_BIT);
+                try (RenderPass pass = in.encoder().createRenderPass(RenderPassOps.builder(
+                                () -> "flywheel:vk/oit/chunk_insert")
+                        .withDepthAttachment(in.depthView(), OptionalDouble.empty())
+                        .withRenderArea(new RenderPass.RenderArea(0, 0, width, height)).build())) {
+                    RenderSystem.bindDefaultUniforms(pass);
+                    NativeOitScope.runInsert(mode, false, mlab,
+                            () -> ChunkReplayData.replay(pass, chunks, OitStage.ACCUMULATE));
+                }
+            }
+            #endif
             if (nativeReplay != null) {
                 // Raw pass: no renderpearl post-pass barrier; native passes append to its storage.
                 memoryBarrier(cmd, VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -216,45 +244,76 @@ abstract class VkInsertOitChain extends VkOitChain {
             }
         }
         VkContext.pushLabel(cmd, "flywheel:vk/oit/mlab/publish");
-        memoryBarrier(cmd,
-                VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK10.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK10.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK10.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                VK10.VK_ACCESS_SHADER_WRITE_BIT | VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        publish(cmd, VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK10.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                        | VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK10.VK_ACCESS_SHADER_WRITE_BIT | VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                        | VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
         VkContext.popLabel(cmd);
         VkContext.popLabel(cmd);
         VkContext.submitCommands(cmd);
-        boolean emission = instanceAdditive || nativeReplay != null && nativeReplay.hasAdditive();
-        if (emission && !graph) emission(in, mlab, instanceAdditive);
+        boolean emission = instanceAdditive || nativeReplay != null && nativeReplay.hasAdditive()
+                || in.producers().hasEmission();
+        if (emission) {
+            #if MC >= 26.3 && MC < 26.4
+            if (graph) emissionGraph(in, nativeReplay, mlab, instanceAdditive);
+            else emission(in, mlab, instanceAdditive);
+            #else
+            emission(in, mlab, instanceAdditive);
+            #endif
+        }
         return emission;
     }
 
+    #if MC < 26.4
     /**
-     * Fused insert graph; its emission subpass reads the storage its inserts wrote.
+     * Fused insert graph.
      */
-    private void nativeProducers(VkOitRenderer.ChainInputs in, NativeOitReplay replay, VkMlabBuffers storage,
-                                 boolean instanceAdditive) {
+    private void nativeProducers(VkOitRenderer.ChainInputs in, NativeOitReplay replay, VkMlabBuffers storage) {
         #if MC >= 26.3
         var targets = replay.vulkanTargets(framebuffer, true);
         VkNativeOitPass.get(VkNativeOitPass.spec(targets, true)).record(targets, replay.vulkanBackendFactory(), true,
                 in.width(), in.height(), in.far(), owner -> {
-                    var phase = owner.phase();
-                    if (phase == VkNativeOitPass.Phase.INSERT_MAIN && in.hasInstanceOit()) {
-                        bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
-                        m.drawMlabProducerGeometry(mode, owner.commandBuffer(), in.frame(), storage);
-                    } else if (phase == VkNativeOitPass.Phase.INSERT_EMISSION && instanceAdditive) {
-                        bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
-                        m.drawMlabEmissionGeometry(mode, owner.commandBuffer(), in.frame(), storage);
+                    if (owner.phase() == VkNativeOitPass.Phase.INSERT_MAIN) {
+                        if (in.hasInstanceOit()) {
+                            bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
+                            m.drawMlabProducerGeometry(mode, owner.commandBuffer(), in.frame(), storage);
+                        }
+                        in.producers().draw(owner.commandBuffer(), null, mode, false, VkRawOitPass.Route.INSERT,
+                                _ -> {
+                                }, storage);
                     }
-                    // Native additive selections happened in the insert subpasses.
-                    if (phase != VkNativeOitPass.Phase.INSERT_EMISSION || replay.hasAdditive()) {
-                        replay.replayVulkanCategory(owner, mode, storage, framebuffer, in.nativeFrame());
-                    }
+                    replay.replayVulkanCategory(owner, mode, storage, framebuffer, in.nativeFrame());
                 });
         #else
         throw new UnsupportedOperationException("Native OIT categories require Minecraft 26.3");
         #endif
     }
+    #endif
+
+    #if MC >= 26.3 && MC < 26.4
+    /**
+     * After the fused insert graph: the one-subpass emission pass reads the storage its inserts wrote.
+     */
+    private void emissionGraph(VkOitRenderer.ChainInputs in, NativeOitReplay replay, VkMlabBuffers storage,
+                               boolean instanceAdditive) {
+        framebuffer.prepareSize();
+        framebuffer.prepareEmission();
+        var targets = replay.vulkanTargets(framebuffer, true);
+        VkNativeOitPass.getEmission(VulkanConst.toVk(targets.mainDepth().texture().getFormat())).record(targets,
+                replay.vulkanBackendFactory(), false, in.width(), in.height(), 0.0f, owner -> {
+                    if (instanceAdditive) {
+                        bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
+                        m.drawMlabEmissionGeometry(mode, owner.commandBuffer(), in.frame(), storage);
+                    }
+                    in.producers().draw(owner.commandBuffer(), null, mode, true, VkRawOitPass.Route.EMISSION, _ -> {
+                    }, storage);
+                    // Native additive selections happened in the insert graph.
+                    if (replay.hasAdditive()) {
+                        replay.replayVulkanCategory(owner, mode, storage, framebuffer, in.nativeFrame());
+                    }
+                });
+    }
+    #endif
 
     /**
      * Separate route: the engine's emission pass clears the target, then native additive draws replay in their own.
@@ -270,8 +329,20 @@ abstract class VkInsertOitChain extends VkOitChain {
             VkContext.pushLabel(cmd, "flywheel:vk/oit/mlab/emission");
             if (instanceAdditive) {
                 bindInstances(cmd, in.vertexVk(), in.indexVk());
+                #if MC >= 26.4
+                VkNativeOitPass.within(pass, null, () -> m.drawMlabEmissionGeometry(mode, cmd, in.frame(), mlab));
+                #else
                 m.drawMlabEmissionGeometry(mode, cmd, in.frame(), mlab #if MC < 26.3 , () -> writeLayers(in) #endif);
+                #endif
             }
+            #if MC >= 26.4
+            VkNativeOitPass.within(pass, null, () -> in.producers().draw(cmd, null, mode, true, VkRawOitPass.Route.EMISSION,
+                    _ -> {
+                    }, mlab));
+            #else
+            in.producers().draw(cmd, null, mode, true, VkRawOitPass.Route.EMISSION, _ -> {
+            }, mlab);
+            #endif
             VkContext.popLabel(cmd);
         } finally {
             FlwPassBarrier.clear();
@@ -282,6 +353,7 @@ abstract class VkInsertOitChain extends VkOitChain {
         }
     }
 
+    #if MC < 26.4
     private void insertChunks(VkCommandBuffer cmd, VkOitRenderer.OitFrame frame, ChunkSectionsToRender chunks,
                               VkMlabBuffers mlab) {
         #if MC >= 26.3
@@ -333,6 +405,8 @@ abstract class VkInsertOitChain extends VkOitChain {
         #endif
     }
 
+    #endif
+
     private void insertBer(VkCommandBuffer cmd, VkOitRenderer.OitFrame frame, BerTranslucentCapture ber,
                            VkMlabBuffers mlab) {
         VkContext.pushLabel(cmd, "flywheel:vk/oit/ber/" + mode);
@@ -376,7 +450,7 @@ abstract class VkInsertOitChain extends VkOitChain {
 
     private void drawWeatherRange(VkCommandBuffer cmd, VkOitRenderer.OitFrame frame, FabulousCaptures fab,
                                   VkMlabBuffers mlab,
-                                  VkGraphicsPipeline pipeline, AbstractTexture texture, int startColumn,
+                                  VkGraphicsPipeline pipeline, GameTexture texture, int startColumn,
                                   int columnCount) {
         if (columnCount == 0) {
             return;
@@ -427,7 +501,8 @@ abstract class VkInsertOitChain extends VkOitChain {
             VkContext.pushLabel(cmd, "flywheel:vk/oit/composite");
             VkGraphicsPipeline pipeline = m.programs.oit().mlabResolvePipeline(mode, emission);
             VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    pipeline.handle(VkContext.colorFormat(in.colorView())));
+                    #if MC >= 26.4 pipeline.variant(VkContext.subpass(pass), null)
+                    #else pipeline.handle(VkContext.colorFormat(in.colorView())) #endif);
             #if MC < 26.3
             writeLayers(in);
             #endif
@@ -451,7 +526,8 @@ abstract class VkInsertOitChain extends VkOitChain {
             setViewportScissor(cmd, width, height);
             VkContext.pushLabel(cmd, "flywheel:vk/oit/nearest_depth");
             VkGraphicsPipeline pipeline = m.programs.oit().mlabNearestDepthPipeline(mode);
-            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle(colorFormat));
+            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    #if MC >= 26.4 pipeline.variant(VkContext.subpass(pass), null) #else pipeline.handle(colorFormat) #endif);
             m.writer.sampler(39, VkContext.imageView(framebuffer.nearestDepthView()), frame.oitSampler());
             m.writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             VK10.vkCmdDraw(cmd, 3, 1, 0, 0);

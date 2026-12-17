@@ -117,6 +117,10 @@ public final class VkUberPipelines {
             b.add(new Binding(11, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
             b.add(new Binding(12, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
         }
+        #if MC >= 26.4
+        // 26.4: depth-bin producers read vanilla's input attachments only.
+        VkOitPipelines.foldedExtraBindings(b, mode);
+        #else
         if (mode != OitMode.DEPTH_RANGE) {
             if (!bindless) {
                 b.add(new Binding(15, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_FRAGMENT));
@@ -130,6 +134,7 @@ public final class VkUberPipelines {
                 b.add(new Binding(i, oitRead, STAGE_FRAGMENT));
             }
         }
+        #endif
         if (embedded) {
             b.add(new Binding(7, TYPE_STORAGE_BUFFER, STAGE_VERTEX));
         }
@@ -201,8 +206,24 @@ public final class VkUberPipelines {
 
     private static VkGraphicsPipeline graphicsPipeline(VkDescriptorLayout layout, long vertex, long fragment,
                                                        VkGraphicsPipeline.Config config, boolean drawIndex) {
+        #if MC >= 26.4
+        return graphicsPipeline(layout, vertex, fragment, config, drawIndex, null);
+    }
+
+    /**
+     * {@code base}: the only subpass the pipeline draws in, whose input attachments it reads; null = dynamic rendering.
+     */
+    private static VkGraphicsPipeline graphicsPipeline(VkDescriptorLayout layout, long vertex, long fragment,
+                                                       VkGraphicsPipeline.Config config, boolean drawIndex,
+                                                       VkGraphicsPipeline.@Nullable Subpass base) {
+        #endif
         try {
+            #if MC >= 26.4
+            return base == null ? new VkGraphicsPipeline(layout, vertex, fragment, config)
+                    : new VkGraphicsPipeline(layout, vertex, fragment, config, base);
+            #else
             return new VkGraphicsPipeline(layout, vertex, fragment, config);
+            #endif
         } catch (ProgramAvailability.Failure failure) {
             throw failure;
         } catch (BackendUnavailableException failure) {
@@ -260,10 +281,26 @@ public final class VkUberPipelines {
                 extra);
         String fsGl = RenderPassShaders.uberFragment(key.light(), key.materialShaders(), key.smoothness(), key.debug(),
                 extra);
+        #if MC >= 26.4
+        var main = mainSubpass();
+        return build(() -> VkPrograms.bindless(capture.bindless(), () -> createDraw(key, capture, vsGl, fsGl, main)));
+        #else
         return build(() -> VkPrograms.bindless(capture.bindless(), () -> createDraw(key, capture, vsGl, fsGl)));
+        #endif
     }
 
-    private VkGraphicsPipeline createDraw(UberDrawKey key, Capture capture, String vsGl, String fsGl) {
+    #if MC >= 26.4
+    /**
+     * 26.4: Minecraft's main pass subpass, where solid and crumbling draws run. Built pipelines carry its variant, as
+     * warm-up's do, so a late build leaves the draw nothing to create. Render thread.
+     */
+    static VkGraphicsPipeline.Subpass mainSubpass() {
+        return VkContext.subpass(NativeOitWarmup.insertSubpass(true));
+    }
+    #endif
+
+    private VkGraphicsPipeline createDraw(UberDrawKey key, Capture capture, String vsGl, String fsGl
+                                          #if MC >= 26.4 , VkGraphicsPipeline.Subpass main #endif) {
         boolean bindless = capture.bindless();
         long vs = 0;
         long fs = 0;
@@ -279,7 +316,11 @@ public final class VkUberPipelines {
                     key.depthFormat(), key.blend());
             layout = new VkDescriptorLayout(withLineFrame(drawBindings(true, bindless, key.light()),
                     key.materialShaders()), 0, 0, bindless);
-            return graphicsPipeline(layout, vs, fs, config, capture.drawIndex());
+            VkGraphicsPipeline pipeline = graphicsPipeline(layout, vs, fs, config, capture.drawIndex());
+            #if MC >= 26.4
+            pipeline.subpassHandle(main);
+            #endif
+            return pipeline;
         } catch (Throwable t) {
             if (layout != null) {
                 layout.delete();
@@ -316,9 +357,14 @@ public final class VkUberPipelines {
         for (OitMode mode : OitMode.values()) {
             if (mode == OitMode.OFF) continue;
             for (boolean folded : new boolean[]{false, true}) {
+                #if MC >= 26.4
+                // 26.4: every producer draws inside vanilla's OIT subpass of its mode, additive ones in accumulate.
+                boolean drawn = folded && (!key.additive() || mode == OitMode.EVALUATE);
+                #else
                 boolean drawn = key.additive() ? mode == OitMode.EVALUATE && !folded
                         : key.localRead() ? folded || mode == OitMode.DEPTH_RANGE
                         && OitFramebuffer.SPLIT_INSTANCE_BOUNDS : !folded;
+                #endif
                 if (!drawn) continue;
                 slots[producerSlot(mode, folded)] = members.size();
                 members.add(requestOitProducer(new UberOitProducer(key, mode, folded, key.additive())));
@@ -346,10 +392,16 @@ public final class VkUberPipelines {
         List<VkGraphicsPipeline.Subpass> subpasses = producer.folded() || producer.emission()
                 ? VkNativeOitPass.engineSubpasses(producer.mode(), producer.emission()) : List.of();
         #endif
+        #if MC >= 26.4
+        // Render-pass input attachments are core Vulkan; no local-read feature gates them.
+        return build(() -> VkPrograms.bindless(capture.bindless(),
+                () -> createOitProducer(producer, capture, vsGl, fsGl, subpasses)));
+        #else
         return build(() -> VkPrograms.bindless(capture.bindless(), () -> producer.folded()
                 ? VkPrograms.optional(ProgramAvailability.Feature.LOCAL_READ,
                 () -> createOitProducer(producer, capture, vsGl, fsGl #if MC >= 26.3 , subpasses #endif))
                 : createOitProducer(producer, capture, vsGl, fsGl #if MC >= 26.3 , subpasses #endif)));
+        #endif
     }
 
     private VkGraphicsPipeline createOitProducer(UberOitProducer producer, Capture capture, String vsGl, String fsGl
@@ -372,11 +424,16 @@ public final class VkUberPipelines {
                     .withDynamic(VkGraphicsPipeline.Dynamic.material());
             layout = new VkDescriptorLayout(withLineFrame(oitProducerBindings(producer.mode(), true,
                     producer.folded(), bindless, key.light()), key.materialShaders()), 0, 0, bindless);
+            #if MC >= 26.4
+            // 26.4: built for the producer's vanilla OIT subpass, whose input attachments it reads.
+            return graphicsPipeline(layout, vs, fs, config, capture.drawIndex(), subpasses.getFirst());
+            #else
             VkGraphicsPipeline pipeline = graphicsPipeline(layout, vs, fs, config, capture.drawIndex());
             #if MC >= 26.3
             for (var subpass : subpasses) pipeline.subpassHandle(subpass);
             #endif
             return pipeline;
+            #endif
         } catch (Throwable t) {
             if (layout != null) {
                 layout.delete();
@@ -464,10 +521,16 @@ public final class VkUberPipelines {
         String vsGl = RenderPassShaders.assembleIndirectCrumblingVertex(key.instanceType(),
                 key.debug() != DebugMode.OFF);
         String fsGl = RenderPassShaders.crumblingFragment(true, key.smoothness(), key.debug());
+        #if MC >= 26.4
+        var main = mainSubpass();
+        return build(() -> createCrumbling(key, vsGl, fsGl, main));
+        #else
         return build(() -> createCrumbling(key, vsGl, fsGl));
+        #endif
     }
 
-    private VkGraphicsPipeline createCrumbling(CrumblingKey key, String vsGl, String fsGl) {
+    private VkGraphicsPipeline createCrumbling(CrumblingKey key, String vsGl, String fsGl
+                                               #if MC >= 26.4 , VkGraphicsPipeline.Subpass main #endif) {
         long vs = 0;
         long fs = 0;
         VkDescriptorLayout layout = null;
@@ -481,7 +544,11 @@ public final class VkUberPipelines {
                     VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.INTERNAL, VK10.VK_CULL_MODE_NONE,
                     key.depthFormat()).withDynamic(VkGraphicsPipeline.Dynamic.material());
             layout = new VkDescriptorLayout(crumblingBindings(), 0, 0);
-            return new VkGraphicsPipeline(layout, vs, fs, config);
+            var pipeline = new VkGraphicsPipeline(layout, vs, fs, config);
+            #if MC >= 26.4
+            pipeline.subpassHandle(main);
+            #endif
+            return pipeline;
         } catch (Throwable t) {
             if (layout != null) {
                 layout.delete();

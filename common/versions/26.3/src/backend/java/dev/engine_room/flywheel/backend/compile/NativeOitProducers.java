@@ -58,6 +58,14 @@ final class NativeOitProducers {
         return stage(defines) != null;
     }
 
+    /**
+     * Whether {@code variant}'s fragment stage discards every fragment of a producer: additive producers in the
+     * occluding stages and inserts (native_oit.glsl, native_oit_main.glsl), the others in the emission replays.
+     */
+    static boolean discards(Variant variant, boolean additive) {
+        return variant != Variant.ORIGINAL && additive != variant.emission;
+    }
+
     static Identifier location(String family, Variant variant, RenderPipeline base) {
         return ResourceUtil.rl("pipeline/" + family + "/" + variant.name().toLowerCase(Locale.ROOT) + "/"
                 + base.getLocation().getNamespace() + "/" + base.getLocation().getPath());
@@ -100,6 +108,13 @@ final class NativeOitProducers {
     }
 
     /**
+     * {@code source} with its colour output declared as a plain global, for a pipeline no colour attachment reads.
+     */
+    static String withoutColorOutput(String source) {
+        return source.replace("layout(location = 0) out vec4 fragColor;", "vec4 fragColor;");
+    }
+
+    /**
      * Resource invalidation.
      */
     static void reset() {
@@ -129,7 +144,7 @@ final class NativeOitProducers {
             }
             ShaderAssembly.appendComponents(compilation, List.of(FlwPrograms.SOURCES.get(RenderPassShaders.MLAB)));
         } else {
-            compilation.define(variant.mode.define);
+            variant.mode.define(compilation);
             if (variant.emission) compilation.define("_FLW_OIT_EMISSION");
             if (coefficientArray) compilation.define("_FLW_COEFF_ARRAY");
             ShaderAssembly.appendComponents(compilation, List.of(FlwPrograms.SOURCES.get(WAVELET)));
@@ -144,7 +159,10 @@ final class NativeOitProducers {
             ShaderAssembly.appendComponents(compilation,
                     TerrainOverlayPipelines.nativePrelude(overlays, cutoff, false));
         }
-        compilation.appendComponent(new ShaderAssembly.RawSource(id.toString(), rawShader(id, ShaderType.FRAGMENT)));
+        String fragment = rawShader(id, ShaderType.FRAGMENT);
+        // An insert writes storage: the wrapper reads the native colour, no attachment does.
+        compilation.appendComponent(new ShaderAssembly.RawSource(id.toString(),
+                variant.insert != null && !variant.emission ? withoutColorOutput(fragment) : fragment));
         if (!overlays.isEmpty())
             ShaderAssembly.appendComponents(compilation, TerrainOverlayPipelines.nativePostlude(false));
         ShaderAssembly.appendComponents(compilation, List.of(FlwPrograms.SOURCES.get(WRAPPER)));

@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
@@ -45,12 +46,11 @@ public final class VkNativeOitPass {
     private static final int FRAMEBUFFER_WRITES = VK12.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
             | VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     private static final int[] NO_ATTACHMENTS = new int[0];
-    // Color attachments: B0 original bounds (emission pass: emission target), B1 culled bounds, then C0-C3, A (wavelet)
-    // or E, the emission target (insert). Depth attachments start at mainIndex.
+    // Color attachments: B0 original bounds (emission pass: emission target), B1 culled bounds, then C0-C3, A (wavelet).
+    // Depth attachments start at mainIndex.
     private static final int BOUNDS = 0;
     private static final int CULLED = 1;
     private static final int COEFFICIENT_0 = 2;
-    private static final int EMISSION_TARGET = 2;
     private static final int ACCUMULATION = 6;
     private static final int[] COEFFICIENTS = {COEFFICIENT_0, COEFFICIENT_0 + 1, COEFFICIENT_0 + 2, COEFFICIENT_0 + 3};
     // B1, C0-C3 = input_attachment_index 0-4.
@@ -156,6 +156,14 @@ public final class VkNativeOitPass {
     }
 
     /**
+     * The active graph subpass's compatibility, which engine pipelines drawing there take as their variant; null
+     * outside the graph.
+     */
+    public static VkGraphicsPipeline.@Nullable Subpass engineSubpass() {
+        return active == null ? null : active.nodes.get(active.subpass).engineCompatibility;
+    }
+
+    /**
      * Explicitly used by OIT bind sites; ordinary pipeline handles and classic paths remain direct.
      */
     public static long enginePipeline(VkMaterialPipeline pipeline) {
@@ -188,7 +196,6 @@ public final class VkNativeOitPass {
         List<GpuTextureView> views = new ArrayList<>();
         views.add(emission ? next.emission() : next.originalBounds());
         if (!emission) views.add(next.culledBounds());
-        if (insert) views.add(next.emission());
         if (!insert && !emission) {
             if (next.coefficients().length != 4) {
                 throw new IllegalArgumentException("Wavelet requires four coefficient attachments");
@@ -242,12 +249,12 @@ public final class VkNativeOitPass {
     public void prepareCompatibility(int mainDepthFormat, boolean water, boolean clouds, boolean customClouds,
                                      boolean insert) {
         if (commandBuffer != null) throw new IllegalStateException("Cannot replace an active native OIT spec");
-        mainIndex = emission ? BOUNDS + 1 : insert ? EMISSION_TARGET + 1 : ACCUMULATION + 1;
+        mainIndex = emission ? BOUNDS + 1 : insert ? CULLED + 1 : ACCUMULATION + 1;
         waterIndex = water ? mainIndex + 1 : mainIndex;
         cloudIndex = clouds ? mainIndex + (water ? 2 : 1) : -1;
         int[] nextFormats = new int[mainIndex + 1 + (water ? 1 : 0) + (clouds ? 1 : 0)];
         Arrays.fill(nextFormats, VK12.VK_FORMAT_R16G16B16A16_SFLOAT);
-        if (!emission) nextFormats[BOUNDS] = nextFormats[CULLED] = VK12.VK_FORMAT_R32G32B32A32_SFLOAT;
+        if (!emission) nextFormats[BOUNDS] = nextFormats[CULLED] = VulkanConst.toVk(OitFramebuffer.depthBoundsFormat());
         nextFormats[mainIndex] = mainDepthFormat;
         if (water) nextFormats[waterIndex] = VK12.VK_FORMAT_D32_SFLOAT;
         if (clouds) nextFormats[cloudIndex] = VK12.VK_FORMAT_D32_SFLOAT;
@@ -284,8 +291,6 @@ public final class VkNativeOitPass {
             add(Phase.INSERT_TERRAIN, waterIndex, NO_ATTACHMENTS, NO_ATTACHMENTS, NO_ATTACHMENTS);
             add(Phase.INSERT_MAIN, mainIndex, NO_ATTACHMENTS, NO_ATTACHMENTS, NO_ATTACHMENTS);
             if (cloudIndex >= 0) add(Phase.INSERT_CLOUD, cloudIndex, NO_ATTACHMENTS, NO_ATTACHMENTS, NO_ATTACHMENTS);
-            // Reads every insert's storage through the dependency chain; emission-free frames leave it empty.
-            add(Phase.INSERT_EMISSION, mainIndex, new int[]{EMISSION_TARGET}, NO_ATTACHMENTS, SLOT_EMISSION);
         } else {
             add(Phase.COEFFICIENT_TERRAIN, waterIndex, COEFFICIENTS, culled, SLOT_COEFFICIENTS);
             add(Phase.COEFFICIENT_MAIN, mainIndex, COEFFICIENTS, culled, SLOT_COEFFICIENTS);
@@ -350,13 +355,18 @@ public final class VkNativeOitPass {
             VkSubpassDependency2.Buffer dependencies = VkSubpassDependency2.calloc(nodes.size(), stack);
             int storageAccess = insert ? VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_SHADER_WRITE_BIT : 0;
             for (int i = 0; i < nodes.size(); i++) {
+                // A framebuffer-only entry hangs Adreno (Qualcomm 1.3.284) once indirect terrain draws run inside; an
+                // equivalent pipeline barrier before the pass does not prevent it.
+                boolean entry = i == 0;
                 dependencies.get(i).sType$Default()
-                            .srcSubpass(i == 0 ? VK12.VK_SUBPASS_EXTERNAL : i - 1)
+                            .srcSubpass(entry ? VK12.VK_SUBPASS_EXTERNAL : i - 1)
                             .dstSubpass(i)
-                            .srcStageMask(FRAMEBUFFER_STAGES).dstStageMask(FRAMEBUFFER_STAGES)
-                            .srcAccessMask(FRAMEBUFFER_READS | FRAMEBUFFER_WRITES | storageAccess)
+                            .srcStageMask(entry ? VK12.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : FRAMEBUFFER_STAGES)
+                            .dstStageMask(FRAMEBUFFER_STAGES)
+                            .srcAccessMask(entry ? VK12.VK_ACCESS_MEMORY_WRITE_BIT
+                                    : FRAMEBUFFER_READS | FRAMEBUFFER_WRITES | storageAccess)
                             .dstAccessMask(FRAMEBUFFER_READS | FRAMEBUFFER_WRITES | storageAccess)
-                            .dependencyFlags(VK12.VK_DEPENDENCY_BY_REGION_BIT);
+                            .dependencyFlags(entry ? 0 : VK12.VK_DEPENDENCY_BY_REGION_BIT);
             }
             VkRenderPassCreateInfo2 info = VkRenderPassCreateInfo2.calloc(stack).sType$Default()
                                                                   .pAttachments(attachments).pSubpasses(subpasses)
@@ -374,7 +384,7 @@ public final class VkNativeOitPass {
                 Optional<BlendFunction> blend = Optional.of(node.phase.mode() == OitMode.DEPTH_RANGE
                         ? BlendFunction.MAX : BlendFunction.ADDITIVE);
                 for (int color : node.colors)
-                    states.add(new ColorTargetState(blend,
+                    states.add(PipelineOps.colorTarget(blend,
                             formats[color] == VK12.VK_FORMAT_R32G32B32A32_SFLOAT ? GpuFormat.RGBA32_FLOAT
                                     : GpuFormat.RGBA16_FLOAT, -1));
                 node.ordinaryTargets = List.copyOf(states);
@@ -474,15 +484,20 @@ public final class VkNativeOitPass {
 
     /**
      * Render thread: every prepared pass's subpasses drawing uber insert producers; {@code emission}: the additive
-     * emission readers'.
+     * emission readers', in the emission passes that follow the insert graphs.
      */
     public static List<VkGraphicsPipeline.Subpass> engineSubpasses(OitInsertMode _, boolean emission) {
-        Phase phase = emission ? Phase.INSERT_EMISSION : Phase.INSERT_MAIN;
         List<VkGraphicsPipeline.Subpass> subpasses = new ArrayList<>();
+        if (emission) {
+            for (VkNativeOitPass pass : EMISSION_SPECS.values()) {
+                for (Node node : pass.nodes) subpasses.add(node.engineCompatibility);
+            }
+            return subpasses;
+        }
         for (var spec : SPECS.entrySet()) {
             if (!spec.getKey().insert()) continue;
             for (Node node : spec.getValue().nodes) {
-                if (node.phase == phase) subpasses.add(node.engineCompatibility);
+                if (node.phase == Phase.INSERT_MAIN) subpasses.add(node.engineCompatibility);
             }
         }
         return subpasses;
@@ -561,7 +576,6 @@ public final class VkNativeOitPass {
         if (attachment == mainIndex) return targets.mainDepth();
         if (attachment == waterIndex) return targets.waterDepth();
         if (attachment == cloudIndex) return targets.cloudDepth();
-        if (insert) return targets.emission();
         if (attachment == ACCUMULATION) return targets.accumulation();
         return targets.coefficients()[attachment - COEFFICIENT_0];
     }
@@ -577,14 +591,9 @@ public final class VkNativeOitPass {
             VK12.vkCmdEndRenderPass2(commandBuffer, VkSubpassEndInfo.calloc(stack).sType$Default());
         }
         VkContext.encoder().currentRenderPass = null;
-        if (!insert) VkCmd.memoryBarrier(commandBuffer,
+        if (!insert) VkCmd.publish(commandBuffer,
                 VK12.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK12.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
-                        | VK12.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                VK12.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK12.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT
-                        | VK12.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                FRAMEBUFFER_WRITES,
-                VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
-                        | VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        | VK12.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, FRAMEBUFFER_WRITES);
         VkContext.popLabel(commandBuffer);
         VkContext.submitCommands(commandBuffer);
         active = null;
@@ -633,7 +642,6 @@ public final class VkNativeOitPass {
         INSERT_TERRAIN("insert/terrain_water", OitMode.EVALUATE),
         INSERT_MAIN("insert/main_features", OitMode.EVALUATE),
         INSERT_CLOUD("insert/cloud", OitMode.EVALUATE),
-        INSERT_EMISSION("insert/emission_main_features", OitMode.EVALUATE),
         EMISSION_MAIN("emission/main_features", OitMode.EVALUATE);
 
         private final String label;
@@ -649,11 +657,11 @@ public final class VkNativeOitPass {
         }
 
         public boolean emission() {
-            return this == EMISSION_MAIN || this == INSERT_EMISSION;
+            return this == EMISSION_MAIN;
         }
 
         public boolean insert() {
-            return this == INSERT_TERRAIN || this == INSERT_MAIN || this == INSERT_CLOUD || this == INSERT_EMISSION;
+            return this == INSERT_TERRAIN || this == INSERT_MAIN || this == INSERT_CLOUD;
         }
 
         /**
@@ -661,7 +669,7 @@ public final class VkNativeOitPass {
          */
         public boolean main() {
             return this == DEPTH_MAIN || this == COEFFICIENT_MAIN || this == EVALUATE_MAIN || this == INSERT_MAIN
-                    || this == INSERT_EMISSION || this == EMISSION_MAIN;
+                    || this == EMISSION_MAIN;
         }
     }
 

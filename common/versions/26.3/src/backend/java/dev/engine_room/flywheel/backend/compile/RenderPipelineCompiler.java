@@ -1,10 +1,10 @@
 package dev.engine_room.flywheel.backend.compile;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
-import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
@@ -242,7 +242,9 @@ public final class RenderPipelineCompiler {
     }
 
     /**
-     * Resource-backed declaration in the current loading batch, with the owning pass's depth attachment contract.
+     * Resource-backed declaration in the current loading batch, with the owning pass's depth attachment contract. It
+     * outlives resource reloads: LoD hosts draw its pass in the frames engines skip ({@link ShaderWarmup#pending}),
+     * where {@link #get} rebuilds it from the reloaded resources.
      */
     public static void precompileNative(RenderPipeline pipeline, boolean depthAttachment) {
         precompile(pipeline, depthAttachment ? NATIVE_DEPTH_SOURCE : NATIVE_COLOR_SOURCE);
@@ -476,9 +478,10 @@ public final class RenderPipelineCompiler {
 
     public static CompiledRenderPipeline get(RenderPipeline pipeline) {
         FrontendRenderPipeline compiled = PIPELINES.get(pipeline);
-        if (compiled == null) return RenderSystem.getCompiledPipeline(pipeline);
+        if (compiled != null && !compiled.isClosed()) return compiled;
+        AssembledShaderSource source = SOURCES.get(pipeline);
         // Vanilla can clear its pipeline cache without a full resource reload.
-        return compiled.isClosed() ? compile(pipeline, SOURCES.get(pipeline)) : compiled;
+        return source == null ? RenderSystem.getCompiledPipeline(pipeline) : compile(pipeline, source);
     }
 
     /** Selects the attachment-format view of a compiled GL pipeline on the render thread. */
@@ -500,7 +503,7 @@ public final class RenderPipelineCompiler {
         if (variant == null || variant.backendRenderPipeline() != frontend.backendRenderPipeline()) {
             // GL's draw state uses blend and write masks. Only the frontend attachment format changes.
             var states = new ArrayList<>(frontend.colorTargetStates());
-            states.set(0, new ColorTargetState(state.blendFunction(), GpuFormat.RGBA16_FLOAT, state.writeMask()));
+            states.set(0, PipelineOps.colorTarget(state.blendFunction(), GpuFormat.RGBA16_FLOAT, state.writeMask()));
             variant = new FrontendRenderPipeline(frontend.name(), frontend.backendRenderPipeline(),
                     frontend.vertexFormats(), frontend.uniformIndices(), frontend.uniforms(),
                     Collections.unmodifiableList(states), frontend.wantsDepthTexture(), frontend.pushConstantSize());
@@ -570,14 +573,19 @@ public final class RenderPipelineCompiler {
         RELEASED.clear();
         DERIVATIONS.clear();
         DERIVED_BASES.clear();
-        PIPELINES.values().forEach(FrontendRenderPipeline::close);
+        PIPELINES.forEach((pipeline, compiled) -> {
+            RenderSystem.currentPipelineCache.cache.remove(pipeline, compiled);
+            compiled.close();
+        });
         PIPELINES.keySet().forEach(UNIFORMS::remove);
         PIPELINES.clear();
         FLOAT_COLOR_PIPELINES.clear();
-        SOURCES.clear();
+        // Native declarations outlive the reload (precompileNative).
+        SOURCES.values().removeIf(source -> !(source instanceof NativeResourceSource));
         VkNativeOitPipelines.reset();
         VkNativeOitPass.resetSpecs();
         NativeOitPipelines.reset();
+        NativeIncludes.reset();
         NativeOitWarmup.invalidate();
     }
 

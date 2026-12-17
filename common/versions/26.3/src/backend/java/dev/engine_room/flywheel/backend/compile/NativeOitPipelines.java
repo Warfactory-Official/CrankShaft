@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.compile;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.BlendFactor;
@@ -16,6 +17,7 @@ import com.mojang.renderpearl.backend.opengl.GlProgram;
 import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.backend.compile.NativeOitProducers.Variant;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.oit.OitPipelineSet;
 import net.minecraft.resources.Identifier;
@@ -36,11 +38,11 @@ import java.util.Set;
 public final class NativeOitPipelines {
     private static final BlendFunction MAX_BLEND = new BlendFunction(BlendFactor.ONE, BlendFactor.ONE, BlendOp.MAX,
             BlendFactor.ONE, BlendFactor.ONE, BlendOp.MAX);
-    private static final ColorTargetState DEPTH = new ColorTargetState(Optional.of(MAX_BLEND),
-            GpuFormat.RGBA32_FLOAT, ColorTargetState.WRITE_ALL);
-    private static final ColorTargetState ADDITIVE = new ColorTargetState(Optional.of(BlendFunction.ADDITIVE),
+    private static final ColorTargetState DEPTH = PipelineOps.colorTarget(Optional.of(MAX_BLEND),
+            OitFramebuffer.depthBoundsFormat(), ColorTargetState.WRITE_ALL);
+    private static final ColorTargetState ADDITIVE = PipelineOps.colorTarget(Optional.of(BlendFunction.ADDITIVE),
             GpuFormat.RGBA16_FLOAT, ColorTargetState.WRITE_ALL);
-    private static final ColorTargetState NO_COLOR = new ColorTargetState(Optional.empty(),
+    private static final ColorTargetState NO_COLOR = PipelineOps.colorTarget(Optional.empty(),
             GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_NONE);
     private static final Map<RenderPipeline, EnumMap<Variant, AdaptedPipeline>> PIPELINES = new IdentityHashMap<>();
     // Foreign owners register their current declarations again after resource invalidation.

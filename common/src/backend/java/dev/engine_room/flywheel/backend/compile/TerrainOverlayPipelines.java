@@ -17,7 +17,14 @@ import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.backend.opengl.GlProgram;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.oit.OitStage;
-#else
+#endif
+#if MC >= 26.4
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+import net.minecraft.client.renderer.RenderPassLayouts;
+#elif MC < 26.3
 import com.mojang.blaze3d.shaders.ShaderType;
 #endif
 import com.mojang.renderpearl.api.pipeline.UniformType;
@@ -41,6 +48,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+#if MC >= 26.4
+import java.util.Map;
+#endif
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -57,6 +67,9 @@ public final class TerrainOverlayPipelines {
     public static final Identifier VERTEX_WRAPPER = ResourceUtil.rl("terrain/overlay_vertex.glsl");
     private static final Pattern VERSION = Pattern.compile("(?m)^\\s*#version[^\\r\\n]*");
     private static final WarmupCache<Overlay, RenderPipeline> CACHE = new WarmupCache<>(TerrainOverlayPipelines::copy);
+    #if MC >= 26.4
+    private static final boolean[] BOTH = {false, true};
+    #endif
     private static List<Identifier> requestedSources = List.of();
     private static Supplier<List<NativeBase>> sodiumBases = List::of;
 
@@ -111,14 +124,34 @@ public final class TerrainOverlayPipelines {
         if (lists.isEmpty()) return;
         for (var base : nativeBases()) {
             for (var overlays : lists) {
+                #if MC >= 26.4
+                warm(new Overlay(base.pipeline(), overlays, base.translucent()),
+                        nativeShaders(base.pipeline(), overlays, base.translucent()), nativeSubpass(base.pipeline()));
+                #else
                 warm(new Overlay(base.pipeline(), overlays, base.translucent()),
                         nativeShaders(base.pipeline(), overlays, base.translucent()));
+                #endif
             }
         }
     }
 
     private static List<NativeBase> nativeBases() {
         if (SodiumClassLoadCheck.PRESENT) return GuestTerrainGate.packInUse() ? List.of() : sodiumBases.get();
+        #if MC >= 26.4
+        // 26.4: one dynamic pipeline per runtime key. Improved fog and the water mask change between frames and an
+        // Improved Transparency switch reloads chunks without a warm-up, so every combination warms.
+        var bases = new LinkedHashSet<NativeBase>();
+        var multiDraws = RenderSystem.isMultidrawIndirectAvailable() ? BOTH : new boolean[]{false};
+        for (var layer : ChunkSectionLayer.values())
+            for (boolean transparency : BOTH)
+                for (var stage : layer.translucent() && transparency ? OitStage.values() : new OitStage[]{null})
+                    for (boolean multiDraw : multiDraws)
+                        for (boolean fog : BOTH)
+                            for (boolean waterMask : BOTH)
+                                bases.add(new NativeBase(layer.pipeline(multiDraw, fog, fog && transparency, false,
+                                        stage, waterMask), layer.translucent()));
+        return List.copyOf(bases);
+        #else
         var bases = new ArrayList<NativeBase>();
         for (var layer : ChunkSectionLayer.values()) {
             #if MC >= 26.3
@@ -136,6 +169,7 @@ public final class TerrainOverlayPipelines {
         }
         #endif
         return bases;
+        #endif
     }
 
     /**
@@ -161,18 +195,34 @@ public final class TerrainOverlayPipelines {
      */
     public static void warmGuest(boolean forwardOit, boolean deferredCapture) {
         var lists = warmSources();
+        #if MC >= 26.4
+        // FIXME: programs compile per subpass and the guest's passes are unknown until the Iris 1.12.4 guest port:
+        //  this only registers the variants (TerrainPipelines declares the bases); the guest claims each at its draw.
+        #endif
         for (boolean cutout : new boolean[]{false, true}) {
             var base = cutout ? TerrainPipelines.cutout() : TerrainPipelines.solid();
+            #if MC < 26.4
             RenderPipelineCompiler.get(base);
+            #endif
             for (var overlays : lists) {
+                #if MC >= 26.4
+                warm(new Overlay(base, overlays, false), terrainSource(cutout, overlays));
+                #else
                 RenderPipelineCompiler.get(warm(new Overlay(base, overlays, false), terrainSource(cutout, overlays)));
+                #endif
             }
         }
         for (int pass = forwardOit ? 0 : 3; pass < (deferredCapture ? 4 : 3); pass++) {
             var base = TerrainPipelines.translucentOit(pass);
+            #if MC < 26.4
             RenderPipelineCompiler.get(base);
+            #endif
             for (var overlays : lists) {
+                #if MC >= 26.4
+                warm(new Overlay(base, overlays, true), terrainSource(false, overlays));
+                #else
                 RenderPipelineCompiler.get(warm(new Overlay(base, overlays, true), terrainSource(false, overlays)));
+                #endif
             }
         }
     }
@@ -194,7 +244,33 @@ public final class TerrainOverlayPipelines {
         return Hashing.sha256().hashString(sources.toString(), StandardCharsets.UTF_8).toString();
     }
 
-    #if MC >= 26.3
+    #if MC >= 26.4
+    /**
+     * The fused variant of a native chunk pipeline for {@code pass}'s active subpass. Render thread.
+     */
+    public static CompiledRenderPipeline nativeCompiled(RenderPipeline base, boolean translucent, RenderPass pass) {
+        if (translucent) {
+            var previous = requestedSources;
+            requestedSources = TerrainOverlayDraw.sources();
+            try {
+                var nativeOit = NativeOitScope.select(base, pass.activeSubpass());
+                if (nativeOit != null) return nativeOit;
+            } finally {
+                requestedSources = previous;
+            }
+        }
+        return RenderPipelineCompiler.getForPass(nativePipeline(base, translucent), pass);
+    }
+
+    // Warm-up target of a native chunk pipeline: its Improved Transparency stage's subpass, else the main pass.
+    private static RenderPassLayout.Subpass nativeSubpass(RenderPipeline base) {
+        var flags = base.getShaderDefines().flags();
+        if (flags.contains("OIT_DEPTH_BOUNDS")) return DepthBinOit.subpass(OitStage.DEPTH_BOUNDS);
+        if (flags.contains("OIT_TRANSMITTANCE")) return DepthBinOit.subpass(OitStage.TRANSMITTANCE);
+        if (flags.contains("OIT_ACCUMULATE")) return DepthBinOit.subpass(OitStage.ACCUMULATE);
+        return RenderPassLayouts.COLOR_DEPTH.subpass(0);
+    }
+    #elif MC >= 26.3
     public static CompiledRenderPipeline nativeCompiled(RenderPipeline base,boolean translucent) {
         if(translucent) {
             var previous=requestedSources;
@@ -248,7 +324,7 @@ public final class TerrainOverlayPipelines {
 
     private static PipelineShaderSource nativeShaders(RenderPipeline base, List<Identifier> overlays,
                                                       boolean translucent) {
-        return (_, type) -> {
+        PipelineShaderSource stages = (_, type) -> {
             #if MC >= 26.3
             var receiverId=base.getShaders().get(type);
             #else
@@ -259,11 +335,22 @@ public final class TerrainOverlayPipelines {
             #if MC >= 26.3
             compilation.define("_FLW_TERRAIN_EXPLICIT_VARYINGS");
             #endif
+            #if MC >= 26.4
+            // 26.4: vanilla pulls terrain faces from a texel buffer; Sodium keeps vertex attributes.
+            if (base.getShaderDefines().values().containsKey("PER_FACE_INCREMENT"))
+                compilation.define("_FLW_TERRAIN_FACE_RECEIVERS");
+            #endif
             if (type == ShaderType.VERTEX) {
+                #if MC >= 26.4
+                // 26.4: GL compiles native stages for glslang too; the receiver tail names GL's vertex id.
+                if (!VkContext.isVulkanHost()) compilation.define("gl_VertexID", "gl_VertexIndex");
+                if (GlPushConstantProgram.supports(base)) GlPushConstantProgram.configure(compilation, true);
+                #else
                 if (!VkContext.isVulkanHost())
                     compilation.define("gl_VertexIndex", "gl_VertexID");
                 #if MC >= 26.3
                 if(GlPushConstantProgram.supports(base))GlPushConstantProgram.configure(compilation,VkContext.isVulkanHost());
+                #endif
                 #endif
             }
             compilation.define("main", type == ShaderType.VERTEX ? "_flw_terrainVertexBase" : "_flw_terrainBase");
@@ -282,6 +369,11 @@ public final class TerrainOverlayPipelines {
                     type == ShaderType.VERTEX ? vertexTail() : translucent ? nativePostlude(true) : tail(overlays));
             return compilation.assembledSource();
         };
+        #if MC >= 26.4
+        return new NativeSpirv.Source(stages, Map.of());
+        #else
+        return stages;
+        #endif
     }
 
     public static RenderPipeline terrainPipeline(boolean cutout) {
@@ -324,6 +416,12 @@ public final class TerrainOverlayPipelines {
         RenderPipelineCompiler.precompile(pipeline, source);
         return pipeline;
     }
+
+    #if MC >= 26.4
+    private static void warm(Overlay key, PipelineShaderSource source, RenderPassLayout.Subpass subpass) {
+        RenderPipelineCompiler.precompile(CACHE.warm(key), source, subpass);
+    }
+    #endif
 
     // A warmed variant is already compiled; precompile only finds it, or rebuilds it after a pipeline cache clear.
     private static RenderPipeline lookup(Overlay key, PipelineShaderSource source) {
@@ -416,7 +514,8 @@ public final class TerrainOverlayPipelines {
         private OverlayPipeline(RenderPipeline base,Overlay overlay,boolean sodiumPushConstants) {
             super(base.getLocation(),base.getShaders(),base.getShaderDefines(),base.getBindGroupLayouts(),
                     base.getColorTargetStates().toArray(ColorTargetState[]::new),base.getDepthStencilState(),base.getPolygonMode(),base.isCull(),
-                    base.getVertexFormatBindings().toArray(VertexFormat[]::new),base.getPrimitiveTopology(),base.pushConstantSize(),base.getSortKey());
+                    base.getVertexFormatBindings().toArray(VertexFormat[]::new),base.getPrimitiveTopology(),base.pushConstantSize()
+                    #if MC < 26.4 ,base.getSortKey() #endif);
             this.overlay=overlay;
             this.sodiumPushConstants=sodiumPushConstants;
         }

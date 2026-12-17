@@ -249,6 +249,10 @@ public final class RenderPassShaders {
      */
     public static final Consumer<Compilation> FAR_BAKE = ctx -> ctx.define("_FLW_FAR_BAKE");
     public static final Consumer<Compilation> FAR_SURFACE = ctx -> ctx.define("_FLW_FAR_SURFACE");
+    /**
+     * The shaderpack capture of near-tier meshes, both stages.
+     */
+    public static final Consumer<Compilation> FAR_IRIS_CAPTURE = ctx -> ctx.define("_FLW_FAR_IRIS_CAPTURE");
     private static final Consumer<Compilation> FAR_IMPOSTOR = ctx -> ctx.define("_FLW_FAR_NO_ROWS");
 
     public static Consumer<Compilation> maybeBindlessGl() {
@@ -297,10 +301,18 @@ public final class RenderPassShaders {
      * Mutable assembly for native raw near-tier producers; append defines/components before driverSource.
      */
     public static Compilation farLayerMeshVertex(MaterialShaders material, Consumer<Compilation> extra) {
+        return farLayerMeshVertex(material, maybeBindlessGl(), extra);
+    }
+
+    /**
+     * {@code device}: the device's own extras, in place of GL bindless.
+     */
+    public static Compilation farLayerMeshVertex(MaterialShaders material, Consumer<Compilation> device,
+                                                 Consumer<Compilation> extra) {
         var compilation = new Compilation();
         compilation.version(ShaderAssembly.glslVersion());
         INDIRECT_PREAMBLE.accept(compilation);
-        maybeBindlessGl().accept(compilation);
+        device.accept(compilation);
         compilation.define("_FLW_UBER_VERTEX");
         compilation.define("_FLW_FAR");
         compilation.define("_FLW_FAR_RAW_OIT");
@@ -314,7 +326,16 @@ public final class RenderPassShaders {
      */
     public static Compilation farLayerMeshFragment(LightShader light, MaterialShaders material,
                                                    LightSmoothness smoothness, Consumer<Compilation> extra) {
-        return farLayerMeshFragment(light, material, smoothness, extra, false);
+        return farLayerMeshFragment(light, material, smoothness, maybeBindlessGl(), extra, false);
+    }
+
+    /**
+     * {@code device}: the device's own extras, in place of GL bindless.
+     */
+    public static Compilation farLayerMeshFragment(LightShader light, MaterialShaders material,
+                                                   LightSmoothness smoothness, Consumer<Compilation> device,
+                                                   Consumer<Compilation> extra) {
+        return farLayerMeshFragment(light, material, smoothness, device, extra, false);
     }
 
     /**
@@ -322,21 +343,30 @@ public final class RenderPassShaders {
      */
     public static Compilation farLayerIrisMeshFragment(LightShader light, MaterialShaders material,
                                                        LightSmoothness smoothness, Consumer<Compilation> extra) {
-        return farLayerMeshFragment(light, material, smoothness, extra, true);
+        return farLayerMeshFragment(light, material, smoothness, maybeBindlessGl(), extra, true);
+    }
+
+    /**
+     * {@code device}: the device's own extras, in place of GL bindless.
+     */
+    public static Compilation farLayerIrisMeshFragment(LightShader light, MaterialShaders material,
+                                                       LightSmoothness smoothness, Consumer<Compilation> device,
+                                                       Consumer<Compilation> extra) {
+        return farLayerMeshFragment(light, material, smoothness, device, extra, true);
     }
 
     private static Compilation farLayerMeshFragment(LightShader light, MaterialShaders material,
-                                                    LightSmoothness smoothness, Consumer<Compilation> extra,
-                                                    boolean iris) {
+                                                    LightSmoothness smoothness, Consumer<Compilation> device,
+                                                    Consumer<Compilation> extra, boolean iris) {
         var compilation = new Compilation();
         compilation.version(ShaderAssembly.glslVersion());
         fragmentImports(compilation);
         lightingDefines(compilation, true, smoothness);
-        maybeBindlessGl().accept(compilation);
+        device.accept(compilation);
         compilation.define("_FLW_UBER_FRAGMENT");
         if (iris) {
             compilation.define("_FLW_FAR_SURFACE");
-            compilation.define("_FLW_FAR_IRIS_CAPTURE");
+            FAR_IRIS_CAPTURE.accept(compilation);
         } else {
             compilation.define("_FLW_FAR_RAW_OIT");
             compilation.define("_flw_rawOut0", "fragColor");
@@ -505,9 +535,7 @@ public final class RenderPassShaders {
                 ctx -> {
                     ctx.define("_FLW_OIT");
                     coefficientDefines(ctx);
-                    if (!mode.define.isEmpty()) {
-                        ctx.define(mode.define);
-                    }
+                    mode.define(ctx);
                     fragmentImports(ctx);
                     lightingDefines(ctx, true, smoothness);
                     ctx.define("_FLW_UBER_FRAGMENT");
@@ -721,9 +749,7 @@ public final class RenderPassShaders {
                 ctx -> {
                     ctx.define("_FLW_OIT");
                     coefficientDefines(ctx);
-                    if (!mode.define.isEmpty()) {
-                        ctx.define(mode.define);
-                    }
+                    mode.define(ctx);
                     fragmentImports(ctx);
                     lightingDefines(ctx, indirect, smoothness);
                     debugDefine(ctx, debug);
@@ -805,9 +831,7 @@ public final class RenderPassShaders {
                     if (linear) {
                         ctx.define(TerrainAtlasFilter.LINEAR_DEFINE);
                     }
-                    if (!mode.define.isEmpty()) {
-                        ctx.define(mode.define);
-                    }
+                    mode.define(ctx);
                     extra.accept(ctx);
                     terrainOverlayDefines(ctx, overlays, false);
                 }, roots);
@@ -920,9 +944,7 @@ public final class RenderPassShaders {
                 ctx -> {
                     ctx.define("_FLW_OIT");
                     coefficientDefines(ctx);
-                    if (!mode.define.isEmpty()) {
-                        ctx.define(mode.define);
-                    }
+                    mode.define(ctx);
                     extra.accept(ctx);
                 }, roots);
     }
@@ -963,24 +985,33 @@ public final class RenderPassShaders {
     }
 
     public static String assembleFarLayerCaptureVertex(MaterialShaders material) {
-        return assembleUberIndirectVertex(material, false, maybeBindlessGl().andThen(FAR_BAKE)
-                                                                            .andThen(ctx -> ctx.define(
-                                                                                    "_FLW_FAR_LAYER_CAPTURE")), true);
+        return assembleFarLayerCaptureVertex(material, maybeBindlessGl());
+    }
+
+    /**
+     * {@code base}: the device's own extras, applied first.
+     */
+    public static String assembleFarLayerCaptureVertex(MaterialShaders material, Consumer<Compilation> base) {
+        return assembleUberIndirectVertex(material, false, base.andThen(FAR_BAKE)
+                                                               .andThen(ctx -> ctx.define("_FLW_FAR_LAYER_CAPTURE")),
+                true);
     }
 
     public static String assembleFarLayerCaptureFragment(LightShader light, MaterialShaders material,
                                                          LightSmoothness smoothness) {
-        return uberFragment(light, material, smoothness, DebugMode.OFF, maybeBindlessGl().andThen(FAR_BAKE)
-                                                                                         .andThen(ctx -> {
-                                                                                             ctx.define(
-                                                                                                     "_FLW_FAR_LAYER_CAPTURE");
-                                                                                             ctx.define(
-                                                                                                     "_FLW_FAR_NO_ROWS");
-                                                                                             ShaderAssembly.appendComponents(
-                                                                                                     ctx,
-                                                                                                     List.of(FlwPrograms.SOURCES.get(
-                                                                                                             FAR_LAYER_CAPTURE)));
-                                                                                         }));
+        return assembleFarLayerCaptureFragment(light, material, smoothness, maybeBindlessGl());
+    }
+
+    /**
+     * {@code base}: the device's own extras, applied first.
+     */
+    public static String assembleFarLayerCaptureFragment(LightShader light, MaterialShaders material,
+                                                         LightSmoothness smoothness, Consumer<Compilation> base) {
+        return uberFragment(light, material, smoothness, DebugMode.OFF, base.andThen(FAR_BAKE).andThen(ctx -> {
+            ctx.define("_FLW_FAR_LAYER_CAPTURE");
+            ctx.define("_FLW_FAR_NO_ROWS");
+            ShaderAssembly.appendComponents(ctx, List.of(FlwPrograms.SOURCES.get(FAR_LAYER_CAPTURE)));
+        }));
     }
 
     /**

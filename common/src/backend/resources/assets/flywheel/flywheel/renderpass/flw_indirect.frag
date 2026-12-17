@@ -1,5 +1,6 @@
 #ifdef _FLW_BINDLESS
 layout(set = 1, binding = 0) uniform sampler2D _flw_textures[_FLW_BINDLESS_CAPACITY];
+#define _FLW_BINDLESS_TEXTURES_DECLARED
 flat in uint _flw_texIndex;
 #define Sampler0 _flw_textures[nonuniformEXT(_flw_texIndex)]
 #define Sampler1 _flw_textures[1]
@@ -27,13 +28,23 @@ in vec4 vertexColor;
 in vec2 texCoord0;
 in vec2 lightCoord;
 flat in ivec2 overlayCoord;
+#if !defined(_FLW_CRUMBLING) && !defined(_FLW_FAR_BAKE) && !defined(_FLW_FAR_SURFACE)
 in float sphericalVertexDistance;
 in float cylindricalVertexDistance;
+#endif
 #ifdef _FLW_DEBUG
 flat in uvec2 _flw_ids;
 #endif
 
+#if defined(_FLW_FAR_LAYER_CAPTURE) || defined(_FLW_FAR_IRIS_CAPTURE)
+#define _FLW_FAR_CAPTURE
+#endif
+#if defined(_FLW_FAR_CAPTURE) || (defined(_FLW_FAR_RAW_OIT) && defined(_FLW_MLAB_PRODUCER))
+// Captures and inserts write storage only, in passes without colour attachments.
+vec4 fragColor;
+#else
 layout(location = 0) out vec4 fragColor;
+#endif
 #ifdef _FLW_FAR_RAW_OIT
 #if defined(_FLW_OIT_MLAB) && defined(_FLW_MLAB_PRODUCER)
 layout(pixel_interlock_unordered) in;
@@ -62,8 +73,13 @@ void _flw_farCaptureIris(vec4 albedo, vec3 normal, vec4 tangent, vec2 light, flo
 #if defined(_FLW_FAR_BAKE) || defined(_FLW_FAR_SURFACE)
 in vec3 _flw_farPosition;
 flat in uvec2 _flw_farMaterialKey;
+#ifdef _FLW_FAR_CAPTURE
+vec4 _flw_farNormal;
+uvec4 _flw_farMaterial;
+#else
 layout(location = 1) out vec4 _flw_farNormal;
 layout(location = 3) out uvec4 _flw_farMaterial;
+#endif
 
 // The tangent frame (tangent, normal x tangent * w) and the UV per block along it: one half pair per frame axis.
 vec4 _flw_farTangent(vec3 normal, out uvec2 uvJacobian) {
@@ -90,8 +106,14 @@ vec4 _flw_farTangent(vec3 normal, out uvec2 uvJacobian) {
     return vec4(tangent, handedness);
 }
 #endif
-#ifdef _FLW_FAR_SURFACE
+#if defined(_FLW_FAR_SURFACE) && !defined(_FLW_FAR_CAPTURE)
 layout(location = 2) out vec4 _flw_farLight;
+#elif defined(_FLW_FAR_SURFACE)
+vec4 _flw_farLight;
+#endif
+#if defined(_FLW_FAR_BAKE) && defined(_FLW_FAR_FRAGMENT_CLIP)
+// Without clip distances the brick's face rect clips per fragment.
+in vec4 _flw_farClipDistances;
 #endif
 
 void main() {
@@ -129,6 +151,13 @@ void main() {
     }
     #endif
 
+    #if defined(_FLW_FAR_BAKE) && defined(_FLW_FAR_FRAGMENT_CLIP)
+    // After every implicit derivative, as the cutout discard.
+    if (any(lessThan(_flw_farClipDistances, vec4(0.0)))) {
+        discard;
+    }
+    #endif
+
     float diffuseFactor = _flw_diffuseFactor();
     #if defined(_FLW_FAR_BAKE) || defined(_FLW_FAR_SURFACE)
     if (flw_material.useOverlay) {
@@ -156,8 +185,7 @@ void main() {
     fragColor = vec4(flw_fragColor.rgb, 1.0);
     _flw_farLight = vec4(flw_fragLight, flw_material.useLight ? 0.0 : 1.0, 1.0);
     #endif
-    return;
-    #endif
+    #else
     flw_fragColor.rgb *= diffuseFactor;
 
     if (flw_material.useOverlay) {
@@ -213,5 +241,6 @@ void main() {
     _flw_rawEmit(shadedColor, _flw_rawLinearDepth(gl_FragCoord.z), _flw_rawDeviceDepth(gl_FragCoord.z));
     #endif
     _flw_rawUnlock();
+    #endif
     #endif
 }

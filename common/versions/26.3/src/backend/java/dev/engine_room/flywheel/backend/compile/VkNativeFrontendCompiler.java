@@ -14,6 +14,7 @@ import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.VkPipelineCaches;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout;
 import dev.engine_room.flywheel.backend.vk.shader.VkGraphicsPipeline;
+import dev.engine_room.flywheel.backend.vk.shader.VkShaderCompiler;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongList;
 import org.jspecify.annotations.Nullable;
@@ -23,6 +24,7 @@ import org.lwjgl.vulkan.*;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -77,6 +79,8 @@ public final class VkNativeFrontendCompiler implements AutoCloseable {
                         "native producer shader module");
                 long module = pointer.get(0);
                 modules.add(module);
+                VkShaderCompiler.nameModule(module,
+                        base.getLocation() + "/" + shader.getKey().name().toLowerCase(Locale.ROOT));
                 shaderStages.get(shaderIndex++).sType$Default().stage(VulkanConst.toVk(shader.getKey()))
                         .module(module).pName(stack.UTF8("main"));
             }
@@ -149,6 +153,7 @@ public final class VkNativeFrontendCompiler implements AutoCloseable {
                     pointer);
             pipeline = pointer.get(0);
             VkCaps.checkPipelineResult(result, "native Vulkan producer pipeline " + base.getLocation());
+            VkShaderCompiler.namePipeline(pipeline, base.getLocation().toString());
             long stencilPipeline = VkContext.stencilFormat(compatibility.depthFormat()) == 0 ? 0 : pipeline;
             // One exact-depth handle also serves the native stencil selector. The native destructor frees
             // withDepthPipeline, so this alias avoids a second format variant and its separate ownership.

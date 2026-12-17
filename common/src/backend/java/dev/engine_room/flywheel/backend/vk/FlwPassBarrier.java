@@ -9,6 +9,8 @@ import org.lwjgl.vulkan.VkMemoryBarrier2;
 /**
  * Replaces Mojang's nuclear ALL_COMMANDS submit barrier with the precise stage/access masks the owning flywheel pass
  * declares via {@link #expectFramebufferSample}; passes that declare nothing get the scoped {@link #emitDefault}.
+ * Declared barriers omit transfer stages; {@link #orderBeforeTransfer} orders their passes before the next Mojang
+ * transfer, which relied on the nuclear barrier.
  */
 public final class FlwPassBarrier {
     private static final long STAGE_COLOR_OUTPUT = 0x400L;
@@ -25,6 +27,7 @@ public final class FlwPassBarrier {
     private static final long ACCESS_COLOR_WRITE = 0x100L;
     private static final long ACCESS_DEPTH_READ = 0x200L;
     private static final long ACCESS_DEPTH_WRITE = 0x400L;
+    private static final long ACCESS_TRANSFER_READ = 0x800L;
     private static final long ACCESS_TRANSFER_WRITE = 0x1000L;
     private static final long ACCESS_MEMORY_READ = 0x8000L;
     private static final long ACCESS_MEMORY_WRITE = 0x10000L;
@@ -34,6 +37,8 @@ public final class FlwPassBarrier {
     private static long srcAccess;
     private static long dstStage;
     private static long dstAccess;
+    private static long transferSrcStage;
+    private static long transferSrcAccess;
 
     private FlwPassBarrier() {
     }
@@ -70,6 +75,8 @@ public final class FlwPassBarrier {
         }
         pending = false;
         barrier(cmd, stack, srcStage, srcAccess, dstStage, dstAccess);
+        transferSrcStage |= srcStage;
+        transferSrcAccess |= srcAccess;
         return true;
     }
 
@@ -78,6 +85,24 @@ public final class FlwPassBarrier {
                 STAGE_ALL_GRAPHICS, ACCESS_MEMORY_WRITE,
                 STAGE_COLOR_OUTPUT | STAGE_EARLY_FRAGMENT | STAGE_LATE_FRAGMENT | STAGE_FRAGMENT_SHADER | STAGE_ALL_TRANSFER,
                 ACCESS_MEMORY_READ | ACCESS_MEMORY_WRITE);
+        // Its ALL_GRAPHICS source chains every earlier declared barrier into transfer.
+        transferSrcStage = 0L;
+        transferSrcAccess = 0L;
+    }
+
+    /**
+     * Call before recording a Mojang transfer command; emits a barrier only when declared passes precede it unordered.
+     */
+    public static void orderBeforeTransfer(VkCommandBuffer cmd) {
+        if (transferSrcStage == 0L) {
+            return;
+        }
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            barrier(cmd, stack, transferSrcStage, transferSrcAccess, STAGE_ALL_TRANSFER,
+                    ACCESS_TRANSFER_READ | ACCESS_TRANSFER_WRITE);
+        }
+        transferSrcStage = 0L;
+        transferSrcAccess = 0L;
     }
 
     public static void emitTransferPublish(VkCommandBuffer cmd, MemoryStack stack) {

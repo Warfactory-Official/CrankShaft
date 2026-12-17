@@ -339,7 +339,7 @@ public final class MeshVisualShaders {
                 FlwPrograms.SOURCES.get(WAVELET),
                 FlwPrograms.SOURCES.get(MV_OIT_FRAGMENT));
         return assembleFragment(ctx -> {
-            ctx.define(mode.define);
+            mode.define(ctx);
             if (OitConfig.coefficientArray()) {
                 ctx.define("_FLW_COEFF_ARRAY");
             }

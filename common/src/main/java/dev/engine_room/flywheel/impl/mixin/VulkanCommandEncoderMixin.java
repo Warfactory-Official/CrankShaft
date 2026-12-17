@@ -13,8 +13,10 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Constant;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyConstant;
 import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Scope Mojang's post-submit/copy memory barriers: each is a nuclear {@code ALL_COMMANDS} pipeline drain.
@@ -58,6 +60,31 @@ abstract class VulkanCommandEncoderMixin {
         FlwPassBarrier.emitDefault(cmd, stack);
     }
 
+    @Inject(method = {
+                    "clearColorTexture",
+                    "clearDepthTexture",
+                    #if MC >= 26.3
+                    "clearColorAndDepthTextures(Lcom/mojang/renderpearl/api/textures/GpuTexture;Lorg/joml/Vector4fc;Lcom/mojang/renderpearl/api/textures/GpuTexture;D)V",
+                    #else
+                    "clearColorAndDepthTextures(Lcom/mojang/blaze3d/textures/GpuTexture;Lorg/joml/Vector4fc;Lcom/mojang/blaze3d/textures/GpuTexture;D)V",
+                    #endif
+                    "writeToBuffer",
+                    "copyToBuffer",
+                    "writeToTexture",
+                    "copyBufferToTexture",
+                    #if MC >= 26.4
+                    "copyTextureToBuffer(Lcom/mojang/renderpearl/api/textures/GpuTexture;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;JIIIII)V",
+                    #elif MC >= 26.3
+                    "copyTextureToBuffer(Lcom/mojang/renderpearl/api/textures/GpuTexture;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;JLjava/lang/Runnable;IIIII)V",
+                    #else
+                    "copyTextureToBuffer(Lcom/mojang/blaze3d/textures/GpuTexture;Lcom/mojang/blaze3d/buffers/GpuBuffer;JLjava/lang/Runnable;IIIII)V",
+                    #endif
+                    "copyTextureToTexture"
+            }, at = @At("HEAD"), require = 9)
+    private void flywheel$orderScopedPassesBeforeTransfer(CallbackInfo _) {
+        FlwPassBarrier.orderBeforeTransfer(commandBuffer());
+    }
+
     @Redirect(
             method = {
                     "clearColorTexture",
@@ -71,7 +98,9 @@ abstract class VulkanCommandEncoderMixin {
                     "copyToBuffer",
                     "writeToTexture",
                     "copyBufferToTexture",
-                    #if MC >= 26.3
+                    #if MC >= 26.4
+                    "copyTextureToBuffer(Lcom/mojang/renderpearl/api/textures/GpuTexture;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;JIIIII)V",
+                    #elif MC >= 26.3
                     "copyTextureToBuffer(Lcom/mojang/renderpearl/api/textures/GpuTexture;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;JLjava/lang/Runnable;IIIII)V",
                     #else
                     "copyTextureToBuffer(Lcom/mojang/blaze3d/textures/GpuTexture;Lcom/mojang/blaze3d/buffers/GpuBuffer;JLjava/lang/Runnable;IIIII)V",

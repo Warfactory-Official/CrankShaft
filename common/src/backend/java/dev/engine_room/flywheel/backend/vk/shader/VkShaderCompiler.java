@@ -63,15 +63,29 @@ public final class VkShaderCompiler {
         }
     }
 
-    private static void nameModule(long module, String name) {
+    /**
+     * Labels {@code module} for validation and capture tools; does nothing once the device rejects debug names.
+     */
+    public static void nameModule(long module, String name) {
+        name(VK12.VK_OBJECT_TYPE_SHADER_MODULE, module, name);
+    }
+
+    /**
+     * Labels {@code pipeline} like {@link #nameModule}.
+     */
+    public static void namePipeline(long pipeline, String name) {
+        name(VK12.VK_OBJECT_TYPE_PIPELINE, pipeline, name);
+    }
+
+    private static void name(int type, long handle, String name) {
         if (namesUnavailable) {
             return;
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDebugUtilsObjectNameInfoEXT info = VkDebugUtilsObjectNameInfoEXT.calloc(stack)
                                                                             .sType$Default()
-                                                                            .objectType(VK12.VK_OBJECT_TYPE_SHADER_MODULE)
-                                                                            .objectHandle(module)
+                                                                            .objectType(type)
+                                                                            .objectHandle(handle)
                                                                             .pObjectName(stack.UTF8(name));
             EXTDebugUtils.vkSetDebugUtilsObjectNameEXT(VkContext.vkDevice(), info);
         } catch (Throwable _) {

@@ -6,6 +6,9 @@ import dev.engine_room.flywheel.backend.engine.BerFamily;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
 import dev.engine_room.flywheel.backend.vk.VkContext;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+#endif
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout;
 import dev.engine_room.flywheel.backend.vk.shader.VkGraphicsPipeline;
 import dev.engine_room.flywheel.backend.vk.shader.VkShaderCompiler;
@@ -91,10 +94,16 @@ public final class VkOitPipelines {
             case DEPTH_RANGE -> new VkGraphicsPipeline.Config(new int[]{boundsFormat},
                     new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.max()}, true, false, ge,
                     VkGraphicsPipeline.Vertex.INTERNAL, cull, depthFormat);
+            #if MC >= 26.4
+            case GENERATE_COEFFICIENTS -> new VkGraphicsPipeline.Config(new int[]{FMT_RGBA16F, FMT_RGBA16F},
+                    new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.additive(), VkGraphicsPipeline.additive()},
+                    true, false, ge, VkGraphicsPipeline.Vertex.INTERNAL, cull, depthFormat);
+            #else
             case GENERATE_COEFFICIENTS -> new VkGraphicsPipeline.Config(
                     new int[]{FMT_RGBA16F, FMT_RGBA16F, FMT_RGBA16F, FMT_RGBA16F},
                     new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.additive(), VkGraphicsPipeline.additive(), VkGraphicsPipeline.additive(), VkGraphicsPipeline.additive()},
                     true, false, ge, VkGraphicsPipeline.Vertex.INTERNAL, cull, depthFormat);
+            #endif
             case EVALUATE -> new VkGraphicsPipeline.Config(new int[]{FMT_RGBA16F},
                     new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.additive()}, true, false, ge,
                     VkGraphicsPipeline.Vertex.INTERNAL, cull, depthFormat);
@@ -102,6 +111,53 @@ public final class VkOitPipelines {
         };
     }
 
+    #if MC >= 26.4
+    /**
+     * 26.4: the color formats of the vanilla OIT subpass drawing {@code mode}'s producers, which read its input
+     * attachments.
+     */
+    public static int[] foldedFormats(OitMode mode) {
+        return switch (mode) {
+            case DEPTH_RANGE -> new int[]{FMT_BOUNDS};
+            case GENERATE_COEFFICIENTS -> new int[]{FMT_RGBA16F, FMT_RGBA16F};
+            case EVALUATE -> new int[]{FMT_RGBA16F};
+            case OFF -> throw new IllegalArgumentException("OitMode.OFF is not a producer mode");
+        };
+    }
+
+    public static VkGraphicsPipeline.Blend[] foldedBlends(OitMode mode) {
+        return switch (mode) {
+            case DEPTH_RANGE -> new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.max()};
+            case GENERATE_COEFFICIENTS ->
+                    new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.additive(), VkGraphicsPipeline.additive()};
+            case EVALUATE -> new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.additive()};
+            case OFF -> throw new IllegalArgumentException("OitMode.OFF is not a producer mode");
+        };
+    }
+
+    /**
+     * Callers create the pipeline for its vanilla OIT subpass ({@link #foldedSubpass}), whose input attachments its
+     * producers read.
+     */
+    static VkGraphicsPipeline.Config foldedProducerConfig(OitMode mode, int depthFormat) {
+        return oitProducerConfig(mode, depthFormat);
+    }
+
+    static void foldedExtraBindings(List<Binding> b, OitMode mode) {
+        if (mode != OitMode.DEPTH_RANGE) {
+            b.add(new Binding(14, TYPE_INPUT_ATTACHMENT, STAGE_FRAGMENT));
+        }
+        if (mode == OitMode.EVALUATE) {
+            b.add(new Binding(24, TYPE_INPUT_ATTACHMENT, STAGE_FRAGMENT));
+            b.add(new Binding(25, TYPE_INPUT_ATTACHMENT, STAGE_FRAGMENT));
+        }
+    }
+
+    /** The depth-bin subpass drawing {@code mode}'s producers. */
+    static VkGraphicsPipeline.Subpass foldedSubpass(OitMode mode) {
+        return VkContext.subpass(DepthBinOit.subpass(DepthBinOit.stage(mode)));
+    }
+    #else
     public static int[] foldedLocations(OitMode mode) {
         int u = VK10.VK_ATTACHMENT_UNUSED;
         return switch (mode) {
@@ -134,6 +190,7 @@ public final class VkOitPipelines {
                 depthFormat)
                 .withLocalRead(foldedLocations(mode), FOLDED_INPUT_INDICES);
     }
+    #endif
 
     /**
      * The insert storage bindings every producer/resolve pipeline carries (24/25/26, +27 for the A-buffer).
@@ -158,6 +215,7 @@ public final class VkOitPipelines {
     }
     #endif
 
+    #if MC < 26.4
     static void foldedExtraBindings(List<Binding> b, OitMode mode) {
         if (mode != OitMode.DEPTH_RANGE) {
             b.add(new Binding(14, TYPE_INPUT_ATTACHMENT, STAGE_FRAGMENT));
@@ -169,6 +227,7 @@ public final class VkOitPipelines {
             }
         }
     }
+    #endif
 
     private static List<Binding> compositeBindings() {
         List<Binding> b = new ArrayList<>();
@@ -186,10 +245,13 @@ public final class VkOitPipelines {
         return b;
     }
 
-    private static VkGraphicsPipeline.Vertex berVertex(BerFamily family) {
+    // The emissive family samples no lightmap and the beam reads no light: neither binds UV2.
+    private static VkGraphicsPipeline.VertexInput berVertex(BerFamily family) {
         return switch (family) {
-            case ENTITY, ITEM, ENTITY_EMISSIVE -> VkGraphicsPipeline.Vertex.ENTITY;
-            case MOVING_BLOCK, BEAM -> VkGraphicsPipeline.Vertex.BLOCK;
+            case ENTITY, ITEM -> VkGraphicsPipeline.Vertex.ENTITY;
+            case ENTITY_EMISSIVE -> VkGraphicsPipeline.Vertex.ENTITY.without(4);
+            case MOVING_BLOCK -> VkGraphicsPipeline.Vertex.BLOCK;
+            case BEAM -> VkGraphicsPipeline.Vertex.BLOCK.without(4);
         };
     }
 
@@ -379,9 +441,15 @@ public final class VkOitPipelines {
                         VkShaderTransform.toVulkan(RenderPassShaders.assembleOitBoundsMerge(),
                                 VkShaderTransform.Stage.FRAGMENT), VkShaderCompiler.KIND_FRAGMENT);
                 VkGraphicsPipeline.Config config = folded
+                        #if MC >= 26.4
+                        ? new VkGraphicsPipeline.Config(foldedFormats(OitMode.DEPTH_RANGE),
+                        foldedBlends(OitMode.DEPTH_RANGE), false, false, VK10.VK_COMPARE_OP_ALWAYS,
+                        VkGraphicsPipeline.Vertex.NONE, VK10.VK_CULL_MODE_NONE, depthFormat)
+                        #else
                         ? new VkGraphicsPipeline.Config(FOLDED_FORMATS, foldedBlends(OitMode.DEPTH_RANGE), false, false,
                         VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.NONE, VK10.VK_CULL_MODE_NONE, depthFormat)
                           .withLocalRead(foldedLocations(OitMode.DEPTH_RANGE), FOLDED_INPUT_INDICES)
+                        #endif
                         : new VkGraphicsPipeline.Config(new int[]{FMT_BOUNDS},
                         new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.max()}, false, false,
                         VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.NONE, VK10.VK_CULL_MODE_NONE, depthFormat);
@@ -450,12 +518,20 @@ public final class VkOitPipelines {
                 fs = VkShaderCompiler.compileModule("ber_oit" + family.suffix + mode.name,
                         VkShaderTransform.toVulkan(fsGl, VkShaderTransform.Stage.FRAGMENT),
                         VkShaderCompiler.KIND_FRAGMENT);
+                #if MC >= 26.4
+                VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(foldedFormats(mode),
+                        foldedBlends(mode), true, false, VK10.VK_COMPARE_OP_GREATER_OR_EQUAL, berVertex(family),
+                        berCullMode(family), depthFormat);
+                layout = new VkDescriptorLayout(berFoldedBindings(family, mode), 0, 0);
+                p = new VkGraphicsPipeline(layout, vs, fs, config, foldedSubpass(mode));
+                #else
                 VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(FOLDED_FORMATS, foldedBlends(mode),
                         true, false,
                         VK10.VK_COMPARE_OP_GREATER_OR_EQUAL, berVertex(family), berCullMode(family), depthFormat)
                         .withLocalRead(foldedLocations(mode), FOLDED_INPUT_INDICES);
                 layout = new VkDescriptorLayout(berFoldedBindings(family, mode), 0, 0);
                 p = new VkGraphicsPipeline(layout, vs, fs, config);
+                #endif
             } catch (Throwable t) {
                 if (layout != null) {
                     layout.delete();
@@ -491,14 +567,17 @@ public final class VkOitPipelines {
             fs = VkShaderCompiler.compileModule("chunk_oit_block" + mode.name,
                     VkShaderTransform.toVulkan(fsGl, VkShaderTransform.Stage.FRAGMENT),
                     VkShaderCompiler.KIND_FRAGMENT);
-            VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(FOLDED_FORMATS, foldedBlends(mode),
-                    true, false,
+            VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(
+                    #if MC >= 26.4 foldedFormats(mode) #else FOLDED_FORMATS #endif, foldedBlends(mode), true, false,
                     VK10.VK_COMPARE_OP_GREATER_OR_EQUAL,
                     multidraw ? VkGraphicsPipeline.Vertex.BLOCK_MULTIDRAW : VkGraphicsPipeline.Vertex.BLOCK,
                     VK10.VK_CULL_MODE_BACK_BIT, depthFormat)
-                    .withLocalRead(foldedLocations(mode), FOLDED_INPUT_INDICES);
+                    #if MC < 26.4
+                    .withLocalRead(foldedLocations(mode), FOLDED_INPUT_INDICES)
+                    #endif
+                    ;
             layout = new VkDescriptorLayout(chunkFoldedBindings(mode, multidraw), 0, 0);
-            return new VkGraphicsPipeline(layout, vs, fs, config);
+            return new VkGraphicsPipeline(layout, vs, fs, config #if MC >= 26.4 , foldedSubpass(mode) #endif);
         } catch (Throwable t) {
             if (layout != null) {
                 layout.delete();

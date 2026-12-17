@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.compile;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.BlendFunction;
@@ -19,15 +20,12 @@ import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.buffer.VkBuffer;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorHeap;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.resources.Identifier;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -36,8 +34,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Function;
 
 /**
  * Native producer variants for exact Vulkan compatibility: a fused graph's subpass or a separate dynamic-rendering
@@ -55,7 +51,6 @@ public final class VkNativeOitPipelines {
     private static final int OIT_SLOT_3 = OIT_SLOT_0 + 3;
     private static final String UTILITY_INPUT = "_flw_nativeUtilityInput";
     private static final Map<ContextKey, PreparedContext> CONTEXTS = new HashMap<>();
-    private static final Map<Identifier, ShaderSource.CachedIncludeSource> INCLUDES = new ConcurrentHashMap<>();
 
     private VkNativeOitPipelines() {
     }
@@ -147,7 +142,7 @@ public final class VkNativeOitPipelines {
                 : Optional.of(variant == Variant.DEPTH ? BlendFunction.MAX : BlendFunction.ADDITIVE);
         List<@Nullable ColorTargetState> targets = new ArrayList<>(colors.size());
         for (GpuFormat format : colors) {
-            targets.add(format == null ? null : new ColorTargetState(blend, format, ColorTargetState.WRITE_ALL));
+            targets.add(format == null ? null : PipelineOps.colorTarget(blend, format, ColorTargetState.WRITE_ALL));
         }
         return new VkNativePipelineCompiler.Compatibility(0L, 0, depthFormat, targets);
     }
@@ -170,24 +165,26 @@ public final class VkNativeOitPipelines {
         Variant variant = producer ? context.key.variant : Variant.ORIGINAL;
         if (producer) variant.requireStage(base);
         var compatibility = context.key.compatibility;
+        boolean additive = producer && NativeOitProducers.defined(base.getShaderDefines(), NativeOitProducers.ADDITIVE);
         var exact = new VkNativePipelineCompiler.Compatibility(compatibility.renderPass(), compatibility.subpass(),
-                compatibility.depthFormat(), pipelineColors(base, variant, compatibility.colorTargets()));
+                compatibility.depthFormat(), pipelineColors(base, variant, additive, compatibility.colorTargets()));
         Utility utility = utility(base);
         var adapted = new AdaptedPipeline(base, variant, exact, utility, overlays);
         try (var compiler = new VkNativeFrontendCompiler()) {
             var compiled = compiler.compile(adapted, new NativeSource(variant, context.key.localRead, utility, overlays,
-                            base.getShaderDefines().values().getOrDefault("ALPHA_CUTOUT", "0.0")),
+                            base.getShaderDefines().values().getOrDefault("ALPHA_CUTOUT", "0.0"),
+                            !exact.colorTargets().isEmpty() && exact.colorTargets().getFirst() != null),
                     engineBindings(context.key.localRead), exact);
-            return new PreparedPipeline(compiled,
-                    producer && NativeOitProducers.defined(base.getShaderDefines(), NativeOitProducers.ADDITIVE));
+            return new PreparedPipeline(compiled, additive);
         }
     }
 
-    private static List<ColorTargetState> pipelineColors(RenderPipeline base, Variant variant,
+    // A variant that discards every fragment writes no target.
+    private static List<ColorTargetState> pipelineColors(RenderPipeline base, Variant variant, boolean additive,
                                                          List<ColorTargetState> targets) {
         List<ColorTargetState> nativeColors = base.getColorTargetStates();
         List<ColorTargetState> result = new ArrayList<>(targets.size());
-        int expected = switch (variant) {
+        int expected = NativeOitProducers.discards(variant, additive) ? 0 : switch (variant) {
             case DEPTH, ACCUMULATE, EMISSION, KBUFFER_EMISSION, MLAB_EMISSION, ABUFFER_EMISSION -> 1;
             case COEFFICIENTS -> 4;
             case KBUFFER, MLAB, ABUFFER -> 0;
@@ -203,7 +200,7 @@ public final class VkNativeOitPipelines {
                 continue;
             }
             ColorTargetState state = i >= expected ? null : variant == Variant.ORIGINAL ? nativeColors.get(i) : target;
-            result.add(new ColorTargetState(state == null ? Optional.empty() : state.blendFunction(), target.format(),
+            result.add(PipelineOps.colorTarget(state == null ? Optional.empty() : state.blendFunction(), target.format(),
                     state == null ? ColorTargetState.WRITE_NONE : state.writeMask()));
         }
         return result;
@@ -305,8 +302,6 @@ public final class VkNativeOitPipelines {
         CONTEXTS.values().forEach(PreparedContext::close);
         CONTEXTS.clear();
         NativeOitProducers.reset();
-        INCLUDES.values().forEach(ShaderSource.CachedIncludeSource::close);
-        INCLUDES.clear();
     }
 
     private static Utility utility(RenderPipeline base) {
@@ -326,32 +321,22 @@ public final class VkNativeOitPipelines {
     }
 
     private static final class NativeSource implements ShaderSource {
-        // Link the reusable cache loader while constructing the source, before shaderc can invoke getInclude.
-        private static final Function<Identifier, CachedIncludeSource> INCLUDE_LOADER = NativeSource::loadInclude;
         private final Variant variant;
         private final boolean localRead;
         private final Utility utility;
         private final List<Identifier> overlays;
         private final String cutoff;
+        // A colour attachment reads location 0: the water-rebuild subpass has none.
+        private final boolean colorOutput;
 
         private NativeSource(Variant variant, boolean localRead, Utility utility, List<Identifier> overlays,
-                             String cutoff) {
+                             String cutoff, boolean colorOutput) {
             this.variant = variant;
             this.localRead = localRead;
             this.utility = utility;
             this.overlays = overlays;
             this.cutoff = cutoff;
-        }
-
-        private static CachedIncludeSource loadInclude(Identifier id) {
-            try (var stream = Minecraft.getInstance().getResourceManager()
-                                       .getResource(id.withPrefix("shaders/include/")).orElseThrow().open()) {
-                return CachedIncludeSource.create(id, new String(stream.readAllBytes(), StandardCharsets.UTF_8));
-            } catch (IOException | RuntimeException failure) {
-                // Native callbacks return an error result; exceptions cannot cross the shaderc upcall boundary.
-                return CachedIncludeSource.createError(new StringBuilder("Could not read native Vulkan shader include ")
-                        .append(id).append(": ").append(failure.getMessage()).toString());
-            }
+            this.colorOutput = colorOutput;
         }
 
         @Override
@@ -364,6 +349,7 @@ public final class VkNativeOitPipelines {
                 return compilation.assembledSource();
             }
             String raw = NativeOitProducers.rawShader(id, type);
+            if (type == ShaderType.FRAGMENT && !colorOutput) raw = NativeOitProducers.withoutColorOutput(raw);
             if (type == ShaderType.VERTEX && !overlays.isEmpty()) {
                 compilation.define("gl_VertexID", "gl_VertexIndex");
                 compilation.define("main", "_flw_terrainVertexBase");
@@ -395,8 +381,8 @@ public final class VkNativeOitPipelines {
         }
 
         @Override
-        public CachedIncludeSource getInclude(Identifier id) {
-            return INCLUDES.computeIfAbsent(id, INCLUDE_LOADER);
+        public @Nullable CachedIncludeSource getInclude(Identifier id) {
+            return NativeIncludes.include(id);
         }
 
         @Override

@@ -33,8 +33,14 @@ out vec4 vertexColor;
 out vec2 texCoord0;
 out vec2 lightCoord;
 flat out ivec2 overlayCoord;
+#if defined(_FLW_CRUMBLING) || defined(_FLW_FAR_BAKE) || defined(_FLW_FAR_SURFACE) || defined(_FLW_FAR_IRIS_CAPTURE)
+// Their fragment stages write no fogged colour.
+float sphericalVertexDistance;
+float cylindricalVertexDistance;
+#else
 out float sphericalVertexDistance;
 out float cylindricalVertexDistance;
+#endif
 
 flat out uvec2 _flw_packedMaterial;
 
@@ -57,7 +63,12 @@ layout(std140) uniform _FlwInstanceDraw {
 
 out vec2 _flw_clipData;
 
+#if defined(_FLW_CRUMBLING) || defined(_FLW_FAR)
+// No crumbling or far fragment stage reads the OIT view depth.
+float flw_oitViewZ;
+#else
 out float flw_oitViewZ;
+#endif
 
 #ifdef FLW_EMBEDDED
 mat4 _flw_modelMatrix;

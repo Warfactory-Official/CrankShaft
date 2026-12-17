@@ -1,4 +1,5 @@
-#ifdef _FLW_BINDLESS
+// Far layer producers append this after their material's own declaration.
+#if defined(_FLW_BINDLESS) && !defined(_FLW_BINDLESS_TEXTURES_DECLARED)
 layout(set = 1, binding = 0) uniform sampler2D _flw_textures[_FLW_BINDLESS_CAPACITY];
 #endif
 
@@ -9,7 +10,13 @@ layout(location = 0) out vec4 _flw_depthRange_out;
 #endif
 
 void _flw_writeDepthRange(float linearDepth, float deviceDepth) {
-    _flw_depthRange_out = vec4(-linearDepth + 1e-5, linearDepth + 1e-2, deviceDepth, 0.0);
+    vec2 bounds = vec2(-linearDepth + 1e-5, linearDepth + 1e-2);
+    #ifdef _FLW_DEPTH_BOUNDS_FP16
+    // Add one relative FP16 epsilon to each MAX-blended bound so a pixel with one
+    // translucent surface keeps a nonzero interval after conversion to the attachment format.
+    bounds += vec2(linearDepth * (1.0 / 1024.0));
+    #endif
+    _flw_depthRange_out = vec4(bounds, deviceDepth, 0.0);
 }
 
 void _flw_writeDepthRange(float linearDepth, float deviceDepth, float alpha) {
@@ -22,17 +29,19 @@ void _flw_writeDepthRange(float linearDepth, float deviceDepth, float alpha) {
 
 #ifndef _FLW_OIT_INSERT
 
+// _FLW_OIT_READS_BOUND: a raw window binds its reads; the reserved bindless slots hold the main chain's, and a frame's
+// chains disagree on them.
 #ifdef _FLW_OIT_LOCAL_READ
 layout(input_attachment_index = 0, set = 0, binding = 14) uniform subpassInput _flw_depthRange;
 #define _FLW_DEPTH_RANGE_FETCH() subpassLoad(_flw_depthRange)
-#elif defined(_FLW_BINDLESS)
+#elif defined(_FLW_BINDLESS) && !defined(_FLW_OIT_READS_BOUND)
 #define _FLW_DEPTH_RANGE_FETCH() texelFetch(_flw_textures[4], ivec2(gl_FragCoord.xy), 0)
 #else
 uniform sampler2D _flw_depthRange;
 #define _FLW_DEPTH_RANGE_FETCH() texelFetch(_flw_depthRange, ivec2(gl_FragCoord.xy), 0)
 #endif
 
-#ifdef _FLW_BINDLESS
+#if defined(_FLW_BINDLESS) && !defined(_FLW_OIT_READS_BOUND)
 #define _flw_blueNoise _flw_textures[3]
 #else
 uniform sampler2D _flw_blueNoise;
@@ -75,7 +84,7 @@ layout(input_attachment_index = 4, set = 0, binding = 27) uniform subpassInput _
     dst[1] = subpassLoad(_flw_coefficients1); \
     dst[2] = subpassLoad(_flw_coefficients2); \
     dst[3] = subpassLoad(_flw_coefficients3)
-#elif defined(_FLW_BINDLESS)
+#elif defined(_FLW_BINDLESS) && !defined(_FLW_OIT_READS_BOUND)
 #define _FLW_FETCH_COEFFS(dst) dst[0] = texelFetch(_flw_textures[5], ivec2(gl_FragCoord.xy), 0); \
     dst[1] = texelFetch(_flw_textures[6], ivec2(gl_FragCoord.xy), 0); \
     dst[2] = texelFetch(_flw_textures[7], ivec2(gl_FragCoord.xy), 0); \

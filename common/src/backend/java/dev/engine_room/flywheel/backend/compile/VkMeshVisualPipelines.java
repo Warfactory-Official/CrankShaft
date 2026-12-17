@@ -70,6 +70,14 @@ public final class VkMeshVisualPipelines {
             b.add(new VkDescriptorLayout.Binding(11, SAMPLER, FRAG));
             b.add(new VkDescriptorLayout.Binding(12, SAMPLER, FRAG));
         }
+        #if MC >= 26.4
+        // 26.4: depth-bin producers read vanilla's input attachments only.
+        if (oit) {
+            b.add(new VkDescriptorLayout.Binding(14, VkDescriptorLayout.TYPE_INPUT_ATTACHMENT, FRAG));
+            b.add(new VkDescriptorLayout.Binding(24, VkDescriptorLayout.TYPE_INPUT_ATTACHMENT, FRAG));
+            b.add(new VkDescriptorLayout.Binding(25, VkDescriptorLayout.TYPE_INPUT_ATTACHMENT, FRAG));
+        }
+        #else
         if (oit) {
             int oitRead = localRead ? VkDescriptorLayout.TYPE_INPUT_ATTACHMENT : SAMPLER;
             if (localRead || !bindless) {
@@ -82,6 +90,7 @@ public final class VkMeshVisualPipelines {
                 b.add(new VkDescriptorLayout.Binding(15, SAMPLER, FRAG));
             }
         }
+        #endif
         return b;
     }
 
@@ -180,6 +189,9 @@ public final class VkMeshVisualPipelines {
         String meshSource = MeshVisualShaders.assembleVkCrumblingMesh(k.type(), debug);
         String fsGl = MeshVisualShaders.assembleCrumblingFragment(k.smoothness(), debug);
         String debugName = k.debug() == DebugMode.OFF ? "" : "_debug";
+        #if MC >= 26.4
+        var main = VkUberPipelines.mainSubpass();
+        #endif
         return build(() -> {
             long mesh = 0;
             long frag = 0;
@@ -200,8 +212,12 @@ public final class VkMeshVisualPipelines {
                         new VkDescriptorLayout.Binding(18, UBO, FRAG), new VkDescriptorLayout.Binding(19, UBO, FRAG),
                         new VkDescriptorLayout.Binding(22, UBO, FRAG));
                 layout = new VkDescriptorLayout(b, PUSH_BYTES, MESH);
-                return new VkMeshPipeline(layout, 0L, mesh, frag, producerConfig(new int[]{k.colorFormat()},
+                var pipeline = new VkMeshPipeline(layout, 0L, mesh, frag, producerConfig(new int[]{k.colorFormat()},
                         new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.crumbling()}, k.depthFormat()));
+                #if MC >= 26.4
+                pipeline.subpassHandle(main);
+                #endif
+                return pipeline;
             } catch (Throwable ex) {
                 if (layout != null) {
                     layout.delete();
@@ -233,6 +249,9 @@ public final class VkMeshVisualPipelines {
                 key.smoothness(), fragmentExtra(key.mesh(), key.debug(), false, bindless));
         List<VkDescriptorLayout.Binding> bindings = drawBindings(false, false, key.light(), key.mesh().shaders(),
                 bindless);
+        #if MC >= 26.4
+        var main = VkUberPipelines.mainSubpass();
+        #endif
         return build(() -> {
             long task = 0;
             long mesh = 0;
@@ -244,8 +263,12 @@ public final class VkMeshVisualPipelines {
                 frag = compileFragment(fsGl, "meshvisual_vk_frag"
                         + (key.debug() == DebugMode.OFF ? "" : "_debug_" + key.debug().getSerializedName()));
                 layout = new VkDescriptorLayout(bindings, PUSH_BYTES, TASK | MESH, bindless);
-                return new VkMeshPipeline(layout, task, mesh, frag, VkGraphicsPipeline.material(
+                var pipeline = new VkMeshPipeline(layout, task, mesh, frag, VkGraphicsPipeline.material(
                         VkGraphicsPipeline.Vertex.NONE, key.colorFormat(), key.depthFormat(), key.blend()));
+                #if MC >= 26.4
+                pipeline.subpassHandle(main);
+                #endif
+                return pipeline;
             } catch (Throwable ex) {
                 if (layout != null) {
                     layout.delete();
@@ -283,9 +306,14 @@ public final class VkMeshVisualPipelines {
         for (OitMode mode : OitMode.values()) {
             if (mode == OitMode.OFF) continue;
             for (boolean folded : new boolean[]{false, true}) {
+                #if MC >= 26.4
+                // 26.4: every producer draws inside vanilla's OIT subpass of its mode, additive ones in accumulate.
+                boolean drawn = folded && (!key.additive() || mode == OitMode.EVALUATE);
+                #else
                 boolean drawn = key.additive() ? mode == OitMode.EVALUATE && !folded
                         : key.localRead() ? folded || mode == OitMode.DEPTH_RANGE
                         && OitFramebuffer.SPLIT_INSTANCE_BOUNDS : !folded;
+                #endif
                 if (drawn) {
                     group[mode.ordinal() * 2 + (folded ? 1 : 0)] = requestOit(key, mode, folded, key.additive());
                 }
@@ -323,10 +351,17 @@ public final class VkMeshVisualPipelines {
                 layout = new VkDescriptorLayout(bindings, PUSH_BYTES, TASK | MESH, bindless);
                 VkMeshPipeline pipeline;
                 if (folded) {
+                    #if MC >= 26.4
+                    // 26.4: built for the producer's vanilla OIT subpass, whose input attachments it reads.
+                    pipeline = new VkMeshPipeline(layout, task, mesh, frag,
+                            producerConfig(VkOitPipelines.foldedFormats(mode), VkOitPipelines.foldedBlends(mode),
+                                    depthFormat), subpasses.getFirst());
+                    #else
                     pipeline = new VkMeshPipeline(layout, task, mesh, frag,
                             producerConfig(VkOitPipelines.FOLDED_FORMATS, VkOitPipelines.foldedBlends(mode),
                                     depthFormat).withLocalRead(VkOitPipelines.foldedLocations(mode),
                                     VkOitPipelines.FOLDED_INPUT_INDICES));
+                    #endif
                 } else {
                     int[] colorFormats = switch (mode) {
                         case DEPTH_RANGE -> new int[]{VkOitPipelines.FMT_INSTANCE_BOUNDS};

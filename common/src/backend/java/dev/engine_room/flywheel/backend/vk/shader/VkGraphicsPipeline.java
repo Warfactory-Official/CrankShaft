@@ -18,15 +18,32 @@ import java.nio.LongBuffer;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.function.IntPredicate;
+import java.util.stream.IntStream;
 
 public final class VkGraphicsPipeline implements VkMaterialPipeline {
     public static final int COLOR_WRITE_RGBA = VK10.VK_COLOR_COMPONENT_R_BIT | VK10.VK_COLOR_COMPONENT_G_BIT
             | VK10.VK_COLOR_COMPONENT_B_BIT | VK10.VK_COLOR_COMPONENT_A_BIT;
-    private static final int INTERNAL_VERTEX_STRIDE = 36;
-    private static final int COMPACT_CHUNK_STRIDE = 20;
-    private static final int PARTICLE_STRIDE = 28;
-    private static final int ENTITY_STRIDE = 36;
-    private static final int BLOCK_STRIDE = 28;
+    private static final VertexLayout INTERNAL_LAYOUT = new VertexLayout(36, new int[]{0, 1, 2, 4, 5},
+            new int[]{VK10.VK_FORMAT_R32G32B32_SFLOAT, VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_FORMAT_R32G32_SFLOAT,
+                    VK10.VK_FORMAT_R16G16_UINT, VK10.VK_FORMAT_R8G8B8A8_SNORM}, new int[]{0, 12, 16, 28, 32});
+    private static final VertexLayout COMPACT_CHUNK_LAYOUT = new VertexLayout(20, new int[]{0, 1, 2, 3},
+            new int[]{VK10.VK_FORMAT_R32G32_UINT, VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_FORMAT_R16G16_UINT,
+                    VK10.VK_FORMAT_R8G8B8A8_UINT}, new int[]{0, 8, 12, 16});
+    private static final VertexLayout PARTICLE_LAYOUT = new VertexLayout(28, new int[]{0, 2, 1, 4},
+            new int[]{VK10.VK_FORMAT_R32G32B32_SFLOAT, VK10.VK_FORMAT_R32G32_SFLOAT, VK10.VK_FORMAT_R8G8B8A8_UNORM,
+                    VK10.VK_FORMAT_R16G16_SINT}, new int[]{0, 12, 20, 24});
+    private static final VertexLayout ENTITY_LAYOUT = new VertexLayout(36, new int[]{0, 1, 2, 3, 4, 5},
+            new int[]{VK10.VK_FORMAT_R32G32B32_SFLOAT, VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_FORMAT_R32G32_SFLOAT,
+                    VK10.VK_FORMAT_R16G16_SINT, VK10.VK_FORMAT_R16G16_SINT, VK10.VK_FORMAT_R8G8B8A8_SNORM},
+            new int[]{0, 12, 16, 24, 28, 32});
+    private static final VertexLayout BLOCK_LAYOUT = new VertexLayout(28, new int[]{0, 1, 2, 4},
+            new int[]{VK10.VK_FORMAT_R32G32B32_SFLOAT, VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_FORMAT_R32G32_SFLOAT,
+                    VK10.VK_FORMAT_R16G16_SINT}, new int[]{0, 12, 16, 24});
+    // The captured static vertex; its overlay at 24 stays unbound, as overlay comes from the instance.
+    private static final VertexLayout FAR_STATIC_LAYOUT = new VertexLayout(48, new int[]{0, 1, 2, 4, 5},
+            new int[]{VK10.VK_FORMAT_R32G32B32_SFLOAT, VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_FORMAT_R32G32_SFLOAT,
+                    VK10.VK_FORMAT_R16G16_UINT, VK10.VK_FORMAT_R32G32B32_SFLOAT}, new int[]{0, 12, 16, 28, 32});
     // Prefixes per Dynamic constant.
     private static final int[] DYNAMIC_STATES = {VK10.VK_DYNAMIC_STATE_VIEWPORT, VK10.VK_DYNAMIC_STATE_SCISSOR,
             VK10.VK_DYNAMIC_STATE_DEPTH_BIAS, EXTExtendedDynamicState.VK_DYNAMIC_STATE_CULL_MODE_EXT,
@@ -40,6 +57,8 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
     private final long fragmentModule;
     private final long pipeline;
     private final Config config;
+    // The base handle's compatibility; null: dynamic rendering.
+    private final @Nullable Subpass base;
     private final Map<Integer, Long> colorVariants = new HashMap<>();
     // By render-pass compatibility identity (null: dynamic rendering), then baked depth state (null: the config's).
     private final Map<@Nullable Subpass, Map<@Nullable DepthState, Long>> variants = new IdentityHashMap<>();
@@ -49,8 +68,26 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
         this.vertexModule = vertexModule;
         this.fragmentModule = fragmentModule;
         this.config = config;
+        base = null;
         pipeline = createPipeline(layout, vertexModule, fragmentModule, config, 0L, 0);
     }
+    #if MC >= 26.4
+
+    /**
+     * The base handle built for {@code base} instead of dynamic rendering: fragment stages reading input attachments
+     * that draw only inside that subpass. {@link #variant} serves it for {@code base}.
+     */
+    public VkGraphicsPipeline(VkDescriptorLayout layout, long vertexModule, long fragmentModule, Config config,
+                              Subpass base) {
+        this.layout = layout;
+        this.vertexModule = vertexModule;
+        this.fragmentModule = fragmentModule;
+        this.config = config;
+        this.base = base;
+        pipeline = createPipeline(layout, vertexModule, fragmentModule, base.config(config), base.renderPass(),
+                base.index());
+    }
+    #endif
 
     private static long createPipeline(VkDescriptorLayout layout, long vertexModule, long fragmentModule,
                                        Config config, long renderPass, int subpass) {
@@ -64,72 +101,27 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
 
             VkPipelineVertexInputStateCreateInfo vertexInput = VkPipelineVertexInputStateCreateInfo.calloc(stack)
                                                                                                    .sType$Default();
-            if (config.vertex() == Vertex.INTERNAL) {
-                VkVertexInputBindingDescription.Buffer binding = VkVertexInputBindingDescription.calloc(1, stack);
-                binding.get(0).binding(0).stride(INTERNAL_VERTEX_STRIDE).inputRate(VK10.VK_VERTEX_INPUT_RATE_VERTEX);
-
-                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(5, stack);
-                attrs.get(0).location(0).binding(0).format(VK10.VK_FORMAT_R32G32B32_SFLOAT).offset(0);
-                attrs.get(1).location(1).binding(0).format(VK10.VK_FORMAT_R8G8B8A8_UNORM).offset(12);
-                attrs.get(2).location(2).binding(0).format(VK10.VK_FORMAT_R32G32_SFLOAT).offset(16);
-                attrs.get(3).location(4).binding(0).format(VK10.VK_FORMAT_R16G16_UINT).offset(28);
-                attrs.get(4).location(5).binding(0).format(VK10.VK_FORMAT_R8G8B8A8_SNORM).offset(32);
-
-                vertexInput.pVertexBindingDescriptions(binding).pVertexAttributeDescriptions(attrs);
-            } else if (config.vertex() == Vertex.COMPACT_CHUNK) {
-                VkVertexInputBindingDescription.Buffer binding = VkVertexInputBindingDescription.calloc(1, stack);
-                binding.get(0).binding(0).stride(COMPACT_CHUNK_STRIDE).inputRate(VK10.VK_VERTEX_INPUT_RATE_VERTEX);
-
-                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(4, stack);
-                attrs.get(0).location(0).binding(0).format(VK10.VK_FORMAT_R32G32_UINT).offset(0);
-                attrs.get(1).location(1).binding(0).format(VK10.VK_FORMAT_R8G8B8A8_UNORM).offset(8);
-                attrs.get(2).location(2).binding(0).format(VK10.VK_FORMAT_R16G16_UINT).offset(12);
-                attrs.get(3).location(3).binding(0).format(VK10.VK_FORMAT_R8G8B8A8_UINT).offset(16);
-
-                vertexInput.pVertexBindingDescriptions(binding).pVertexAttributeDescriptions(attrs);
-            } else if (config.vertex() == Vertex.PARTICLE) {
-                VkVertexInputBindingDescription.Buffer binding = VkVertexInputBindingDescription.calloc(1, stack);
-                binding.get(0).binding(0).stride(PARTICLE_STRIDE).inputRate(VK10.VK_VERTEX_INPUT_RATE_VERTEX);
-
-                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(4, stack);
-                attrs.get(0).location(0).binding(0).format(VK10.VK_FORMAT_R32G32B32_SFLOAT).offset(0);
-                attrs.get(1).location(2).binding(0).format(VK10.VK_FORMAT_R32G32_SFLOAT).offset(12);
-                attrs.get(2).location(1).binding(0).format(VK10.VK_FORMAT_R8G8B8A8_UNORM).offset(20);
-                attrs.get(3).location(4).binding(0).format(VK10.VK_FORMAT_R16G16_SINT).offset(24);
-
-                vertexInput.pVertexBindingDescriptions(binding).pVertexAttributeDescriptions(attrs);
-            } else if (config.vertex() == Vertex.ENTITY) {
-                VkVertexInputBindingDescription.Buffer binding = VkVertexInputBindingDescription.calloc(1, stack);
-                binding.get(0).binding(0).stride(ENTITY_STRIDE).inputRate(VK10.VK_VERTEX_INPUT_RATE_VERTEX);
-
-                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(6, stack);
-                attrs.get(0).location(0).binding(0).format(VK10.VK_FORMAT_R32G32B32_SFLOAT).offset(0);
-                attrs.get(1).location(1).binding(0).format(VK10.VK_FORMAT_R8G8B8A8_UNORM).offset(12);
-                attrs.get(2).location(2).binding(0).format(VK10.VK_FORMAT_R32G32_SFLOAT).offset(16);
-                attrs.get(3).location(3).binding(0).format(VK10.VK_FORMAT_R16G16_SINT).offset(24);
-                attrs.get(4).location(4).binding(0).format(VK10.VK_FORMAT_R16G16_SINT).offset(28);
-                attrs.get(5).location(5).binding(0).format(VK10.VK_FORMAT_R8G8B8A8_SNORM).offset(32);
-
-                vertexInput.pVertexBindingDescriptions(binding).pVertexAttributeDescriptions(attrs);
-            } else if (config.vertex() == Vertex.BLOCK || config.vertex() == Vertex.BLOCK_MULTIDRAW) {
-                boolean multidraw = config.vertex() == Vertex.BLOCK_MULTIDRAW;
+            VertexInput input = config.vertex();
+            if (input != Vertex.NONE) {
+                boolean multidraw = input == Vertex.BLOCK_MULTIDRAW;
+                VertexLayout vertex = input instanceof VertexLayout explicit ? explicit
+                        : layout(multidraw ? Vertex.BLOCK : (Vertex) input);
+                int count = vertex.locations().length;
                 VkVertexInputBindingDescription.Buffer binding =
                         VkVertexInputBindingDescription.calloc(multidraw ? 2 : 1, stack);
-                binding.get(0).binding(0).stride(BLOCK_STRIDE).inputRate(VK10.VK_VERTEX_INPUT_RATE_VERTEX);
-
+                binding.get(0).binding(0).stride(vertex.stride()).inputRate(VK10.VK_VERTEX_INPUT_RATE_VERTEX);
                 VkVertexInputAttributeDescription.Buffer attrs =
-                        VkVertexInputAttributeDescription.calloc(multidraw ? 6 : 4, stack);
-                attrs.get(0).location(0).binding(0).format(VK10.VK_FORMAT_R32G32B32_SFLOAT).offset(0);
-                attrs.get(1).location(1).binding(0).format(VK10.VK_FORMAT_R8G8B8A8_UNORM).offset(12);
-                attrs.get(2).location(2).binding(0).format(VK10.VK_FORMAT_R32G32_SFLOAT).offset(16);
-                attrs.get(3).location(4).binding(0).format(VK10.VK_FORMAT_R16G16_SINT).offset(24);
+                        VkVertexInputAttributeDescription.calloc(count + (multidraw ? 2 : 0), stack);
+                for (int i = 0; i < count; i++) {
+                    attrs.get(i).location(vertex.locations()[i]).binding(0).format(vertex.formats()[i])
+                         .offset(vertex.offsets()[i]);
+                }
                 if (multidraw) {
                     // Port: vanilla's prepared firstInstance selects one 16-byte section record per command.
                     binding.get(1).binding(1).stride(16).inputRate(VK10.VK_VERTEX_INPUT_RATE_INSTANCE);
-                    attrs.get(4).location(6).binding(1).format(VK10.VK_FORMAT_R32G32B32_SINT).offset(0);
-                    attrs.get(5).location(7).binding(1).format(VK10.VK_FORMAT_R32_SFLOAT).offset(12);
+                    attrs.get(count).location(6).binding(1).format(VK10.VK_FORMAT_R32G32B32_SINT).offset(0);
+                    attrs.get(count + 1).location(7).binding(1).format(VK10.VK_FORMAT_R32_SFLOAT).offset(12);
                 }
-
                 vertexInput.pVertexBindingDescriptions(binding).pVertexAttributeDescriptions(attrs);
             }
             VkCaps.requireVertexInput(vertexInput);
@@ -155,7 +147,9 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
                                                                                                       VK10.VK_POLYGON_MODE_FILL)
                                                                                               .frontFace(
                                                                                                       VK10.VK_FRONT_FACE_CLOCKWISE)
-                                                                                              .lineWidth(1.0F);
+                                                                                              .lineWidth(1.0F)
+                                                                                              .depthClampEnable(
+                                                                                                      config.depthClamp());
         VkPipelineDepthStencilStateCreateInfo depth = VkPipelineDepthStencilStateCreateInfo.calloc(stack)
                                                                                            .sType$Default()
                                                                                            .depthTestEnable(
@@ -334,6 +328,13 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
         return new Blend(false, 0, 0, 0, 0, 0, 0, 0);
     }
 
+    /**
+     * No blending; every channel written.
+     */
+    public static Blend opaque() {
+        return new Blend(false, 0, 0, 0, 0, 0, 0, COLOR_WRITE_RGBA);
+    }
+
     public static Blend additive() {
         return new Blend(true, VK10.VK_BLEND_FACTOR_ONE, VK10.VK_BLEND_FACTOR_ONE, VK10.VK_BLEND_OP_ADD,
                 VK10.VK_BLEND_FACTOR_ONE, VK10.VK_BLEND_FACTOR_ONE, VK10.VK_BLEND_OP_ADD, COLOR_WRITE_RGBA);
@@ -377,7 +378,13 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
      * dynamically. Disabled color writes form one class, and equal blend functions share theirs.
      */
     public static @Nullable Blend bakedBlend(Material material) {
-        if (dynamicBlend()) return null;
+        return dynamicBlend() ? null : staticBlend(material);
+    }
+
+    /**
+     * {@code material}'s blend class for a pipeline whose blend stays static on any device: several attachments.
+     */
+    public static Blend staticBlend(Material material) {
         return material.writeMask().color() ? blendFor(material.transparency(), true) : noColorWrite();
     }
 
@@ -435,7 +442,7 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
 
     @Override
     public long variant(@Nullable Subpass subpass, @Nullable DepthState depth) {
-        if (subpass == null && depth == null) return pipeline;
+        if (subpass == base && depth == null) return pipeline;
         Map<@Nullable DepthState, Long> byDepth = variants.get(subpass);
         if (byDepth == null) variants.put(subpass, byDepth = new HashMap<>());
         Long handle = byDepth.get(depth);
@@ -473,7 +480,53 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
         layout.delete();
     }
 
-    public enum Vertex {NONE, INTERNAL, COMPACT_CHUNK, PARTICLE, ENTITY, BLOCK, BLOCK_MULTIDRAW}
+    /** A pipeline's vertex input: one of the engine's layouts or explicit attributes. */
+    public sealed interface VertexInput permits Vertex, VertexLayout {
+    }
+
+    public enum Vertex implements VertexInput {
+        NONE, INTERNAL, COMPACT_CHUNK, PARTICLE, ENTITY, BLOCK, BLOCK_MULTIDRAW, FAR_STATIC;
+
+        /**
+         * This layout but its attributes at {@code unread}, which the vertex stage does not read; one per-vertex
+         * binding.
+         */
+        public VertexLayout without(int... unread) {
+            var all = layout(this);
+            IntPredicate read = i -> IntStream.of(unread).noneMatch(location -> location == all.locations()[i]);
+            int[] kept = IntStream.range(0, all.locations().length).filter(read).toArray();
+            return new VertexLayout(all.stride(), IntStream.of(kept).map(i -> all.locations()[i]).toArray(),
+                    IntStream.of(kept).map(i -> all.formats()[i]).toArray(),
+                    IntStream.of(kept).map(i -> all.offsets()[i]).toArray());
+        }
+    }
+
+    private static VertexLayout layout(Vertex vertex) {
+        return switch (vertex) {
+            case INTERNAL -> INTERNAL_LAYOUT;
+            case COMPACT_CHUNK -> COMPACT_CHUNK_LAYOUT;
+            case PARTICLE -> PARTICLE_LAYOUT;
+            case ENTITY -> ENTITY_LAYOUT;
+            case BLOCK -> BLOCK_LAYOUT;
+            case FAR_STATIC -> FAR_STATIC_LAYOUT;
+            case NONE, BLOCK_MULTIDRAW -> throw new IllegalArgumentException("No single per-vertex layout: " + vertex);
+        };
+    }
+
+    /**
+     * One per-vertex buffer at binding 0 of {@code stride} bytes; attribute {@code i} at location
+     * {@code locations[i]}, VkFormat {@code formats[i]}, byte offset {@code offsets[i]}.
+     */
+    public record VertexLayout(int stride, int[] locations, int[] formats, int[] offsets) implements VertexInput {
+        public VertexLayout {
+            if (locations.length != formats.length || formats.length != offsets.length) {
+                throw new IllegalArgumentException("Vertex attribute arrays differ in length");
+            }
+            locations = locations.clone();
+            formats = formats.clone();
+            offsets = offsets.clone();
+        }
+    }
 
     /** A stable pass-owned key; identity distinguishes render passes even if Vulkan recycles their handles. */
     public record Subpass(long renderPass, int index, int depthFormat, int[] colorFormats,
@@ -488,10 +541,14 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
 
         public Config config(Config source) {
             Blend[] blends = new Blend[sourceColorAttachments.length];
-            for (int i = 0; i < blends.length; i++) blends[i] = source.blends()[sourceColorAttachments[i]];
+            for (int i = 0; i < blends.length; i++) {
+                int attachment = sourceColorAttachments[i];
+                // Vanilla's rule: attachments past the pipeline's blend states are not written.
+                blends[i] = attachment < source.blends().length ? source.blends()[attachment] : noColorWrite();
+            }
             return new Config(colorFormats, blends, source.depthTest(), source.depthWrite(), source.depthCompareOp(),
                     source.vertex(), source.cullMode(), depthFormat, source.depthBiasConstant(),
-                    source.depthBiasSlope(), null, null, source.dynamic());
+                    source.depthBiasSlope(), null, null, source.dynamic(), source.depthClamp());
         }
     }
 
@@ -550,27 +607,37 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
         }
     }
 
+    /**
+     * @param depthClamp clamps fragment depth instead of clipping at the depth range; needs {@code depthClamp}
+     */
     public record Config(int[] colorFormats, Blend[] blends, boolean depthTest, boolean depthWrite, int depthCompareOp,
-                         Vertex vertex, int cullMode, int depthFormat, float depthBiasConstant, float depthBiasSlope,
+                         VertexInput vertex, int cullMode, int depthFormat, float depthBiasConstant, float depthBiasSlope,
                          int @Nullable [] attachmentLocations, int @Nullable [] inputAttachmentIndices,
-                         Dynamic dynamic) {
+                         Dynamic dynamic, boolean depthClamp) {
         public Config(int[] colorFormats, Blend[] blends, boolean depthTest, boolean depthWrite, int depthCompareOp,
-                      Vertex vertex, int cullMode, int depthFormat) {
+                      VertexInput vertex, int cullMode, int depthFormat) {
             this(colorFormats, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode, depthFormat, 0.0F, 0.0F,
                     null, null, Dynamic.NONE);
         }
 
         public Config(int[] colorFormats, Blend[] blends, boolean depthTest, boolean depthWrite, int depthCompareOp,
-                      Vertex vertex, int cullMode, int depthFormat, float depthBiasConstant, float depthBiasSlope) {
+                      VertexInput vertex, int cullMode, int depthFormat, float depthBiasConstant, float depthBiasSlope) {
             this(colorFormats, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode, depthFormat,
                     depthBiasConstant, depthBiasSlope, null, null, Dynamic.NONE);
         }
 
         public Config(int[] colorFormats, Blend[] blends, boolean depthTest, boolean depthWrite, int depthCompareOp,
-                      Vertex vertex, int cullMode, int depthFormat, float depthBiasConstant, float depthBiasSlope,
+                      VertexInput vertex, int cullMode, int depthFormat, float depthBiasConstant, float depthBiasSlope,
                       int @Nullable [] attachmentLocations, int @Nullable [] inputAttachmentIndices) {
             this(colorFormats, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode, depthFormat,
                     depthBiasConstant, depthBiasSlope, attachmentLocations, inputAttachmentIndices, Dynamic.NONE);
+        }
+
+        public Config(int[] colorFormats, Blend[] blends, boolean depthTest, boolean depthWrite, int depthCompareOp,
+                      VertexInput vertex, int cullMode, int depthFormat, float depthBiasConstant, float depthBiasSlope,
+                      int @Nullable [] attachmentLocations, int @Nullable [] inputAttachmentIndices, Dynamic dynamic) {
+            this(colorFormats, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode, depthFormat,
+                    depthBiasConstant, depthBiasSlope, attachmentLocations, inputAttachmentIndices, dynamic, false);
         }
 
         /**
@@ -578,26 +645,33 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
          */
         public Config withLocalRead(int[] locations, int[] inputIndices) {
             return new Config(colorFormats, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode,
-                    depthFormat, depthBiasConstant, depthBiasSlope, locations, inputIndices, dynamic);
+                    depthFormat, depthBiasConstant, depthBiasSlope, locations, inputIndices, dynamic, depthClamp);
         }
 
         public Config withDynamic(Dynamic dynamic) {
             return new Config(colorFormats, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode,
                     depthFormat, depthBiasConstant, depthBiasSlope, attachmentLocations, inputAttachmentIndices,
-                    dynamic);
+                    dynamic, depthClamp);
+        }
+
+        public Config withDepthClamp() {
+            return new Config(colorFormats, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode,
+                    depthFormat, depthBiasConstant, depthBiasSlope, attachmentLocations, inputAttachmentIndices,
+                    dynamic, true);
         }
 
         Config withFirstColorFormat(int format) {
             int[] colors = colorFormats.clone();
             colors[0] = format;
             return new Config(colors, blends, depthTest, depthWrite, depthCompareOp, vertex, cullMode,
-                    depthFormat, depthBiasConstant, depthBiasSlope, attachmentLocations, inputAttachmentIndices, dynamic);
+                    depthFormat, depthBiasConstant, depthBiasSlope, attachmentLocations, inputAttachmentIndices, dynamic,
+                    depthClamp);
         }
 
         Config baked(DepthState state) {
             return new Config(colorFormats, blends, depthTest, state.depthWrite(), state.compareOp(), vertex,
                     state.cullMode(), depthFormat, depthBiasConstant, depthBiasSlope, attachmentLocations,
-                    inputAttachmentIndices, dynamic);
+                    inputAttachmentIndices, dynamic, depthClamp);
         }
     }
 
@@ -643,6 +717,18 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
                     material.polygonOffset(), MaterialRenderState.POLYGON_OFFSET_UNITS,
                     MaterialRenderState.polygonOffsetSlope(transparency, depthTest),
                     dynamicBlend ? transparency : null, dynamicBlend && material.writeMask().color());
+        }
+
+        /**
+         * Material pipelines whose blend is static (several attachments), bound as their {@link DepthState#draw}
+         * variant.
+         */
+        public void staticBlend(VkCommandBuffer cmd, Material material) {
+            Transparency transparency = material.transparency();
+            DepthTest depthTest = material.depthTest();
+            record(cmd, material.backfaceCulling(), material.writeMask().depth(), depthTest,
+                    material.polygonOffset(), MaterialRenderState.POLYGON_OFFSET_UNITS,
+                    MaterialRenderState.polygonOffsetSlope(transparency, depthTest), null, false);
         }
 
         /**

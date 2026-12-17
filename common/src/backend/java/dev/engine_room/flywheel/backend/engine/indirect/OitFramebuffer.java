@@ -9,11 +9,13 @@ import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import com.mojang.renderpearl.backend.vulkan.VulkanConst;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.backend.Samplers;
 import dev.engine_room.flywheel.backend.compile.OitMode;
 import dev.engine_room.flywheel.backend.gl.GlLayerTexture;
+import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.compat.backend.RenderPassOps;
 import dev.engine_room.flywheel.lib.memory.FlwMemoryTracker;
@@ -21,6 +23,7 @@ import net.minecraft.client.Minecraft;
 import org.joml.Vector4f;
 import org.joml.Vector4fc;
 import org.lwjgl.opengl.*;
+import org.lwjgl.vulkan.VK10;
 
 import java.util.Optional;
 import java.util.OptionalDouble;
@@ -29,10 +32,14 @@ public class OitFramebuffer {
     public static final GpuFormat COEFFICIENTS_FORMAT = GpuFormat.RGBA16_FLOAT;
     public static final GpuFormat ACCUMULATE_FORMAT = GpuFormat.RGBA16_FLOAT;
     public static final GpuFormat NEAREST_DEPTH_FORMAT = GpuFormat.R32_FLOAT;
+    #if MC >= 26.3
+    private static final GpuFormat DEPTH_BOUNDS_FORMAT = blendableBoundsFormat(GpuFormat.RGBA32_FLOAT);
+    #endif
     /**
-     * Instance producers: {@code .rg}; {@code .b} rebuilt from {@code .r}. FP32 blend cost scales with channel count.
+     * Two-channel instance bounds save blend bandwidth. When the attachment has only {@code .rg},
+     * resolve reconstructs device depth from the near bound.
      */
-    public static final GpuFormat INSTANCE_BOUNDS_FORMAT = GpuFormat.RG32_FLOAT;
+    public static final GpuFormat INSTANCE_BOUNDS_FORMAT = instanceBoundsFormat();
     /**
      * Instance producers -> {@link #instanceBoundsView}; oit_bounds_merge.frag MAXes it into the bounds.
      */
@@ -42,6 +49,7 @@ public class OitFramebuffer {
             | GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_RENDER_ATTACHMENT;
 
     private static final long BYTES_PER_PIXEL = 8L * 4L + 8L;
+    private static final Vector4fc ZERO = new Vector4f(0.0f, 0.0f, 0.0f, 0.0f);
     private final GpuTexture[] coefficients = new GpuTexture[4];
     private final GpuTextureView[] coefficientsView = new GpuTextureView[4];
     private GpuTexture depthBounds;
@@ -82,7 +90,7 @@ public class OitFramebuffer {
     }
 
     private static int createGlCoefficientsArray(int width, int height) {
-        int id = GlStateManager._genTexture();
+        int id = GlStateOps._genTexture();
         GL11C.glBindTexture(GL30C.GL_TEXTURE_2D_ARRAY, id);
         GL42C.glTexStorage3D(GL30C.GL_TEXTURE_2D_ARRAY, 1, GL30C.GL_RGBA16F, width, height, 4);
         GL11C.glTexParameteri(GL30C.GL_TEXTURE_2D_ARRAY, GL11C.GL_TEXTURE_MIN_FILTER, GL11C.GL_NEAREST);
@@ -283,10 +291,35 @@ public class OitFramebuffer {
     public static GpuFormat depthBoundsFormat() {
         #if MC >= 26.3
         // Vanilla BLIT_DEPTH_BOUNDS / OIT_DEPTH_BOUNDS_CULL read .ba.
-        return GpuFormat.RGBA32_FLOAT;
+        return DEPTH_BOUNDS_FORMAT;
         #else
         return INSTANCE_BOUNDS_FORMAT;
         #endif
+    }
+
+    private static GpuFormat instanceBoundsFormat() {
+        #if MC >= 26.3
+        // Both instance and terrain producers use the same shader encoding with FP16 bounds.
+        if (DEPTH_BOUNDS_FORMAT == GpuFormat.RGBA16_FLOAT) {
+            return DEPTH_BOUNDS_FORMAT;
+        }
+        #endif
+        return blendableBoundsFormat(GpuFormat.RG32_FLOAT);
+    }
+
+    private static GpuFormat blendableBoundsFormat(GpuFormat preferred) {
+        // The depth bounds use MAX blending, which some Vulkan drivers only support at reduced precision.
+        int required = VK10.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK10.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
+                | VK10.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+        if (VkContext.isVulkanHost() && !VkCaps.supportsFormat(VulkanConst.toVk(preferred), required)) {
+            if (VkCaps.supportsFormat(VK10.VK_FORMAT_R32G32B32A32_SFLOAT, required)) {
+                return GpuFormat.RGBA32_FLOAT;
+            }
+            if (VkCaps.supportsFormat(VK10.VK_FORMAT_R16G16B16A16_SFLOAT, required)) {
+                return GpuFormat.RGBA16_FLOAT;
+            }
+        }
+        return preferred;
     }
 
     public RenderPassDescriptor depthRangeDescriptor(GpuTextureView mainDepth, float far) {
@@ -308,12 +341,28 @@ public class OitFramebuffer {
     }
 
     public RenderPassDescriptor coefficientsDescriptor(GpuTextureView mainDepth) {
-        Optional<Vector4fc> zero = Optional.of(new Vector4f(0.0f, 0.0f, 0.0f, 0.0f));
+        return coefficientsDescriptor(mainDepth, Optional.of(ZERO));
+    }
+
+    /**
+     * {@link #coefficientsDescriptor} without its clears, after {@link #clearCoefficients}: Blaze3D's GL backend
+     * clears a pass's colour attachment i > 0 only once its cached framebuffer draws to i (26.2: from that
+     * framebuffer's first draw, which a pass without engine producers never issues; 26.3: from its second pass).
+     */
+    public RenderPassDescriptor glCoefficientsDescriptor(GpuTextureView mainDepth) {
+        return coefficientsDescriptor(mainDepth, Optional.empty());
+    }
+
+    public void clearCoefficients(CommandEncoder encoder) {
+        for (GpuTexture coefficient : coefficients) encoder.clearColorTexture(coefficient, ZERO);
+    }
+
+    private RenderPassDescriptor coefficientsDescriptor(GpuTextureView mainDepth, Optional<Vector4fc> clear) {
         return RenderPassOps.builder(() -> "flywheel:oit/coefficients")
-                            .withColorAttachment(coefficientsView[0], zero)
-                            .withColorAttachment(coefficientsView[1], zero)
-                            .withColorAttachment(coefficientsView[2], zero)
-                            .withColorAttachment(coefficientsView[3], zero)
+                            .withColorAttachment(coefficientsView[0], clear)
+                            .withColorAttachment(coefficientsView[1], clear)
+                            .withColorAttachment(coefficientsView[2], clear)
+                            .withColorAttachment(coefficientsView[3], clear)
                             .withDepthAttachment(mainDepth, OptionalDouble.empty())
                             .withRenderArea(fullArea())
                             .build();
@@ -373,7 +422,7 @@ public class OitFramebuffer {
         if (!VkContext.isVulkanHost() && OitConfig.coefficientArray()) {
             glCoefficientsArrayId = createGlCoefficientsArray(lastWidth, lastHeight);
             for (int i = 0; i < 4; i++) {
-                int viewId = GlStateManager._genTexture();
+                int viewId = GlStateOps._genTexture();
                 GL43C.glTextureView(viewId, GL11C.GL_TEXTURE_2D, glCoefficientsArrayId, GL30C.GL_RGBA16F, 0, 1, i, 1);
                 coefficients[i] = GlLayerTexture.wrap(viewId, "flywheel:oit/coefficients" + i, COEFFICIENTS_FORMAT,
                         lastWidth, lastHeight);
@@ -424,7 +473,7 @@ public class OitFramebuffer {
             }
         }
         if (glCoefficientsArrayId != 0) {
-            GlStateManager._deleteTexture(glCoefficientsArrayId);
+            GlStateOps._deleteTexture(glCoefficientsArrayId);
             glCoefficientsArrayId = 0;
         }
         if (accumulateView != null) {
