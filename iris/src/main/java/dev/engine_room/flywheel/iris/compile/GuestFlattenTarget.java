@@ -3,6 +3,7 @@ package dev.engine_room.flywheel.iris.compile;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import org.lwjgl.opengl.GL11C;
@@ -69,14 +70,14 @@ final class GuestFlattenTarget {
         GL43C.glCopyImageSubData(mainDepth, GL11C.GL_TEXTURE_2D, 0, 0, 0, 0, depth, GL11C.GL_TEXTURE_2D, 0, 0, 0, 0,
                 width, height, 1);
         // Named clears honour the color mask and scissor.
-        GlStateManager._colorMask(ColorTargetState.WRITE_ALL);
-        GlStateManager._disableScissorTest();
+        GlStateOps._colorMask(ColorTargetState.WRITE_ALL);
+        GlStateOps._disableScissorTest();
         GL45C.glClearNamedFramebufferfv(fbo, GL11C.GL_COLOR, 0, ZERO);
         GL45C.glClearNamedFramebufferfv(fbo, GL11C.GL_COLOR, 1, NO_ID);
     }
 
     void bind() {
-        GlStateManager._glBindFramebuffer(GL30C.GL_FRAMEBUFFER, fbo);
+        GlStateOps._glBindFramebuffer(GL30C.GL_FRAMEBUFFER, fbo);
     }
 
     int texture() {
@@ -90,10 +91,10 @@ final class GuestFlattenTarget {
     // GlStateManager variants: its 2D-bind and FBO caches must not keep a deleted (reusable) name.
     void delete() {
         if (width < 0) return;
-        GlStateManager._deleteTexture(texture);
-        GlStateManager._deleteTexture(ids);
-        GlStateManager._deleteTexture(depth);
-        GlStateManager._glDeleteFramebuffers(fbo);
+        GlStateOps._deleteTexture(texture);
+        GlStateOps._deleteTexture(ids);
+        GlStateOps._deleteTexture(depth);
+        GlStateOps._glDeleteFramebuffers(fbo);
         texture = ids = depth = fbo = 0;
         width = height = -1;
     }

@@ -2,7 +2,7 @@ plugins {
     id("multiloader-base")
     id("java-library")
 
-    id("net.fabricmc.fabric-loom") version ("1.19.6")
+    id("net.fabricmc.fabric-loom") version ("1.20.2")
 }
 
 base {
@@ -40,7 +40,7 @@ dependencies {
     minecraft("com.mojang:minecraft:${minecraftVersion}")
 
     compileOnly("net.caffeinemc:sodium-fabric:${sodiumVersion}")
-    compileOnly("maven.modrinth:iris:${irisVersion}-fabric")
+    compileOnly(irisDependency("fabric"))
     compileOnly("maven.modrinth:voxy:${voxyCompileVersion}")
     compileOnly("maven.modrinth:distanthorizons:${distantHorizonsVersion}") { isTransitive = false }
     compileOnly("io.github.douira:glsl-transformer:${glslTransformerVersion}")
@@ -84,15 +84,15 @@ tasks {
 val neoforgeMain = sourceSets.create("neoforge") {
     java.setSrcDirs(sourceSets.main.get().java.srcDirs)
     resources.setSrcDirs(sourceSets.main.get().resources.srcDirs)
-    java.excludeShadowedSharedSources(sharedModuleFile("src/main/java"), file("src/main/java"))
-    resources.excludeShadowedSharedSources(sharedModuleFile("src/main/resources"), file("src/main/resources"))
+    java.excludeShadowedSources(sourceLayers("main", "java"))
+    resources.excludeShadowedSources(sourceLayers("main", "resources"))
     compileClasspath += sourceSets.main.get().compileClasspath.filter {
         !it.name.startsWith("iris-") && !it.name.startsWith("sodium-fabric-")
     }
 }
 val sodiumNeoforgeImplementation = neoforgeSodiumImplementation()
 dependencies {
-    add(neoforgeMain.compileOnlyConfigurationName, "maven.modrinth:iris:${irisVersion}-neoforge")
+    add(neoforgeMain.compileOnlyConfigurationName, irisDependency("neoforge"))
     add(neoforgeMain.compileOnlyConfigurationName, "net.caffeinemc:sodium-neoforge-api:${sodiumVersion}")
     add(neoforgeMain.compileOnlyConfigurationName, sodiumNeoforgeImplementation)
 }
@@ -104,8 +104,8 @@ fun configureNeoForgeAccess(sourceSet: SourceSet) {
             platform.set("neoforge")
             accessWideners.setFrom(emptyList<File>())
             accessTransformers.from(
-                rootProject.file("neoforge/versions/$minecraftVersion/src/main/resources/META-INF/accesstransformer.cfg"),
-                rootProject.file("neoforge/versions/$minecraftVersion/src/main/resources/META-INF/crankshaft-access.cfg")
+                versionedRootFile("neoforge", "src/main/resources/META-INF/accesstransformer.cfg"),
+                versionedRootFile("neoforge", "src/main/resources/META-INF/crankshaft-access.cfg")
             )
         }
     }
@@ -118,63 +118,10 @@ val neoforgeJar = tasks.register<Jar>("neoforgeJar") {
     from(rootProject.file("LICENSE")) { into("META-INF") }
     from(sharedModuleFile("THIRD_PARTY_NOTICES")) { into("META-INF") }
 }
-val neoforgeAccessSources = mutableListOf(neoforgeMain)
 configurations.create("neoforgeRuntimeElements") {
     isCanBeConsumed = true
     isCanBeResolved = false
     outgoing.artifact(neoforgeJar)
 }
 
-if (minecraftVersion == "26.3") {
-    val experimental = sourceSets.create("experimental") {
-        // Compile the two Iris APIs separately; select their mixins before linking.
-        compileClasspath += sourceSets.main.get().output
-        compileClasspath += sourceSets.main.get().compileClasspath.filter { !it.name.startsWith("iris-") }
-    }
-    val suppliedReference = providers.gradleProperty("iris.experimental.jar")
-    val compilerReference = configurations.create("experimentalIrisCompilerReference") {
-        isCanBeConsumed = false
-        isCanBeResolved = true
-        isTransitive = false
-    }
-    dependencies {
-        add(
-            compilerReference.name, if (suppliedReference.isPresent) {
-                files(suppliedReference.map { rootProject.file(it) })
-            } else {
-                "dev.engine_room:iris-fabric-reference:${property("iris_experimental_version")}"
-            }
-        )
-    }
-    experimental.compileClasspath += compilerReference
-    val neoforgeExperimental = sourceSets.create("neoforgeExperimental") {
-        java.setSrcDirs(experimental.java.srcDirs)
-        resources.setSrcDirs(experimental.resources.srcDirs)
-        java.excludeShadowedSharedSources(sharedModuleFile("src/experimental/java"), file("src/experimental/java"))
-        resources.excludeShadowedSharedSources(
-            sharedModuleFile("src/experimental/resources"),
-            file("src/experimental/resources")
-        )
-        compileClasspath += neoforgeMain.output
-        // NeoForge omits bindings; lower against their Fabric declarations.
-        compileClasspath += sourceSets.main.get().output.classesDirs
-        compileClasspath += neoforgeMain.compileClasspath.filter { !it.name.startsWith("iris-") }
-    }
-    neoforgeExperimental.compileClasspath += compilerReference
-    configureNeoForgeAccess(neoforgeExperimental)
-    neoforgeJar.configure { from(neoforgeExperimental.output) }
-    neoforgeAccessSources.add(neoforgeExperimental)
-    val referenceRuntime = configurations.create("experimentalIrisReference") {
-        isCanBeConsumed = true
-        isCanBeResolved = false
-    }
-    artifacts.add(referenceRuntime.name, compilerReference.singleFile)
-    tasks.named<Jar>("jar") {
-        from(experimental.output)
-    }
-    tasks.withType<Jar>().matching { it.name == "sourcesJar" }.configureEach {
-        from(experimental.allSource)
-    }
-}
-
-tenon.accessorMixins(neoforgeJar, *neoforgeAccessSources.toTypedArray())
+tenon.accessorMixins(neoforgeJar, neoforgeMain)

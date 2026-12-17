@@ -2,11 +2,10 @@ package dev.engine_room.flywheel.iris.compile.patches;
 
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.vk.VkContext;
-import dev.engine_room.flywheel.iris.IrisRuntime;
 import dev.engine_room.flywheel.iris.compile.ContractProgram;
 import dev.engine_room.flywheel.iris.compile.LightDemandSources;
 import org.jspecify.annotations.Nullable;
-import dev.engine_room.flywheel.iris.engine.DeferredOitPool;
+import dev.engine_room.flywheel.iris.engine.DeferredPoolSpec;
 import net.irisshaders.iris.shaderpack.include.AbsolutePackPath;
 import net.irisshaders.iris.shaderpack.programs.ProgramSet;
 import net.irisshaders.iris.shaderpack.programs.ProgramSource;
@@ -36,9 +35,17 @@ public enum DeferredOitProfile {
         capturesTerrain = adapter.capturesTerrain();
     }
 
+    /**
+     * Whether the pack draws its G-buffer into the lower-left quadrant at half resolution, its depth unchanged.
+     */
+    public boolean packed() {
+        return this == SEUS || this == SEUS_HRR3 || this == SEUS_GFME;
+    }
+
     public static boolean enabled() {
-        if (IrisRuntime.EXPERIMENTAL && VkContext.isVulkanHost())
-            return true;
+        #if MC >= 26.3
+        if (VkContext.isVulkanHost()) return true;
+        #endif
         var caps = GlCompat.CAPABILITIES;
         return caps != null
                 && caps.glDispatchCompute != 0 && caps.glDrawElementsIndirect != 0
@@ -133,12 +140,11 @@ public enum DeferredOitProfile {
         return DeferredLightDemand.enable(source);
     }
 
-
     public void rejected(ProgramSet programs) {
         adapter.rejected(programs);
     }
 
-    public DeferredOitPool.Spec pool() {
+    public DeferredPoolSpec pool() {
         return adapter.pool();
     }
 

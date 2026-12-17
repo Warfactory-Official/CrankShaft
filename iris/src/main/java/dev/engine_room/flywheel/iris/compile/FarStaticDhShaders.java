@@ -32,7 +32,18 @@ import java.util.Set;
  * Replaces only DH's mesh decoder and texture-less colour input; the pack retains its terrain stages.
  */
 public final class FarStaticDhShaders {
-    private static final Set<String> ATTRIBUTES = Set.of("vPosition", "iris_color", "irisExtra");
+    // irisOffsetData, irisUvNormal: Iris 1.12.
+    private static final Set<String> ATTRIBUTES = Set.of("vPosition", "iris_color", "irisExtra", "irisOffsetData",
+            "irisUvNormal");
+    #if MC >= 26.3
+    // 26.3: Iris 1.12 assigns storage bindings; captured meshes carry their own normal and no DH model quads.
+    private static final int BINDING = -1;
+    private static final String INIT = "irisOffsetData = uvec4(0u); irisUvNormal = uvec4(0u); iris_ModelUv = vec2(0.0);"
+            + " iris_UsesModelUv = 0u;";
+    #else
+    private static final int BINDING = 0;
+    private static final String INIT = "";
+    #endif
     private static final Map<String, Integer> MATERIAL_SAMPLERS = Map.of("gtexture", 0, "blockModelAtlas", 0,
             "normals", 1, "specular", 2);
 
@@ -102,7 +113,7 @@ public final class FarStaticDhShaders {
                 }
             }
             var library = new Compilation();
-            FarStaticDraw.vertex(library, false, 0, 1, 2);
+            FarStaticDraw.vertex(library, false, BINDING, BINDING < 0 ? -1 : 1, BINDING < 0 ? -1 : 2);
             library.appendComponent(new RawSource("captured DH decoder", """
                     uniform uint _flw_staticFlags;
                     void _flw_staticDhInit() {
@@ -116,14 +127,15 @@ public final class FarStaticDhShaders {
                         dhMaterialId = int((_flw_staticMaterial >> 16u) & 15u);
                         iris_vBlockPos = _flw_staticWorld;
                         iris_TexId = uvec2(0u);
+                        %s
                     }
-                    """));
+                    """.formatted(INIT)));
             inject(vertex, tree, ASTInjectionPoint.BEFORE_FUNCTIONS, library);
         });
         String patchedVertex = vertex.transform(GuestShaders.shiftBufferBindings(vertexSource));
         if (colors.isEmpty())
             throw new IllegalStateException("DH terrain has no colour varying derived from _vert_color");
-        boolean[] maps = {false};
+        boolean[] maps = {false, false};
         var fragment = GuestShaders.versionedTransformer();
         fragment.setTransformation((tree, root) -> {
             GuestShaders.requireFarVersion(tree);
@@ -143,6 +155,11 @@ public final class FarStaticDhShaders {
                 if (!samplers.contains(name) || !reachable.contains(reference.getAncestor(FunctionDefinition.class))
                         || !GlslScopes.global(reference)) continue;
                 int channel = MATERIAL_SAMPLERS.get(name);
+                String sampler = FarMaterialTextures.sampler(root, reference, channel);
+                if (sampler == null) {
+                    maps[1] = true;
+                    continue;
+                }
                 var call = reference.getAncestor(FunctionCallExpression.class);
                 if (call != null && call.getFunctionName() != null
                         && Set.of("texture", "textureLod", "textureGrad", "textureOffset", "textureLodOffset",
@@ -158,8 +175,7 @@ public final class FarStaticDhShaders {
                             .replaceByAndDelete(fragment.parseExpression(root, "dFdy(_flw_staticUv)"));
                     }
                 }
-                reference.replaceByAndDelete(
-                        fragment.parseExpression(root, "_flw_farMaterialSampler(" + channel + "u)"));
+                reference.replaceByAndDelete(fragment.parseExpression(root, sampler));
                 maps[0] = true;
                 albedoSample |= channel == 0;
             }
@@ -195,11 +211,7 @@ public final class FarStaticDhShaders {
             }
             if (colorInputs == 0)
                 throw new IllegalStateException("DH fragment does not consume its vertex colour varying");
-            if (maps[0]) {
-                GuestShaders.preamble(fragment, tree,
-                        compilation -> compilation.requireExtension("GL_ARB_bindless_texture"));
-                library.appendComponent(new RawSource("captured DH material maps", FarMaterialTextures.SHADER));
-            }
+            if (maps[0]) FarMaterialTextures.declare(fragment, tree, library);
             root.rename("main", "_flw_staticNativeMain");
             inject(fragment, tree, ASTInjectionPoint.BEFORE_DECLARATIONS, library);
             var entry = new Compilation();
@@ -210,12 +222,12 @@ public final class FarStaticDhShaders {
         String patchedFragment = fragment.transform(
                 GuestShaders.shiftBufferBindings(FarDhShaders.fragment(fragmentSource)));
         if (Compilation.DUMP_SHADER_SOURCE) {
-            GuestPipelines.dump("flywheel:iris/dh_static_input",
+            GuestShaders.dump("flywheel:iris/dh_static_input",
                     new GuestShaders.Stages(vertexSource, null, null, null, fragmentSource));
-            GuestPipelines.dump("flywheel:iris/dh_static",
+            GuestShaders.dump("flywheel:iris/dh_static",
                     new GuestShaders.Stages(patchedVertex, null, null, null, patchedFragment));
         }
-        return new Stages(patchedVertex, patchedFragment, maps[0]);
+        return new Stages(patchedVertex, patchedFragment, maps[0], maps[1]);
     }
 
     private static boolean references(ASTNode node, Set<String> names) {
@@ -249,6 +261,9 @@ public final class FarStaticDhShaders {
         library.detachAndDelete();
     }
 
-    public record Stages(String vertex, String fragment, boolean materialMaps) {
+    /**
+     * {@code unredirected}: a material sample the device cannot take from the retained material's maps.
+     */
+    public record Stages(String vertex, String fragment, boolean materialMaps, boolean unredirected) {
     }
 }

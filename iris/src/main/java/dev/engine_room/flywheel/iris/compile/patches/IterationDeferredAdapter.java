@@ -2,7 +2,7 @@ package dev.engine_room.flywheel.iris.compile.patches;
 
 import dev.engine_room.flywheel.iris.compile.ContractProgram;
 import dev.engine_room.flywheel.iris.compile.GuestShaders;
-import dev.engine_room.flywheel.iris.engine.DeferredOitPool;
+import dev.engine_room.flywheel.iris.engine.DeferredPoolSpec;
 import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
 import io.github.douira.glsl_transformer.ast.node.Version;
 import io.github.douira.glsl_transformer.ast.node.declaration.DeclarationMember;
@@ -27,7 +27,7 @@ import java.util.stream.Collectors;
 import static dev.engine_room.flywheel.iris.compile.patches.ShaderDeclarations.uniform;
 
 final class IterationDeferredAdapter implements DeferredOitAdapter {
-    private static final DeferredOitPool.Spec POOL = new DeferredOitPool.Spec(2, 3, 7, 16, 1 << 16, 1 << 18, 16);
+    private static final DeferredPoolSpec POOL = new DeferredPoolSpec(2, 3, 7, 16, 1 << 16, 1 << 18, 16);
 
     private static String captureMaterial(String source) {
         var parser = GuestShaders.versionedTransformer();
@@ -320,7 +320,7 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
     }
 
     @Override
-    public DeferredOitPool.Spec pool() {
+    public DeferredPoolSpec pool() {
         return POOL;
     }
 }

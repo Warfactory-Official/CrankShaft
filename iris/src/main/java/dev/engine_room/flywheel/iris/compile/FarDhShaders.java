@@ -4,6 +4,7 @@ import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
+import io.github.douira.glsl_transformer.ast.node.declaration.DeclarationMember;
 import io.github.douira.glsl_transformer.ast.node.declaration.TypeAndInitDeclaration;
 import io.github.douira.glsl_transformer.ast.node.expression.ReferenceExpression;
 import io.github.douira.glsl_transformer.ast.node.expression.binary.BinaryExpression;
@@ -13,16 +14,22 @@ import io.github.douira.glsl_transformer.ast.node.expression.binary.LessThanExpr
 import io.github.douira.glsl_transformer.ast.node.expression.binary.LessThanEqualExpression;
 import io.github.douira.glsl_transformer.ast.node.expression.binary.MultiplicationAssignmentExpression;
 import io.github.douira.glsl_transformer.ast.node.expression.unary.FunctionCallExpression;
+import io.github.douira.glsl_transformer.ast.node.expression.unary.GroupingExpression;
 import io.github.douira.glsl_transformer.ast.node.expression.unary.MemberAccessExpression;
 import io.github.douira.glsl_transformer.ast.node.external_declaration.DeclarationExternalDeclaration;
 import io.github.douira.glsl_transformer.ast.node.statement.selection.SelectionStatement;
 import io.github.douira.glsl_transformer.ast.node.statement.terminal.DiscardStatement;
+import io.github.douira.glsl_transformer.ast.node.type.initializer.ExpressionInitializer;
+import io.github.douira.glsl_transformer.ast.query.Root;
 import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
 import io.github.douira.glsl_transformer.ast.transform.JobParameters;
 import io.github.douira.glsl_transformer.ast.transform.SingleASTTransformer;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Supplies DH's decoded vertex inputs from one retained surface pixel; the pack keeps both shader stages.
@@ -30,13 +37,28 @@ import java.util.Set;
 public final class FarDhShaders {
     private static final SingleASTTransformer<JobParameters> TRANSFORMER = GuestShaders.versionedTransformer();
     private static final SingleASTTransformer<JobParameters> FRAGMENT = GuestShaders.versionedTransformer();
-    private static final Set<String> ATTRIBUTES = Set.of("vPosition", "iris_color", "irisExtra");
+    private static final Set<String> VANILLA_DEPTH = Set.of("depthtex0", "depthtex1");
+    // irisOffsetData, irisUvNormal: Iris 1.12.
+    private static final Set<String> ATTRIBUTES = Set.of("vPosition", "iris_color", "irisExtra", "irisOffsetData",
+            "irisUvNormal");
+    #if MC >= 26.3
+    // 26.3: Iris 1.12 binds the pixel list as an engine storage block on either backend. Retained surfaces carry their
+    // own normal and no DH model quads: no normal decode, no texel discard.
+    private static final String PIXELS = "layout(std430) readonly buffer _FlwFarPixels { uint _flw_farPixels[]; };";
+    private static final String PIXEL = "_flw_farPixels[gl_InstanceID]";
+    private static final String INIT = "irisOffsetData = uvec4(0u); irisUvNormal = uvec4(0u); iris_ModelUv = vec2(0.0);"
+            + " iris_UsesModelUv = 0u;";
+    #else
+    private static final String PIXELS = "uniform usamplerBuffer _flw_farPixels;";
+    private static final String PIXEL = "texelFetch(_flw_farPixels, gl_InstanceID).r";
+    private static final String INIT = "";
+    #endif
     private static final String INPUTS = """
             uniform sampler2D _flw_farColor;
             uniform sampler2D _flw_farNormal;
             uniform sampler2D _flw_farLight;
             uniform sampler2D _flw_farDepth;
-            uniform usamplerBuffer _flw_farPixels;
+            %s
             uniform usampler2D _flw_farMaterial;
             uniform mat4 _flw_farInverseProjection;
             uniform mat4 _flw_farViewToWorld;
@@ -46,8 +68,8 @@ public final class FarDhShaders {
                     mat4 inverseProjection, mat4 viewToWorld);
             void _flw_farInit() {
                 ivec2 size = textureSize(_flw_farDepth, 0);
-                uint pixel = texelFetch(_flw_farPixels, gl_InstanceID).r;
-                ivec2 at = ivec2(int(pixel) % size.x, int(pixel) / size.x);
+                uint pixel = %s;
+                ivec2 at = ivec2(int(pixel) %% size.x, int(pixel) / size.x);
                 vec2 uv = (vec2(at) + 0.5) / vec2(size);
                 float depth = texelFetch(_flw_farDepth, at, 0).r;
                 vec4 view = _flw_farInverseProjection * vec4(uv * 2.0 - 1.0,
@@ -68,8 +90,9 @@ public final class FarDhShaders {
                 dhMaterialId = int((material.w >> 25u) & 15u);
                 iris_vBlockPos = world;
                 iris_TexId = uvec2(0u);
+                %s
             }
-            """;
+            """.formatted(PIXELS, PIXEL, INIT);
     private static final String QUAD_POSITION = """
             const vec2 _flw_farCorners[4] = vec2[4](
                     vec2(-0.5, -0.5), vec2(0.5, -0.5), vec2(0.5, 0.5),
@@ -93,6 +116,12 @@ public final class FarDhShaders {
                     typed.getType().setTypeQualifier(null);
                 }
             }
+            #if MC >= 26.3
+            // 26.3: the pixel list is a storage block; Iris 1.12 resolves DH's near clip only afterwards, and retained
+            // surfaces draw unclipped.
+            GuestShaders.requireFarVersion(tree);
+            root.rename("clipDistance", "_flw_farClipDistance");
+            #endif
             for (var call : root.nodeIndex.getStream(FunctionCallExpression.class).toList()) {
                 if (call.getFunctionName() != null && call.getFunctionName().getName().equals("_vert_init")) {
                     call.replaceByAndDelete(TRANSFORMER.parseExpression(root, "_flw_farInit()"));
@@ -106,33 +135,56 @@ public final class FarDhShaders {
                     "if (_flw_farMainRadius > 0.0 && length(_flw_farCenter.xz) > _flw_farMainRadius) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);");
         });
         FRAGMENT.setTransformation((tree, root) -> {
+            #if MC >= 26.3
+            GuestShaders.requireFarVersion(tree);
+            root.rename("clipDistance", "_flw_farClipDistance");
+            #endif
             var farReferences = root.nodeIndex.getStream(ReferenceExpression.class)
                                               .filter(reference -> reference.getIdentifier().getName().equals("far")
                                                       && GlslScopes.global(reference))
                                               .toList();
+            // The pack's LoD handoff, which the main pass lifts: a cut at a distance from far, and a cut where main depth
+            // holds vanilla geometry; inside vanilla's radius the retained surface stands for that geometry and tests
+            // main depth itself. A variable initialised from either (BSL's minDist, fullDepth) carries the same cut.
+            var handoffReferences = derived(root, farReferences);
+            var vanillaReferences = derived(root, root.nodeIndex.getStream(ReferenceExpression.class)
+                                                                 .filter(reference -> VANILLA_DEPTH.contains(
+                                                                         reference.getIdentifier().getName())
+                                                                         && GlslScopes.global(reference))
+                                                                 .toList());
             var comparisons = List.<Class<? extends BinaryExpression>>of(LessThanExpression.class,
                                           LessThanEqualExpression.class, GreaterThanExpression.class, GreaterThanEqualExpression.class)
                                   .stream().flatMap(type -> root.nodeIndex.getStream(type)).toList();
+            Set<SelectionStatement> cuts = Collections.newSetFromMap(new IdentityHashMap<>());
             for (var discard : root.nodeIndex.getStream(DiscardStatement.class).toList()) {
                 var selection = discard.getAncestor(SelectionStatement.class);
                 if (selection == null || !(discard == selection.getIfTrue()
                         || discard.hasAncestor(selection.getIfTrue()))) continue;
                 var condition = selection.getCondition();
-                boolean handoff = comparisons.stream().anyMatch(comparison -> {
+                boolean handoff = vanillaReferences.stream().anyMatch(
+                        reference -> reference == condition || reference.hasAncestor(condition))
+                        || comparisons.stream().anyMatch(comparison -> {
                     if (!(comparison == condition || comparison.hasAncestor(condition))) return false;
                     var threshold = comparison instanceof LessThanExpression || comparison instanceof LessThanEqualExpression
                             ? comparison.getRight() : comparison.getLeft();
-                    return farReferences.stream().anyMatch(
+                    return handoffReferences.stream().anyMatch(
                             reference -> reference == threshold || reference.hasAncestor(threshold));
                 });
-                if (handoff) discard.replaceByAndDelete(FRAGMENT.parseStatement(root,
-                        "{ if (_flw_farMainRadius <= 0.0) discard; }"));
+                if (handoff) cuts.add(selection);
+            }
+            // A lifted cut skips its whole branch: Bliss returns after its discard.
+            for (var cut : cuts) {
+                var condition = cut.getCondition();
+                var lifted = (BinaryExpression) FRAGMENT.parseExpression(root,
+                        "_flw_farMainRadius <= 0.0 && (_flw_farCut)");
+                condition.replaceBy(lifted);
+                ((GroupingExpression) lifted.getRight()).getOperand().replaceByAndDelete(condition);
             }
             for (var call : root.nodeIndex.getStream(FunctionCallExpression.class).toList()) {
                 if (call.getFunctionName() == null || !call.getFunctionName().getName().equals("smoothstep")
                         || call.getParameters().size() != 3) continue;
                 boolean nearHandoff = call.getParameters().subList(0, 2).stream().allMatch(parameter ->
-                        farReferences.stream().anyMatch(
+                        handoffReferences.stream().anyMatch(
                                 reference -> reference == parameter || reference.hasAncestor(parameter)));
                 var multiply = call.getAncestor(MultiplicationAssignmentExpression.class);
                 if (!nearHandoff || multiply == null
@@ -154,7 +206,35 @@ public final class FarDhShaders {
         });
     }
 
+    #if MC >= 26.3
+    /**
+     * 26.3: Iris 1.12's {@code dhProjection} pair is a frame uniform; the variant takes it per draw under these names.
+     */
+    public static final String DH_PROJECTION = "_flw_farDhProjection";
+    public static final String DH_PROJECTION_INVERSE = "_flw_farDhProjectionInverse";
+    private static final SingleASTTransformer<JobParameters> PROJECTION = GuestShaders.versionedTransformer();
+
+    static {
+        PROJECTION.setTransformation((tree, root) -> {
+            root.rename("dhProjection", DH_PROJECTION);
+            root.rename("dhProjectionInverse", DH_PROJECTION_INVERSE);
+        });
+    }
+    #endif
+
     private FarDhShaders() {
+    }
+
+    // {@code sources} and every reference to a variable initialised from one of them.
+    private static List<ReferenceExpression> derived(Root root, List<ReferenceExpression> sources) {
+        var names = root.nodeIndex.getStream(DeclarationMember.class)
+                                  .filter(member -> member.getInitializer() instanceof ExpressionInitializer initializer
+                                          && sources.stream().anyMatch(reference -> reference.hasAncestor(initializer)))
+                                  .map(member -> member.getName().getName()).collect(Collectors.toSet());
+        return root.nodeIndex.getStream(ReferenceExpression.class)
+                             .filter(reference -> sources.contains(reference)
+                                     || names.contains(reference.getIdentifier().getName()))
+                             .toList();
     }
 
     private static void injectLibrary(SingleASTTransformer<JobParameters> parser, TranslationUnit target,
@@ -173,4 +253,13 @@ public final class FarDhShaders {
     public static String fragment(String patchedFragment) {
         return FRAGMENT.transform(patchedFragment);
     }
+    #if MC >= 26.3
+
+    /**
+     * A stage after Iris's DH uniform patch, with {@link #DH_PROJECTION} and {@link #DH_PROJECTION_INVERSE}.
+     */
+    public static String drawProjection(String stage) {
+        return PROJECTION.transform(stage);
+    }
+    #endif
 }

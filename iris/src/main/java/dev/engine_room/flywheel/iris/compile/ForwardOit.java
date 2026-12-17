@@ -70,8 +70,7 @@ public final class ForwardOit {
     }
 
     public boolean packed() {
-        return profile == DeferredOitProfile.SEUS || profile == DeferredOitProfile.SEUS_HRR3
-                || profile == DeferredOitProfile.SEUS_GFME;
+        return profile.packed();
     }
 
     /**

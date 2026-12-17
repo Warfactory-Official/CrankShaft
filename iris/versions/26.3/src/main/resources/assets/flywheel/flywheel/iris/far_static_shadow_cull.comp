@@ -1,0 +1,65 @@
+#include "flywheel:iris/shadow_frustum.glsl"
+
+layout(local_size_x = 128) in;
+
+struct _FlwStaticShadowTemplate { uvec4 draw; vec3 lo; uint flags; vec3 hi; uint textureSlot; };
+struct _FlwStaticShadowCommand { uint count; uint instanceCount; uint firstIndex; uint baseVertex; uint baseInstance; };
+
+// origin: the render origin; counts: input references, template groups.
+layout(std140) uniform _FlwStaticShadowCull {
+    ivec4 _flw_staticShadowOrigin;
+    uvec4 _flw_staticShadowCounts;
+};
+
+layout(std430) readonly buffer _FlwStaticShadowTemplates { _FlwStaticShadowTemplate _flw_staticShadowTemplates[]; };
+// Per group: template id, first reference, reference count.
+layout(std430) readonly buffer _FlwStaticShadowGroups { uvec4 _flw_staticShadowGroups[]; };
+layout(std430) buffer _FlwStaticShadowCommands { _FlwStaticShadowCommand _flw_staticShadowCommands[]; };
+
+struct _FlwStaticShadowInstance { ivec4 anchor; uvec4 appearance; };
+
+// Per reference: instance slot, group.
+layout(std430) readonly buffer _FlwStaticShadowInputs { uvec2 _flw_staticShadowInputs[]; };
+layout(std430) readonly buffer _FlwStaticInstances { _FlwStaticShadowInstance _flw_staticShadowInstances[]; };
+layout(std430) writeonly buffer _FlwStaticMapping { uvec2 _flw_staticShadowMapping[]; };
+
+shared uint _flw_localCounts[128];
+shared uint _flw_globalOffsets[128];
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint workgroupBase = gl_WorkGroupID.x * gl_WorkGroupSize.x;
+    _flw_localCounts[lane] = 0u;
+    barrier();
+
+    bool valid = index < _flw_staticShadowCounts.x;
+    bool visible = false;
+    uvec2 reference = uvec2(0u);
+    uint firstLane = 0u;
+    uint groupOffset = 0u;
+    uint localRank = 0u;
+    if (valid) {
+        reference = _flw_staticShadowInputs[index];
+        groupOffset = _flw_staticShadowGroups[reference.y].y;
+        // References are contiguous per template, so its segment starts here or at this group's first lane.
+        firstLane = max(groupOffset, workgroupBase) - workgroupBase;
+        _FlwStaticShadowInstance instance = _flw_staticShadowInstances[reference.x];
+        _FlwStaticShadowTemplate geometry = _flw_staticShadowTemplates[instance.anchor.w];
+        vec3 extent = (geometry.hi - geometry.lo) * 0.5;
+        vec3 center = vec3(instance.anchor.xyz - _flw_staticShadowOrigin.xyz) + (geometry.hi + geometry.lo) * 0.5;
+        visible = _flw_shadowVisible(center + _flw_shadowOriginOffset, length(extent));
+        if (visible) localRank = atomicAdd(_flw_localCounts[firstLane], 1u);
+    }
+    barrier();
+
+    if (valid && lane == firstLane && _flw_localCounts[firstLane] != 0u) {
+        _flw_globalOffsets[firstLane] = atomicAdd(_flw_staticShadowCommands[reference.y].instanceCount,
+                _flw_localCounts[firstLane]);
+    }
+    barrier();
+
+    // The high bit: no section clip.
+    if (visible) _flw_staticShadowMapping[groupOffset + _flw_globalOffsets[firstLane] + localRank]
+            = uvec2(reference.x, 0x80000000u);
+}

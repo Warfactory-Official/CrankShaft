@@ -2,7 +2,6 @@ package dev.engine_room.flywheel.iris.compile.patches;
 
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.vk.VkContext;
-import dev.engine_room.flywheel.iris.IrisRuntime;
 import dev.engine_room.flywheel.iris.compile.GuestShaders;
 import io.github.douira.glsl_transformer.ast.node.statement.Statement;
 import io.github.douira.glsl_transformer.ast.node.statement.selection.SelectionStatement;
@@ -21,8 +20,8 @@ public final class OrderedBillboardCapture {
     }
 
     public static boolean enabled() {
-        return !IrisRuntime.EXPERIMENTAL && !VkContext.isVulkanHost() && GlCompat.SUPPORTS_FRAGMENT_INTERLOCK
-                && Boolean.parseBoolean(System.getProperty("crankshaft.iris.orderedBillboardLayers", "true"));
+        return #if MC >= 26.3 false #else !VkContext.isVulkanHost() && GlCompat.SUPPORTS_FRAGMENT_INTERLOCK
+                && Boolean.parseBoolean(System.getProperty("crankshaft.iris.orderedBillboardLayers", "true")) #endif;
     }
 
     public static String apply(String source) {

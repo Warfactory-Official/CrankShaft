@@ -1,0 +1,23 @@
+layout(local_size_x = 64) in;
+
+struct _FlwStaticShadowTemplate { uvec4 draw; vec3 lo; uint flags; vec3 hi; uint textureSlot; };
+struct _FlwStaticShadowCommand { uint count; uint instanceCount; uint firstIndex; uint baseVertex; uint baseInstance; };
+
+// origin: the render origin; counts: input references, template groups.
+layout(std140) uniform _FlwStaticShadowCull {
+    ivec4 _flw_staticShadowOrigin;
+    uvec4 _flw_staticShadowCounts;
+};
+
+layout(std430) readonly buffer _FlwStaticShadowTemplates { _FlwStaticShadowTemplate _flw_staticShadowTemplates[]; };
+// Per group: template id, first reference, reference count.
+layout(std430) readonly buffer _FlwStaticShadowGroups { uvec4 _flw_staticShadowGroups[]; };
+layout(std430) buffer _FlwStaticShadowCommands { _FlwStaticShadowCommand _flw_staticShadowCommands[]; };
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= _flw_staticShadowCounts.y) return;
+    uvec4 group = _flw_staticShadowGroups[index];
+    uvec4 geometry = _flw_staticShadowTemplates[group.x].draw;
+    _flw_staticShadowCommands[index] = _FlwStaticShadowCommand(geometry.y, 0u, geometry.x, geometry.z, group.y);
+}

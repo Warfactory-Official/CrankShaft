@@ -23,9 +23,9 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * Experimental Iris's table variant of a guest program ({@link ProgramKey#withBindless}): pack albedo samplers read the
+ * Iris 1.12's table variant of a guest program ({@link ProgramKey#withBindless}): pack albedo samplers read the
  * texture table at the draw command's slot (Vulkan: flywheel's descriptor table, declared after Iris's patch by
- * {@code ExperimentalBindless.declareTable}; GL: the handle table), and Iris's albedo-derived uniforms become flat
+ * {@code GuestBindless.declareTable}; GL: the handle table), and Iris's albedo-derived uniforms become flat
  * varyings fed from {@link GuestTextureInfo}. Fragment slot: Vulkan descriptor index, GL handle ({@code sampler2D}
  * varyings fail Iris's layout transform).
  */

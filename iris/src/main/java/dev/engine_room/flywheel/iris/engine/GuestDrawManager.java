@@ -9,7 +9,9 @@ import dev.engine_room.flywheel.backend.engine.SubmissionOrder;
 import dev.engine_room.flywheel.backend.engine.embed.EnvironmentStorage;
 import dev.engine_room.flywheel.backend.engine.embed.TaggedEnvironment;
 import dev.engine_room.flywheel.iris.compile.PackRole;
+#if MC < 26.3
 import dev.engine_room.flywheel.iris.compile.GuestPipelines;
+#endif
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.minecraft.core.Vec3i;
 import net.minecraft.world.phys.Vec3;
@@ -61,7 +63,10 @@ interface GuestDrawManager {
                 || OitTransparency.orderIndependent(material) || kind == TaggedEnvironment.KIND_ENTITY_TRANSLUCENT
                 || kind == TaggedEnvironment.KIND_ENTITY_BLENDED
                 || kind == TaggedEnvironment.KIND_ENTITY_PARTICLES_TRANSLUCENT
-                || material.transparency() == Transparency.GLINT && GuestPipelines.nativeGlint();
+                #if MC < 26.3
+                || material.transparency() == Transparency.GLINT && GuestPipelines.nativeGlint()
+                #endif
+                ;
     }
 
     static boolean drawnInAdditivePass(Material material, int drawTag) {

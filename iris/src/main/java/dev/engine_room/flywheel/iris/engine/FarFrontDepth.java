@@ -1,6 +1,6 @@
 package dev.engine_room.flywheel.iris.engine;
 
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import dev.engine_room.flywheel.iris.compile.NativeDepth;
 import net.irisshaders.iris.targets.RenderTargets;
 import org.lwjgl.opengl.GL11C;
@@ -40,7 +40,7 @@ public final class FarFrontDepth {
         int width = targets.getCurrentWidth();
         int height = targets.getCurrentHeight();
         if (state.width != width || state.height != height) {
-            GlStateManager._deleteTexture(state.texture);
+            GlStateOps._deleteTexture(state.texture);
             state.texture = create(width, height);
             state.width = width;
             state.height = height;
@@ -66,7 +66,7 @@ public final class FarFrontDepth {
      */
     public static void close(RenderTargets targets) {
         var state = STATES.remove(targets);
-        if (state != null) GlStateManager._deleteTexture(state.texture);
+        if (state != null) GlStateOps._deleteTexture(state.texture);
     }
 
     private static int create(int width, int height) {

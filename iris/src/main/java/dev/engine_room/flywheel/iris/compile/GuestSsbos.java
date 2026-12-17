@@ -1,5 +1,6 @@
 package dev.engine_room.flywheel.iris.compile;
 
+#if MC < 26.3
 import dev.engine_room.flywheel.iris.mixin.IrisRenderingPipelineAccessor;
 import dev.engine_room.flywheel.iris.mixin.ShaderStorageBufferHolderAccessor;
 import net.irisshaders.iris.gl.buffer.ShaderStorageBuffer;
@@ -7,6 +8,7 @@ import net.irisshaders.iris.gl.buffer.ShaderStorageBufferHolder;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL43C;
+#endif
 
 /**
  * Iris binds a pack's storage buffers once per pipeline; engine SSBO binds clobber them.
@@ -21,6 +23,7 @@ public final class GuestSsbos {
 
     private GuestSsbos() {
     }
+    #if MC < 26.3
 
     /**
      * The pack's buffers at their shifted guest bindings; relative buffers are reallocated on resize.
@@ -58,4 +61,5 @@ public final class GuestSsbos {
             holder.setupBuffers();
         }
     }
+    #endif
 }

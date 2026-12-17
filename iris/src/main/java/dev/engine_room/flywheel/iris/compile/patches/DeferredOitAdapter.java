@@ -1,7 +1,7 @@
 package dev.engine_room.flywheel.iris.compile.patches;
 
 import dev.engine_room.flywheel.iris.compile.ContractProgram;
-import dev.engine_room.flywheel.iris.engine.DeferredOitPool;
+import dev.engine_room.flywheel.iris.engine.DeferredPoolSpec;
 import net.irisshaders.iris.shaderpack.include.AbsolutePackPath;
 import net.irisshaders.iris.shaderpack.programs.ProgramSet;
 import net.irisshaders.iris.shaderpack.programs.ProgramSource;
@@ -31,5 +31,5 @@ public interface DeferredOitAdapter {
 
     void rejected(ProgramSet programs);
 
-    DeferredOitPool.Spec pool();
+    DeferredPoolSpec pool();
 }

@@ -16,12 +16,12 @@ import dev.engine_room.flywheel.backend.compile.component.InstanceStructComponen
 import dev.engine_room.flywheel.backend.compile.component.SsboInstanceComponent;
 import dev.engine_room.flywheel.backend.compile.component.UberInstanceComponent;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
 import dev.engine_room.flywheel.backend.engine.indirect.BufferBindings;
 import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
 import dev.engine_room.flywheel.backend.gl.GlBindlessTable;
 import dev.engine_room.flywheel.backend.glsl.GlslVersion;
 import dev.engine_room.flywheel.backend.glsl.SourceComponent;
-import dev.engine_room.flywheel.iris.IrisRuntime;
 import dev.engine_room.flywheel.iris.compile.patches.ContractPatches;
 import dev.engine_room.flywheel.iris.compile.patches.DeferredOitProfile;
 import dev.engine_room.flywheel.iris.compile.patches.OrderedBillboardCapture;
@@ -77,10 +77,15 @@ import net.irisshaders.iris.shaderpack.texture.TextureStage;
 #endif
 import net.irisshaders.iris.vertices.IrisVertexFormats;
 import net.irisshaders.iris.vertices.ExtendedDataHelper;
+import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
 import org.jspecify.annotations.Nullable;
 
 import java.util.*;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -220,7 +225,9 @@ public final class GuestShaders {
     private static Compilation compilation(Consumer<Compilation> directives) {
         Compilation ctx = new Compilation();
         ctx.version(ShaderAssembly.glslVersion());
-        if (IrisRuntime.EXPERIMENTAL) ctx.define("_FLW_GUEST_FLAT_COEFFICIENTS");
+        #if MC >= 26.3
+        ctx.define("_FLW_GUEST_FLAT_COEFFICIENTS");
+        #endif
         directives.accept(ctx);
         return ctx;
     }
@@ -324,7 +331,7 @@ public final class GuestShaders {
      * {@code contract}: Colorwheel {@code clrwl_computeFragment} interface.
      */
     /**
-     * {@code glyph}: R8 font coverage sampled as white RGB, red alpha (GuestGlyphAlbedo). {@code null}: an experimental
+     * {@code glyph}: R8 font coverage sampled as white RGB, red alpha (GuestGlyphAlbedo). {@code null}: an Iris 1.12
      * table variant ({@link ProgramKey#withBindless}) whose pack albedo {@link GuestAlbedoTable} cannot convert.
      */
     static @Nullable Stages build(IrisRenderingPipeline pipeline, ProgramSource source, AlphaTest alpha,
@@ -363,8 +370,13 @@ public final class GuestShaders {
                     pair -> SundialTranslucent.shadowVertex(pair.first(), pair.second()));
         }
         GuestLodOcclusion.Source lod = key.role().shadow ? null : GuestLodOcclusion.source(pipeline);
-        if (lod != null) packFragment = GuestLodOcclusion.apply(packFragment, lod,
-                ((IrisRenderingPipelineAccessor) pipeline).flywheel$pack().flywheel$nativeDepth(), pipeline);
+        if (lod != null) {
+            var pack = ((IrisRenderingPipelineAccessor) pipeline).flywheel$pack();
+            var profile = pack.flywheel$deferredOit() != null ? pack.flywheel$deferredOit()
+                    : pack.flywheel$forwardProfile();
+            packFragment = GuestLodOcclusion.apply(packFragment, lod, pack.flywheel$nativeDepth(),
+                    profile != null && profile.packed(), pipeline);
+        }
         // Compat with Iris: virtual shadow names must satisfy its depth transform's shadow-name predicate.
         String transformName = key.role().shadow ? source.getName() + "_shadow" : source.getName();
         Map<PatchShaderType, String> patched = TransformPatcher.patchVanilla(transformName,
@@ -377,12 +389,12 @@ public final class GuestShaders {
         patched.forEach((stage, text) -> requireSupportedStage(source.getName() + "/" + stage, text));
         String patchedVertex = patched.get(PatchShaderType.VERTEX);
         String patchedFragment = edited(new PackEdits(patched.get(PatchShaderType.FRAGMENT),
-                !IrisRuntime.EXPERIMENTAL, capture == Capture.LATE,
+                #if MC >= 26.3 false #else true #endif, capture == Capture.LATE,
                 capture == Capture.TESTED || capture == Capture.LATE, key.role() == PackRole.ADDITIVE));
         String patchedGeometry = patched.get(PatchShaderType.GEOMETRY);
         String patchedTessControl = patched.get(PatchShaderType.TESS_CONTROL);
         String patchedTessEval = patched.get(PatchShaderType.TESS_EVAL);
-        if (key.farLayer()) patchedFragment = FarLayerMainGuest.fragment(patchedFragment);
+        if (key.farLayer()) patchedFragment = FarLayerGuestShaders.fragment(patchedFragment);
         if (!contract && !adapted && alpha == AlphaTests.OFF && key.cutoutPredicate()
                 && source.getDirectives().getAlphaTestOverride().isEmpty()) {
             patchedFragment = CUTOUT.computeIfAbsent(new TextPair("cutout",
@@ -397,19 +409,21 @@ public final class GuestShaders {
             if (patchedTessEval != null) patchedTessEval = GuestGlyphAlbedo.patch(patchedTessEval);
         }
         Map<String, String> albedo = Map.of();
-        if (key.bindless() && !IrisRuntime.EXPERIMENTAL) {
+        #if MC < 26.3
+        if (key.bindless()) {
             Bindless converted = BINDLESS.computeIfAbsent(new TextPair("bindless", patchedVertex, patchedFragment),
                     pair -> bindless(pair.first(), pair.second()));
             patchedVertex = converted.vertex();
             patchedFragment = converted.fragment();
             albedo = converted.assignments();
         }
+        #endif
         boolean particleHandoff = key.role() == PackRole.PARTICLES_FLATTEN || key.role() == PackRole.PARTICLES_HANDOFF;
         if (key.role() == PackRole.PARTICLES_FLATTEN) patchedFragment = GuestParticleFlatten.flatten(patchedFragment);
         if (key.role() == PackRole.PARTICLES_HANDOFF) {
             patchedFragment = GuestParticleFlatten.handoff(patchedFragment, key.alphaTest(), key.cutoutPredicate()
                             ? FlwPrograms.SOURCES.get(Objects.requireNonNull(key.cutout()).source()).source() : null,
-                    !IrisRuntime.EXPERIMENTAL && GuestFlattenTarget.DEMOTE);
+                    #if MC >= 26.3 false #else GuestFlattenTarget.DEMOTE #endif);
         }
         if (particleHandoff) {
             albedo = new LinkedHashMap<>(albedo);
@@ -429,7 +443,7 @@ public final class GuestShaders {
         String vertex = rewritten.source();
         VertexInterface inputs = rewritten.inputs();
         boolean velocity = inputs.types().containsKey(VELOCITY) && !shadow
-                && (!IrisRuntime.EXPERIMENTAL || key.velocity());
+                && #if MC >= 26.3 key.velocity() #else true #endif;
         boolean history = velocity && key.velocity();
 
         boolean frozen = staticGeometry || key.farLayer();
@@ -448,12 +462,12 @@ public final class GuestShaders {
             InstanceType<?> type = Objects.requireNonNull(key.type());
             body.add(new InstanceStructComponent(type));
             body.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.vertexShader())));
-            body.add(key.indirect() || IrisRuntime.EXPERIMENTAL
-                    ? new SsboInstanceComponent(type) : new BufferTextureInstanceComponent(type));
+            body.add(#if MC >= 26.3 new SsboInstanceComponent(type) #else key.indirect()
+                    ? new SsboInstanceComponent(type) : new BufferTextureInstanceComponent(type) #endif);
             if (history) {
-                body.add(key.indirect() || IrisRuntime.EXPERIMENTAL
+                body.add(#if MC >= 26.3 SsboInstanceComponent.history(type, BufferBindings.HISTORY_INSTANCE) #else key.indirect()
                         ? SsboInstanceComponent.history(type, BufferBindings.HISTORY_INSTANCE)
-                        : BufferTextureInstanceComponent.history(type));
+                        : BufferTextureInstanceComponent.history(type) #endif);
             }
         }
         if (!frozen) {
@@ -491,7 +505,8 @@ public final class GuestShaders {
                         pair -> forwardClipDistances(source.getName(), pair.first(), clipDistances));
             }
         }
-        if (key.bindless() && IrisRuntime.EXPERIMENTAL) {
+        #if MC >= 26.3
+        if (key.bindless()) {
             if (geometry != null || tessControl != null || tessEval != null) return null;
             GuestAlbedoTable.Conversion table = GuestAlbedoTable.convert(vertex, fragment);
             if (table == null) return null;
@@ -501,6 +516,7 @@ public final class GuestShaders {
             assignments.putAll(albedo);
             albedo = assignments;
         }
+        #endif
 
         String name = source.getName();
         Library library = library(body, key,
@@ -616,7 +632,10 @@ public final class GuestShaders {
             tree.parseAndInjectNodes(parser, ASTInjectionPoint.BEFORE_FUNCTIONS, Stream.of(
                     "int _flw_clipInput = 0;",
                     "int _flw_clipRead(int vertex) { _flw_clipInput = vertex; return vertex; }",
-                    emit.append("    EmitVertex();\n}\n").toString()));
+                    "void _flw_clipEmitVertex();"));
+            // gl_in takes a variable index only after the input primitive layout, which a pack may declare after
+            // its first function.
+            tree.parseAndInjectNode(parser, ASTInjectionPoint.END, emit.append("    EmitVertex();\n}\n").toString());
         });
         return parser.transform(geometry);
     }
@@ -736,8 +755,12 @@ public final class GuestShaders {
      * Shifts pack storage declarations above a host's borrowed geometry bindings during shader assembly.
      */
     public static @Nullable String shiftBufferBindings(@Nullable String stage, int offset) {
-        if (IrisRuntime.EXPERIMENTAL || stage == null || !STORAGE_BLOCK.matcher(stage).find()) return stage;
+        #if MC >= 26.3
+        return stage;
+        #else
+        if (stage == null || !STORAGE_BLOCK.matcher(stage).find()) return stage;
         return SHIFTED.computeIfAbsent(offset + "\n" + stage, _ -> shifted(stage, offset));
+        #endif
     }
 
     private static String shifted(String stage, int offset) {
@@ -794,11 +817,13 @@ public final class GuestShaders {
                 ctx.define("_FLW_GUEST_STATIC");
                 ctx.define("_FLW_GUEST_STATIC_RENDER_TYPE", Integer.toString(ExtendedDataHelper.BLOCK_RENDER_TYPE));
             }
-            if (IrisRuntime.EXPERIMENTAL && !indirect) {
+            #if MC >= 26.3
+            if (!indirect) {
                 ctx.define("_FLW_GUEST_STORAGE_INSTANCES");
                 ctx.define("_FLW_GUEST_INSTANCE_UINTS", Integer.toString(
                         (Objects.requireNonNull(key.type()).layout().byteSize() + 15) / 16 * 4));
             }
+            #endif
             if (key.embedded()) {
                 ctx.define("FLW_EMBEDDED");
             }
@@ -821,7 +846,9 @@ public final class GuestShaders {
             }
             if (velocity) {
                 ctx.define("_FLW_GUEST_VELOCITY");
-                if (IrisRuntime.EXPERIMENTAL) ctx.define("_FLW_GUEST_STORAGE_HISTORY");
+                #if MC >= 26.3
+                ctx.define("_FLW_GUEST_STORAGE_HISTORY");
+                #endif
             }
             if (history) {
                 ctx.define("_FLW_GUEST_PREV_INSTANCES");
@@ -851,12 +878,14 @@ public final class GuestShaders {
             if (key.role() == PackRole.GLINT && !contract) {
                 ctx.define("_FLW_GUEST_GLINT");
             }
-            // Experimental Iris's table variant is GuestAlbedoTable's.
-            if (key.bindless() && !IrisRuntime.EXPERIMENTAL) {
+            // 26.3: the table variant is GuestAlbedoTable's.
+            #if MC < 26.3
+            if (key.bindless()) {
                 ctx.define("_FLW_GUEST_BINDLESS");
                 ctx.define("_FLW_TEXTURE_HANDLES_BINDING", Integer.toString(GlBindlessTable.HANDLES_BINDING));
                 ctx.define("_FLW_GUEST_TEXTURE_INFO_BINDING", Integer.toString(GuestTextureInfo.BINDING));
             }
+            #endif
             if (vertexLight != null) {
                 ctx.define("_FLW_GUEST_VERTEX_LIGHT");
                 if (vertexLight.shouldUseSeparateAo()) {
@@ -866,7 +895,7 @@ public final class GuestShaders {
                 ctx.define("_FLW_AO_OPTION_ENABLED", "(_flw_renderOrigin.w != 0)");
                 Objects.requireNonNull(key.smoothness())
                        .appendDefines(ctx);
-                if (indirect || IrisRuntime.EXPERIMENTAL) {
+                if (#if MC >= 26.3 true #else indirect #endif) {
                     ctx.define("_FLW_LIGHT_LUT_BUFFER_BINDING", String.valueOf(BufferBindings.LIGHT_LUT));
                     ctx.define("_FLW_LIGHT_SECTIONS_BUFFER_BINDING", String.valueOf(BufferBindings.LIGHT_SECTION));
                 }
@@ -881,7 +910,7 @@ public final class GuestShaders {
         if (vertexLight != null) {
             roots.add(FlwPrograms.SOURCES.get(VERTEX_LIGHT_HEADER));
             roots.add(
-                    FlwPrograms.SOURCES.get(indirect || IrisRuntime.EXPERIMENTAL ? INDIRECT_LIGHT : INSTANCING_LIGHT));
+                    FlwPrograms.SOURCES.get(#if MC >= 26.3 INDIRECT_LIGHT #else indirect ? INDIRECT_LIGHT : INSTANCING_LIGHT #endif));
             roots.add(FlwPrograms.SOURCES.get(Objects.requireNonNull(key.light())));
             roots.add(FlwPrograms.SOURCES.get(VERTEX_LIGHT));
         }
@@ -891,10 +920,44 @@ public final class GuestShaders {
         }
         return new Library(directives, ctx -> {
             ShaderAssembly.appendComponents(ctx, roots);
-            if (key.farLayer()) FarLayerMainGuest.vertex(ctx, key.role() == PackRole.ADDITIVE);
-            else if (frozen) FarStaticShadows.vertex(ctx);
+            if (key.farLayer()) {
+                FarLayerGuestShaders.vertex(ctx, key.role() == PackRole.ADDITIVE);
+                return;
+            }
+            if (frozen) frozenVertex(ctx);
         });
     }
+
+    // Captured static meshes as the guest vertex (far static shadow casters). 26.3: Iris assigns storage bindings.
+    private static void frozenVertex(Compilation ctx) {
+        #if MC >= 26.3
+        FarStaticDraw.vertex(ctx, false, -1, -1, -1);
+        #else
+        FarStaticDraw.vertex(ctx, false, 0, 1, 2);
+        #endif
+        ctx.appendComponent(new ShaderAssembly.RawSource("frozen guest vertex", FROZEN_VERTEX));
+    }
+
+    private static final String FROZEN_VERTEX = """
+                void _flw_guestVertex() {
+                    _flw_staticInit();
+                    flw_vertexPos = vec4(_flw_staticWorld, 1.0);
+                    flw_vertexNormal = normalize(_flw_staticNormal);
+                    flw_vertexColor = _flw_staticColor;
+                    flw_vertexTexCoord = _flw_staticUv;
+                    flw_vertexOverlay = _flw_staticOverlay;
+                    flw_vertexLight = _flw_staticLight;
+                    _flw_staticIdentity = _flw_staticMaterial & 65535u;
+                    _flw_drawTag = (1u << 24u) | (_flw_staticIdentity + 1u);
+                    _flw_itemTag = 0u;
+                    _flw_irisMidTexCoord = _flw_staticUv;
+                    _flw_irisMidBlock = vec4(0.0);
+                    #ifdef _FLW_GUEST_CONTRACT
+                    _flw_packedMaterial = uvec2(_flw_drawTag, _flw_drawPackedMaterial.y);
+                    clrwl_vertexTangent = _flw_guestTangent();
+                    #endif
+                }
+            """;
 
     private static Library contractLibrary(ProgramKey key, PackDirectives directives, boolean oit, boolean frozen) {
         CutoutShader cutout = Objects.requireNonNull(key.cutout());
@@ -909,7 +972,7 @@ public final class GuestShaders {
             ctx.define("_FLW_CARDINAL_ENABLED", Boolean.toString(directives.isOldLighting()));
             Objects.requireNonNull(key.smoothness())
                    .appendDefines(ctx);
-            if (key.indirect() || IrisRuntime.EXPERIMENTAL) {
+            if (#if MC >= 26.3 true #else key.indirect() #endif) {
                 ctx.define("_FLW_LIGHT_LUT_BUFFER_BINDING", String.valueOf(BufferBindings.LIGHT_LUT));
                 ctx.define("_FLW_LIGHT_SECTIONS_BUFFER_BINDING", String.valueOf(BufferBindings.LIGHT_SECTION));
             }
@@ -940,7 +1003,7 @@ public final class GuestShaders {
             roots.add(FlwPrograms.SOURCES.get(LightShaders.NONE.source()));
         } else {
             roots.add(FlwPrograms.SOURCES.get(
-                    key.indirect() || IrisRuntime.EXPERIMENTAL ? INDIRECT_LIGHT : INSTANCING_LIGHT));
+                    #if MC >= 26.3 INDIRECT_LIGHT #else key.indirect() ? INDIRECT_LIGHT : INSTANCING_LIGHT #endif));
             roots.add(FlwPrograms.SOURCES.get(Objects.requireNonNull(key.light())));
         }
         roots.add(FlwPrograms.SOURCES.get(Objects.requireNonNull(key.materialFragment())));
@@ -1243,5 +1306,27 @@ public final class GuestShaders {
     }
 
     private record VertexInterface(Map<String, String> types, List<String> deferredInitializers) {
+    }
+
+    public static void dump(String label, GuestShaders.Stages stages) {
+        Path dir = Minecraft.getInstance().gameDirectory.toPath()
+                                                        .resolve("flywheel_sources/iris");
+        String stem = dumpStem(label.substring(label.indexOf('/') + 1)
+                                    .replace('/', '_'));
+        try {
+            Files.createDirectories(dir);
+            Files.writeString(dir.resolve(stem + ".vsh"), stages.vertex());
+            Files.writeString(dir.resolve(stem + ".fsh"), stages.fragment());
+            if (stages.geometry() != null) {
+                Files.writeString(dir.resolve(stem + ".gsh"), stages.geometry());
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    // File systems cap a path component at 255 characters: long variant names keep a prefix and a hash of the whole.
+    static String dumpStem(String stem) {
+        return stem.length() <= 200 ? stem : stem.substring(0, 180) + '_' + Integer.toHexString(stem.hashCode());
     }
 }

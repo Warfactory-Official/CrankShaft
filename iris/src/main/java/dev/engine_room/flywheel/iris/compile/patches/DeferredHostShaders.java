@@ -87,8 +87,16 @@ public final class DeferredHostShaders {
                                 + DeferredOitProfile.resource("iteration_materials.glsl");
                         String data = semantic(outputs, "gtransData", 0);
                         String albedo = outputs.values().stream().filter(value -> value.contains("albedo"))
-                                               .findFirst().orElse("vec4(Unpack2xU8_from_U16(" + data
-                                        + ".x),Unpack2xU8_from_U16(" + data + ".y))");
+                                               .findFirst().orElse(null);
+                        if (albedo == null) {
+                            // Albedo travels as 8-bit pairs in unorm16; the pack's own decoder need not survive
+                            // Iris's transform of this stage.
+                            tree.parseAndInjectNode(parser, ASTInjectionPoint.END, "vec2 _flw_farDeferredUnpack("
+                                    + "float value){uint bits=uint(value*65535.0);"
+                                    + "return vec2(bits>>8u,bits&255u)/255.0;}");
+                            albedo = "vec4(_flw_farDeferredUnpack(" + data + ".x),_flw_farDeferredUnpack(" + data
+                                    + ".y))";
+                        }
                         String water = outputs.values().stream().filter(value -> value.contains("gwater"))
                                               .findFirst().orElse("vec4(0.0)");
                         capture = "flw_captureMaterial(ivec2(_flw_farDeferredCoord.xy),_flw_farDeferredCoord.z,"
@@ -105,10 +113,15 @@ public final class DeferredHostShaders {
                                                       "_flw_farDeferredWaterDepth=vec2(parallaxWaterDist,waterDist);")));
                     }
                     case SEUS, SEUS_HRR3, SEUS_GFME -> {
+                        // The capture tests SEUS's 8-bit pair encoding with the pack's decoder, which need not
+                        // survive Iris's transform of this stage: an equal one stands in.
+                        tree.parseAndInjectNode(parser, ASTInjectionPoint.END, "vec2 _flw_farDeferredUnpackSeus("
+                                + "float value){value*=65535.0;return vec2(floor(value/256.0),mod(value,256.0))/255.0;}");
                         library = DeferredOitProfile.resource("layer_storage.glsl")
                                 + DeferredOitProfile.resource("seus_capture.glsl")
                                                     .replace("_FLW_SEUS_OPAQUE_READY", "false")
-                                                    .replace("gl_FragCoord", "_flw_farDeferredCoord");
+                                                    .replace("gl_FragCoord", "_flw_farDeferredCoord")
+                                                    .replace("UnpackTwo8BitFrom16Bit(", "_flw_farDeferredUnpackSeus(");
                         capture = "flw_captureSeus(" + output(outputs, 0) + "," + output(outputs, 1) + ","
                                 + (profile == DeferredOitProfile.SEUS_HRR3 && outputs.containsKey(2)
                                 ? output(outputs, 2) + ".xyz" : "vec3(0.0)") + ");";

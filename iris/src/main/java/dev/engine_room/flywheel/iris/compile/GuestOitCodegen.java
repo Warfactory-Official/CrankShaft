@@ -5,7 +5,6 @@ import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.glsl.SourceComponent;
-import dev.engine_room.flywheel.iris.IrisRuntime;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
 import net.minecraft.resources.Identifier;
 
@@ -78,8 +77,9 @@ final class GuestOitCodegen {
 
     static String producer(GuestShaders.OitSpec spec, Map<Integer, String> outputs) {
         StringBuilder out = new StringBuilder();
-        if (IrisRuntime.EXPERIMENTAL) flatCoefficients(out, spec.oit().ranks(), spec.pass() == OitPass.EVALUATE,
-                "ivec2(gl_FragCoord.xy)");
+        #if MC >= 26.3
+        flatCoefficients(out, spec.oit().ranks(), spec.pass() == OitPass.EVALUATE, "ivec2(gl_FragCoord.xy)");
+        #endif
         switch (spec.pass()) {
             case DEPTH_RANGE -> out.append("layout(location = 0) out vec4 _flw_oitDepthRange;\n")
                                    .append("void main() {\n")
@@ -173,11 +173,13 @@ final class GuestOitCodegen {
                 out.append(
                         "layout(rgba32ui) writeonly uniform uimage2D _flw_forwardWater").append(i).append(";\n");
         }
-        for (int set = 0; !IrisRuntime.EXPERIMENTAL && set < ranks.length; set++) {
+        #if MC < 26.3
+        for (int set = 0; set < ranks.length; set++) {
             out.append("uniform sampler2DArray _flw_coefficients")
                .append(set)
                .append(";\n");
         }
+        #endif
         int[] drawBuffers = spec.drawBuffers();
         for (int slot = 0; slot < drawBuffers.length; slot++) {
             out.append("layout(location = ")
@@ -248,12 +250,16 @@ final class GuestOitCodegen {
         String pixel = packed ? "(ivec2(gl_FragCoord.xy) - textureSize(_flw_forwardBackground, 0) / 2 - ivec2(1))"
                 : "ivec2(gl_FragCoord.xy)";
         StringBuilder out = new StringBuilder();
-        if (IrisRuntime.EXPERIMENTAL) flatCoefficients(out, ranks, true, pixel);
-        for (int set = 0; !IrisRuntime.EXPERIMENTAL && set < ranks.length; set++) {
+        #if MC >= 26.3
+        flatCoefficients(out, ranks, true, pixel);
+        #endif
+        #if MC < 26.3
+        for (int set = 0; set < ranks.length; set++) {
             out.append("uniform sampler2DArray _flw_coefficients")
                .append(set)
                .append(";\n");
         }
+        #endif
         for (int slot = 0; slot < drawBuffers.length; slot++) {
             out.append("uniform sampler2D _flw_accumulate")
                .append(slot)

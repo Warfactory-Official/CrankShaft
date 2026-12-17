@@ -3,7 +3,6 @@ package dev.engine_room.flywheel.iris.compile.patches;
 import dev.engine_room.flywheel.iris.compile.LightDemandSources;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.vk.VkContext;
-import dev.engine_room.flywheel.iris.IrisRuntime;
 import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
 import io.github.douira.glsl_transformer.ast.query.Root;
 import io.github.douira.glsl_transformer.ast.node.statement.Statement;
@@ -33,7 +32,7 @@ final class DeferredLightDemand {
     }
 
     static boolean simpleInterlock() {
-        return !IrisRuntime.EXPERIMENTAL && !VkContext.isVulkanHost() && GlCompat.SUPPORTS_FRAGMENT_INTERLOCK;
+        return #if MC >= 26.3 false #else !VkContext.isVulkanHost() && GlCompat.SUPPORTS_FRAGMENT_INTERLOCK #endif;
     }
 
     static void interlock(TranslationUnit tree, Root root, ASTParser parser) {

@@ -1,7 +1,9 @@
 package dev.engine_room.flywheel.iris.compile;
 
 import dev.engine_room.flywheel.backend.FlwBackend;
+#if MC < 26.3
 import dev.engine_room.flywheel.iris.mixin.BlendModeOverrideAccessor;
+#endif
 import net.irisshaders.iris.gl.IrisRenderSystem;
 import net.irisshaders.iris.gl.blending.BlendMode;
 import net.irisshaders.iris.gl.blending.BlendModeFunction;
@@ -74,7 +76,7 @@ public final class ContractProperties {
         BlendModeOverride override = source.getDirectives().getBlendModeOverride().orElse(null);
         BlendMode global = override == null ? new BlendMode(GL11C.GL_SRC_ALPHA, GL11C.GL_ONE_MINUS_SRC_ALPHA,
                 GL11C.GL_ONE,
-                GL11C.GL_ONE_MINUS_SRC_ALPHA) : ((BlendModeOverrideAccessor) override).flywheel$blendMode();
+                GL11C.GL_ONE_MINUS_SRC_ALPHA) : #if MC >= 26.3 override.blendMode() #else ((BlendModeOverrideAccessor) override).flywheel$blendMode() #endif;
         for (int slot = 0; slot < buffers.length; slot++) {
             formats[slot] = PackTargetSettings.of(source.getParent().getPackDirectives().getRenderTargetDirectives())
                                   .get(buffers[slot]).getInternalFormat();

@@ -1,4 +1,6 @@
-// Locations: GuestShaders.ATTRIBUTES.
+// Locations: GuestShaders.ATTRIBUTES. Static casters read FarStaticDraw's inputs instead: declared but unread, these
+// would push the pack's own inputs past the attribute limit.
+#ifndef _FLW_GUEST_STATIC
 in vec3 _flw_aPosition;
 in vec4 _flw_aColor;
 in vec2 _flw_aTexCoord;
@@ -9,6 +11,7 @@ in vec2 _flw_aMidTexCoord;
 in vec4 _flw_aTangent;
 in vec4 _flw_aMidBlock;
 in vec4 _flw_aFaceNormal;
+#endif
 
 #define flw_view (iris_transforms.ModelViewMat)
 
@@ -152,11 +155,12 @@ ivec4 _flw_guestIrisEntity() {
 ivec2 _flw_guestMcEntity() {
     #ifdef _FLW_GUEST_STATIC
     return ivec2(-1, _FLW_GUEST_STATIC_RENDER_TYPE);
-    #endif
+    #else
     if ((_flw_drawTag >> 24u) == 5u) {
         return ivec2(int(_flw_drawTag & 0xFFFFFFu) - 1, _flw_aIrisEntity.y);
     }
     return _flw_aIrisEntity;
+    #endif
 }
 
 // Extras after the instance/material/embed transform: proxy vertex at the block centre, tangent as normal, mid-UV as
@@ -196,6 +200,7 @@ vec3 _flw_guestIrisNormal() {
     #endif
 }
 
+#ifndef _FLW_GUEST_STATIC
 vec3 _flw_guestNormal() {
     return dot(_flw_aFaceNormal.xyz, _flw_aFaceNormal.xyz) > 0.0 ? _flw_aFaceNormal.xyz : _flw_aNormal;
 }
@@ -209,6 +214,7 @@ void _flw_meshLayout() {
     flw_vertexLight = vec2(_flw_aLight) / 256.0;
     flw_vertexNormal = _flw_guestNormal();
 }
+#endif
 
 // Super Resolution's at_velocity: this frame's view position minus the previous frame's.
 vec3 _flw_guestVelocity = vec3(0.0);
@@ -257,6 +263,7 @@ void _flw_guestClipDistances() {
 
 vec4 _flw_proxyCentre;
 
+#ifndef _FLW_GUEST_STATIC
 void _flw_proxyLayout() {
     flw_vertexPos = vec4(_flw_aPosition + _flw_aMidBlock.xyz * (127.0 / 64.0), 1.0);
     flw_vertexColor = _flw_aColor;
@@ -276,3 +283,4 @@ void _flw_proxyCapture() {
 void _flw_proxyFinish() {
     _flw_irisMidBlock = vec4((_flw_proxyCentre.xyz - flw_vertexPos.xyz) * (64.0 / 127.0), _flw_aMidBlock.w);
 }
+#endif

@@ -1,6 +1,5 @@
 package dev.engine_room.flywheel.iris.compile;
 
-import dev.engine_room.flywheel.iris.IrisRuntime;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import net.irisshaders.iris.shaderpack.properties.PackRenderTargetDirectives;
 import net.irisshaders.iris.shaderpack.properties.PackRenderTargetDirectives.RenderTargetSettings;
@@ -14,13 +13,13 @@ import java.util.Map;
  * Pack render-target settings under either Iris API.
  */
 public final class PackTargetSettings {
-    // Compat with experimental Iris: its settings map is an Int2ObjectMap.
+    // 26.3: Iris 1.12's settings map is an Int2ObjectMap.
     private static final MethodHandle SETTINGS;
 
     static {
         try {
             SETTINGS = MethodHandles.lookup().findVirtual(PackRenderTargetDirectives.class, "getRenderTargetSettings",
-                    MethodType.methodType(IrisRuntime.EXPERIMENTAL ? Int2ObjectMap.class : Map.class));
+                    MethodType.methodType(#if MC >= 26.3 Int2ObjectMap.class #else Map.class #endif));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }

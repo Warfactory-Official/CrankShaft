@@ -151,7 +151,7 @@ final class GuestTerrainShaders {
      */
     static Stages buildOit(IrisRenderingPipeline pipeline, ProgramSource source, AlphaTest alpha,
                            int[] sourceTargets, GuestShaders.OitSpec spec, List<Identifier> overlays) {
-        Map<PatchShaderType, String> patched = patch(pipeline, source, alpha, false);
+        Map<PatchShaderType, String> patched = patch(pipeline, source, alpha, false, true);
         String vertex = TRANSFORMER.transform(shift(patched.get(PatchShaderType.VERTEX)));
         List<String> demoted = Objects.requireNonNull(lastDemoted);
         lastDemoted = null;
@@ -194,8 +194,12 @@ final class GuestTerrainShaders {
                 + Arrays.toString(sharedTargets) + "; both producers must write the same target set");
     }
 
+    /**
+     * {@code translucent}: the water program, which Iris 1.12.4 discards behind vanilla's water mask (boat interiors);
+     * guest programs bind the mask through Iris's level samplers.
+     */
     static Map<PatchShaderType, String> patch(IrisRenderingPipeline pipeline, ProgramSource source,
-                                              AlphaTest alpha, boolean shadow) {
+                                              AlphaTest alpha, boolean shadow, boolean translucent) {
         return TransformPatcher.patchSodium(source.getName(), source.getVertexSource().orElseThrow(),
                 source.getGeometrySource().orElse(null), source.getTessControlSource().orElse(null),
                 source.getTessEvalSource().orElse(null), source.getFragmentSource().orElseThrow(), alpha,
@@ -203,15 +207,16 @@ final class GuestTerrainShaders {
                 #if MC >= 26.3
                 pipeline.getTextureOverrides(TextureStage.GBUFFERS_AND_SHADOW),
                 #endif
-                shadow);
+                shadow #if MC >= 26.4 , translucent #endif);
     }
 
     /**
-     * {@code translucent}: overlays compose with coverage (the water program's deferred capture).
+     * {@code translucent}: the water program, as in {@link #patch}; overlays compose with coverage (its deferred
+     * capture).
      */
     static Stages build(IrisRenderingPipeline pipeline, ProgramSource source, AlphaTest alpha, boolean shadow,
                         List<Identifier> overlays, boolean translucent) {
-        Map<PatchShaderType, String> patched = patch(pipeline, source, alpha, shadow);
+        Map<PatchShaderType, String> patched = patch(pipeline, source, alpha, shadow, translucent);
 
         // A pack's own storage buffers would otherwise sit on the engine's bindings (0..7) and terrain's own
         // region/fade buffers (10, 11); GuestSsbos rebinds them at the shifted slots for the draw.
@@ -304,7 +309,11 @@ final class GuestTerrainShaders {
         tree.parseAndInjectNodes(GEOMETRY_TRANSFORMER, ASTInjectionPoint.BEFORE_DECLARATIONS, Stream.of(
                 "in vec3 _flw_terrainVertexPosition[];", "flat in uint _flw_terrainVertexReceiver[];",
                 "out vec3 _flw_terrainPosition;", "flat out uint _flw_terrainReceiver;"));
-        tree.parseAndInjectNode(GEOMETRY_TRANSFORMER, ASTInjectionPoint.BEFORE_FUNCTIONS, GEOMETRY_FORWARD);
+        tree.parseAndInjectNode(GEOMETRY_TRANSFORMER, ASTInjectionPoint.BEFORE_FUNCTIONS,
+                "void _flw_terrainEmitVertex();");
+        // Input arrays take a variable index only after the input primitive layout, which a pack may declare after
+        // its first function.
+        tree.parseAndInjectNode(GEOMETRY_TRANSFORMER, ASTInjectionPoint.END, GEOMETRY_FORWARD);
     }
 
     static void skipOverlays(ProgramSource source, String reason) {

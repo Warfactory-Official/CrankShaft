@@ -7,7 +7,6 @@ import dev.engine_room.flywheel.iris.compile.ContractProperties;
 import dev.engine_room.flywheel.iris.compile.ContractShaderPack;
 import dev.engine_room.flywheel.iris.compile.ForwardOit;
 import dev.engine_room.flywheel.iris.compile.LightDemandSources;
-import dev.engine_room.flywheel.iris.IrisRuntime;
 import dev.engine_room.flywheel.iris.compile.patches.ContractPatches;
 import dev.engine_room.flywheel.iris.compile.patches.DeferredOitProfile;
 import dev.engine_room.flywheel.iris.compile.patches.ForwardOitShaders;
@@ -87,10 +86,10 @@ abstract class ProgramSetMixin implements ContractProgramSet {
         if (deferred != null) {
             try {
                 flywheel$patchedFragments = new HashMap<>(deferred.fragments(self, flywheel$contract));
-                if (!IrisRuntime.EXPERIMENTAL) {
-                    flywheel$lightDemand = deferred.lightDemand(self, flywheel$patchedFragments);
-                    flywheel$patchedFragments.replaceAll((_, source) -> DeferredOitProfile.enableLightDemand(source));
-                }
+                #if MC < 26.3
+                flywheel$lightDemand = deferred.lightDemand(self, flywheel$patchedFragments);
+                flywheel$patchedFragments.replaceAll((_, source) -> DeferredOitProfile.enableLightDemand(source));
+                #endif
                 flywheel$deferredOit = deferred;
                 FlwBackend.LOGGER.info("Deferred OIT adapter ready: {} {}", deferred, directory);
             } catch (UnsupportedOperationException e) {

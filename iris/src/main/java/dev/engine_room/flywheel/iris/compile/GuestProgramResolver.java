@@ -4,7 +4,9 @@ import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.FlwBackend;
 import dev.engine_room.flywheel.iris.compile.patches.ContractPatches;
 import dev.engine_room.flywheel.iris.compile.patches.SundialTranslucent;
+#if MC < 26.3
 import dev.engine_room.flywheel.iris.mixin.BlendModeOverrideAccessor;
+#endif
 import dev.engine_room.flywheel.iris.mixin.IrisRenderingPipelineAccessor;
 import dev.engine_room.flywheel.iris.mixin.ProgramFallbackResolverAccessor;
 import dev.engine_room.flywheel.lib.material.FogShaders;
@@ -31,7 +33,7 @@ import java.util.regex.Pattern;
 /**
  * Shared pack-role selection without initializing either Iris renderer API.
  */
-final class GuestProgramResolver {
+public final class GuestProgramResolver {
     private static final Pattern MC_ENTITY = Pattern.compile("\\bmc_Entity\\b");
 
     private static final BlendModeOverride ENTITY_TRANSLUCENT_BLEND = new BlendModeOverride(new BlendMode(
@@ -44,7 +46,7 @@ final class GuestProgramResolver {
     private GuestProgramResolver() {
     }
 
-    static @Nullable ContractProperties contractProperties(IrisRenderingPipeline pipeline) {
+    public static @Nullable ContractProperties contractProperties(IrisRenderingPipeline pipeline) {
         return contractSet(pipeline).flywheel$contractSource(ContractProgram.GBUFFERS) == null ? null
                 : ((IrisRenderingPipelineAccessor) pipeline).flywheel$pack().flywheel$contractProperties();
     }
@@ -95,7 +97,7 @@ final class GuestProgramResolver {
         BlendModeOverride blend = particles.getDirectives().getBlendModeOverride().orElse(null);
         if (blend == BlendModeOverride.OFF) return true;
         // A replace written out (Sundial, SEUS: ONE ZERO ONE ZERO).
-        BlendMode mode = blend == null ? null : ((BlendModeOverrideAccessor) blend).flywheel$blendMode();
+        BlendMode mode = blend == null ? null : #if MC >= 26.3 blend.blendMode() #else ((BlendModeOverrideAccessor) blend).flywheel$blendMode() #endif;
         return mode != null && mode.srcRgb() == GL11C.GL_ONE && mode.dstRgb() == GL11C.GL_ZERO;
     }
 

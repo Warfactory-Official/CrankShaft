@@ -1,0 +1,33 @@
+{
+  "client": [
+    "BlendModeOverrideAccessor",
+    "CommonUniformsMixin",
+    "CompositePassAccessor",
+    "CompositePassTimerMixin",
+    "CompositeRendererMixin",
+    "CustomTextureManagerMixin",
+    "CustomUniformsAccessor",
+    "CustomUniformsMixin",
+    "DHCompatAccessor",
+    "FarDhMainMixin",
+    "FarDhOitMixin",
+    "FarFrontDepthSamplersMixin",
+    "FarVisualsMixin",
+    "GlCommandEncoderMeshMixin",
+    "GuestPipelineMixin",
+    "IrisLodFarMixin",
+    "IrisPassTimerMixin",
+    "IrisRenderingPipelineMixin",
+    "NativeCenterDepthMixin",
+    "NativeDhGenericProjectionMixin",
+    "NativeDhPassProjectionMixin",
+    "NativeProjectionInverseMixin",
+    "NativeShadowCompareMixin",
+    "NativeShadowSamplersMixin",
+    "PipelineManagerMixin",
+    "ShaderStorageBufferAccessor",
+    "ShaderStorageBufferHolderAccessor",
+    "ShadowRendererMixin",
+    "TerrainDrawDispatcherMixin"
+  ]
+}

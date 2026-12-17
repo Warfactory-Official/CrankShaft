@@ -9,7 +9,6 @@ import dev.engine_room.flywheel.backend.compile.LightSmoothness;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.glsl.GlslVersion;
-import dev.engine_room.flywheel.iris.IrisRuntime;
 import dev.engine_room.flywheel.lib.material.CutoutShaders;
 import dev.engine_room.flywheel.lib.material.FogShaders;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
@@ -36,7 +35,7 @@ record ProgramKey(PackRole role, boolean indirect, @Nullable InstanceType<?> typ
                 material.shaders().fragmentSource(),
                 material.light().source(),
                 BackendConfig.INSTANCE.lightSmoothness(), null, material.fog().source(), !material.useLight(),
-                ShaderAssembly.glslVersion(), !IrisRuntime.EXPERIMENTAL && !indirect && GlCompat.USE_INSTANCING_SELECTOR,
+                ShaderAssembly.glslVersion(), #if MC >= 26.3 false #else !indirect && GlCompat.USE_INSTANCING_SELECTOR #endif,
                 false, false, SortedBlendPass.NORMAL, false);
     }
 
@@ -66,7 +65,7 @@ record ProgramKey(PackRole role, boolean indirect, @Nullable InstanceType<?> typ
     }
 
     /**
-     * Albedo and its derived uniforms from the bindless table (GuestShaders; experimental Iris: GuestAlbedoTable); no
+     * Albedo and its derived uniforms from the bindless table (GuestShaders; 26.3: GuestAlbedoTable); no
      * {@code Sampler0} binding.
      */
     ProgramKey withBindless() {

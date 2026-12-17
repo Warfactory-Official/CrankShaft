@@ -2,7 +2,7 @@ package dev.engine_room.flywheel.iris.compile.patches;
 
 import dev.engine_room.flywheel.iris.compile.ContractProgram;
 import dev.engine_room.flywheel.iris.compile.PackTargetSettings;
-import dev.engine_room.flywheel.iris.engine.DeferredOitPool;
+import dev.engine_room.flywheel.iris.engine.DeferredPoolSpec;
 import net.irisshaders.iris.gl.texture.InternalTextureFormat;
 import net.irisshaders.iris.shaderpack.include.AbsolutePackPath;
 import net.irisshaders.iris.shaderpack.loading.ProgramArrayId;
@@ -18,7 +18,7 @@ import java.util.Map;
 import java.util.Set;
 
 final class SundialDeferredAdapter implements DeferredOitAdapter {
-    private static final DeferredOitPool.Spec POOL = new DeferredOitPool.Spec(1, 2, 6, 16, 1 << 16, 1 << 18, 16);
+    private static final DeferredPoolSpec POOL = new DeferredPoolSpec(1, 2, 6, 16, 1 << 16, 1 << 18, 16);
 
     private static String sortCompute() {
         return DeferredOitProfile.resource("layer_sort.comp")
@@ -99,7 +99,7 @@ final class SundialDeferredAdapter implements DeferredOitAdapter {
     }
 
     @Override
-    public DeferredOitPool.Spec pool() {
+    public DeferredPoolSpec pool() {
         return POOL;
     }
 

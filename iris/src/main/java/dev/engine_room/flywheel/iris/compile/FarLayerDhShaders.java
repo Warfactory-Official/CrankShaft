@@ -15,6 +15,17 @@ import java.util.Set;
  * Feeds one reconstructed surface through both native DH translucent stages.
  */
 public final class FarLayerDhShaders {
+    // irisOffsetData, irisUvNormal: Iris 1.12.
+    private static final Set<String> ATTRIBUTES = Set.of("vPosition", "iris_color", "irisExtra", "irisOffsetData",
+            "irisUvNormal");
+    #if MC >= 26.3
+    // 26.3: records carry their own normal and no DH model quads: no normal decode, no texel discard.
+    private static final String INIT = "irisOffsetData = uvec4(0u); irisUvNormal = uvec4(0u); iris_ModelUv = vec2(0.0);"
+            + " iris_UsesModelUv = 0u;";
+    #else
+    private static final String INIT = "";
+    #endif
+
     private FarLayerDhShaders() {
     }
 
@@ -28,17 +39,20 @@ public final class FarLayerDhShaders {
                 if (external instanceof DeclarationExternalDeclaration declaration
                         && declaration.getDeclaration() instanceof TypeAndInitDeclaration typed
                         && typed.getMembers().size() == 1
-                        && Set.of("vPosition", "iris_color", "irisExtra")
-                              .contains(typed.getMembers().getFirst().getName().getName()))
+                        && ATTRIBUTES.contains(typed.getMembers().getFirst().getName().getName()))
                     typed.getType().setTypeQualifier(null);
             }
+            #if MC >= 26.3
+            // 26.3: Iris 1.12 resolves DH's near clip only afterwards; records draw unclipped.
+            root.rename("clipDistance", "_flw_farClipDistance");
+            #endif
             for (var call : root.nodeIndex.getStream(FunctionCallExpression.class).toList()) {
                 if (call.getFunctionName() != null && call.getFunctionName().getName().equals("_vert_init"))
                     call.replaceByAndDelete(parser.parseExpression(root, "_flw_farLayerInit()"));
             }
             var library = new Compilation();
             library.version(ShaderAssembly.glslVersion());
-            library.appendComponent(new RawSource("far layer records", FarLayerPixels.HITS));
+            library.appendComponent(new RawSource("far layer records", FarLayerGuestShaders.RECORDS));
             library.appendComponent(new RawSource("far layer DH inputs", INPUTS));
             var declarations = parser.parseTranslationUnit(root, library.assembledSource());
             tree.injectNodes(ASTInjectionPoint.BEFORE_FUNCTIONS,
@@ -105,7 +119,6 @@ public final class FarLayerDhShaders {
     }
 
     private static final String INPUTS = """
-            layout(std430, binding = 25) readonly buffer _FlwFarHitMapping { uint _flw_farHitMapping[]; };
             uniform mat4 _flw_farLayerInverseProjection;
             uniform mat4 _flw_farLayerViewToWorld;
             uniform mat4 _flw_farLayerWorldToView;
@@ -130,7 +143,7 @@ public final class FarLayerDhShaders {
                 _flw_farLayerUv = uintBitsToFloat(hit.material.xy);
                 _flw_farTextureSlot = uint(gl_DrawIDARB) + 16u;
                 uint pixel = hit.address.w;
-                uvec2 at = uvec2(pixel % uint(_flw_farHitSize.x), pixel / uint(_flw_farHitSize.x));
+                uvec2 at = uvec2(pixel %% uint(_flw_farHitSize.x), pixel / uint(_flw_farHitSize.x));
                 vec2 uv = (vec2(at) + _flw_farLayerCorners[gl_VertexID]) / _flw_farHitSize;
                 vec3 center = (_flw_farLayerWorldToView * vec4(hit.worldDepth.xyz, 1.0)).xyz;
                 vec3 normal = normalize(hit.normal.xyz);
@@ -149,8 +162,9 @@ public final class FarLayerDhShaders {
                 dhMaterialId = int((hit.material.w >> 25u) & 15u);
                 iris_vBlockPos = world;
                 iris_TexId = uvec2(0u);
+                %s
             }
-            """;
+            """.formatted(INIT);
 
     public record Stages(String vertex, String fragment, boolean materialMaps) {
     }

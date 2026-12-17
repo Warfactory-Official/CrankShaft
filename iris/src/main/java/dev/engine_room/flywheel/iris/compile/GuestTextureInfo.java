@@ -1,9 +1,9 @@
 package dev.engine_room.flywheel.iris.compile;
 
 import com.mojang.renderpearl.api.textures.GpuTexture;
+import dev.engine_room.flywheel.compat.backend.GameTexture;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.backend.engine.BindlessSlots;
-import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureManager;
 import org.lwjgl.opengl.GL15C;
@@ -46,7 +46,7 @@ public final class GuestTextureInfo {
         }
         for (int i = 0; i < count; i++) {
             int slot = i + BindlessSlots.FIRST_MATERIAL_SLOT;
-            AbstractTexture texture = textureManager.getTexture(BindlessSlots.key(i).texture());
+            GameTexture texture = textureManager.getTexture(BindlessSlots.key(i).texture());
             GpuTexture gpu = texture.getTextureView().texture();
             if (written[slot] == gpu) {
                 continue;
