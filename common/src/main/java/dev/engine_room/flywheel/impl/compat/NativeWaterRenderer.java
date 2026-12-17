@@ -1,22 +1,19 @@
 package dev.engine_room.flywheel.impl.compat;
 
-import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
+import dev.engine_room.flywheel.backend.compile.NativeLayerSource;
+import org.jspecify.annotations.Nullable;
 
 /**
- * DH renderer-local access to the native linked stages and per-frame shader state. Render thread only.
+ * DH renderer-local state of its native water layer draw. Render thread only.
  */
 public interface NativeWaterRenderer {
+    /**
+     * Requests what the layer draw needs; whether it is built.
+     */
     boolean flywheel$waterReady();
 
-    NativeWaterShaders flywheel$waterShaders();
-
     /**
-     * Sets up the native uniforms while keeping every replay at the same temporal jitter sample.
+     * Vulkan: the native transparent pipeline as the layer rebuilds it; null before its first draw.
      */
-    void flywheel$prepareWater(DhApiRenderParam params);
-
-    /**
-     * Restores renderer-local temporal state after all producer passes.
-     */
-    void flywheel$finishWater();
+    @Nullable NativeLayerSource flywheel$layerSource();
 }

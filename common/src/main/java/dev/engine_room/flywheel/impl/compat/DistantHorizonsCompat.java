@@ -2,12 +2,7 @@ package dev.engine_room.flywheel.impl.compat;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.renderpearl.api.GpuFormat;
-import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
-import com.mojang.renderpearl.backend.opengl.FrameBufferCache;
-import com.mojang.renderpearl.backend.opengl.GlTexture;
-import com.mojang.renderpearl.backend.opengl.GlTextureView;
 import com.seibel.distanthorizons.api.DhApi;
 import com.seibel.distanthorizons.api.enums.config.EDhApiDepthRange;
 import com.seibel.distanthorizons.api.enums.config.EDhApiRenderingEngine;
@@ -20,11 +15,13 @@ import com.seibel.distanthorizons.api.interfaces.render.IDhApiBlazeTextureWrappe
 import com.seibel.distanthorizons.api.interfaces.render.IDhApiRenderProxy;
 import com.seibel.distanthorizons.api.interfaces.world.IDhApiLevelWrapper;
 import com.seibel.distanthorizons.api.interfaces.world.IDhApiWorldProxy;
+import com.seibel.distanthorizons.api.methods.events.abstractEvents.DhApiAfterColorDepthTextureCreatedEvent;
 import com.seibel.distanthorizons.api.methods.events.abstractEvents.DhApiAfterRenderEvent;
 import com.seibel.distanthorizons.api.methods.events.abstractEvents.DhApiBeforeApplyShaderRenderEvent;
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiCancelableEventParam;
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiEventParam;
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
+import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiTextureCreatedParam;
 import com.seibel.distanthorizons.api.objects.DhApiResult;
 import com.seibel.distanthorizons.api.objects.data.DhApiTerrainDataPoint;
 import com.seibel.distanthorizons.common.render.blaze.postProcessing.BlazeVanillaFadeRenderer;
@@ -38,6 +35,7 @@ import dev.engine_room.flywheel.backend.engine.far.FarDepth;
 import dev.engine_room.flywheel.impl.far.FarVisuals;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
+import dev.engine_room.flywheel.backend.gl.GlForeignTexture;
 import dev.engine_room.flywheel.impl.BackendManagerImpl;
 import dev.engine_room.flywheel.impl.visualization.VisualizationManagerImpl;
 import dev.engine_room.flywheel.lib.util.ShadersModHelper;
@@ -49,19 +47,22 @@ import org.joml.Matrix4f;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 public final class DistantHorizonsCompat {
     public static final boolean ACTIVE = CompatMod.DISTANT_HORIZONS.isLoaded;
     private static volatile @Nullable Boolean appliedIgnore;
     private static Runnable opaque = () -> {
     };
-    #if MC >= 26.3
-    private static boolean solidTerrainPhase;
-    #endif
+    private static @Nullable Supplier<GpuTextureView> apiDepth;
+    // Unset beside an Iris API without a DH water host. Its signature names DH API types: no default lambda here.
+    private static @Nullable ShaderpackWater shaderpackWater;
+    private static @Nullable Runnable opaqueSeam;
 
     private DistantHorizonsCompat() {
     }
@@ -71,7 +72,7 @@ public final class DistantHorizonsCompat {
             #if MC >= 26.3
             ShaderWarmup.registerNativeResources(LodCompat::warmGpuResources);
             #endif
-            DhStaticVisuals.registerNative(new DhStaticDrawProvider());
+            DhStaticVisuals.registerNative(new DhStaticDrawProvider(), new VkDhStaticDrawProvider());
             Internals.bind();
         }
     }
@@ -124,21 +125,58 @@ public final class DistantHorizonsCompat {
         opaque = draw;
     }
 
-    #if MC >= 26.3
     /**
-     * Marks vanilla's solid execution on the render thread; DH's 26.3 render belongs to prepareTranslucents.
+     * Registers the shaderpack host of DH's transparent terrain pass, on the render thread.
      */
-    public static void solidTerrainPhase(boolean active) {
-        solidTerrainPhase = active;
+    public static void registerShaderpackWater(ShaderpackWater water) {
+        shaderpackWater = water;
     }
 
     /**
-     * Whether DH's obsolete opaque-layer invocation must be skipped, before its render-thread tasks run.
+     * Under a shaderpack, hands DH's transparent terrain pass to the registered {@link ShaderpackWater}. Render
+     * thread, in place of that pass.
      */
-    public static boolean solidTerrainPhase() {
-        return solidTerrainPhase;
+    public static boolean replayShaderpackWater(DhApiRenderParam params, Runnable nativeWater) {
+        return shaderpackWater != null && shaderpackWater.replay(params, nativeWater);
     }
-    #endif
+
+    /**
+     * Replays DH's transparent terrain pass under a shaderpack.
+     */
+    public interface ShaderpackWater {
+        /**
+         * {@code nativeWater} draws DH's transparent terrain pass; {@code false} leaves that pass to DH.
+         */
+        boolean replay(DhApiRenderParam params, Runnable nativeWater);
+    }
+
+    /**
+     * Registers the LoD terrain depth of an API render definition, which owns DH's terrain textures (Iris 1.12), on
+     * the render thread. Read on the render thread while that definition renders.
+     */
+    public static void registerApiDepth(Supplier<GpuTextureView> depth) {
+        apiDepth = depth;
+    }
+
+    /**
+     * DH begins its last opaque terrain pass; {@code closed} runs once from {@link #opaqueClosed}. Render thread.
+     */
+    public static void beginOpaque(Runnable closed) {
+        opaqueSeam = closed;
+    }
+
+    /**
+     * The opaque terrain of the pass begun by {@link #beginOpaque} is complete: called after DH's terrain renderer
+     * returns, and earlier by an API render definition before it copies that depth for its shaderpack (Iris 1.12's
+     * {@code dhDepthTex1}). Runs the pending seam, if any. Render thread.
+     */
+    public static void opaqueClosed() {
+        Runnable seam = opaqueSeam;
+        if (seam != null) {
+            opaqueSeam = null;
+            seam.run();
+        }
+    }
 
     /**
      * DH's opaque terrain is complete; retained surfaces, generic objects and water have not drawn.
@@ -161,10 +199,8 @@ public final class DistantHorizonsCompat {
         }
     }
 
-    static void releaseFadeMaskView(GpuTexture texture) {
-        if (ACTIVE) {
-            Internals.releaseFadeMaskView(texture);
-        }
+    static void releaseFadeMaskView() {
+        if (DistantHorizonsFade.lent()) Internals.releaseFadeMaskView();
     }
 
     public static CompletableFuture<LodSurface> surface(ClientLevel level, Heightmap.Types type, int minX, int minZ,
@@ -174,39 +210,46 @@ public final class DistantHorizonsCompat {
 
     private static final class Internals {
         private static final int SECTION = 64;
-        // Compat with DH 3.3.x: reads run on the calling thread (DhApiTerrainDataRepoMixin), and the repository keeps a
+        // Compat with DH 3.4.1: reads run on the calling thread (DhApiTerrainDataRepoMixin), and the repository keeps a
         // connection per thread until the level closes => fixed threads.
         private static final ExecutorService READS = Executors.newFixedThreadPool(2,
                 Thread.ofPlatform().daemon().name("CrankShaft LoD read ", 0).factory());
 
         private static @Nullable DhApiRenderParam applied;
-        private static @Nullable GlTextureView glDepth;
+        // DH's OPEN_GL engine owns these texture names.
+        private static final GlForeignTexture GL_COLOR = new GlForeignTexture("Distant Horizons colour");
+        private static final GlForeignTexture GL_DEPTH = new GlForeignTexture("Distant Horizons depth");
+        // The size of DH's colour and depth textures, as it last (re)created them.
+        private static int textureWidth;
+        private static int textureHeight;
 
         static void refreshStaticContainers() {
             RenderBlockCacheCsvHandler.INSTANCE.onConfigTimeout();
         }
 
         static void destroyGpuResources() {
-            if (glDepth != null) {
-                glDepth.close();
-                glDepth = null;
-            }
+            GL_COLOR.close();
+            GL_DEPTH.close();
         }
 
-        static void releaseFadeMaskView(GpuTexture texture) {
-            if (DhApi.Delayed.renderProxy.getRenderingEngine() != EDhApiRenderingEngine.BLAZE_3D) {
-                return;
-            }
-            // Compat with DH 3.3.4: its fade wrapper creates an extra view/sampler but has no shutdown release.
+        // Compat with DH 3.4.1: its fade wrapper keeps a view and sampler of the mask it was last handed, with no
+        // shutdown release; a render definition override (a shaderpack's) stops the fade, leaving the view on a mask
+        // replaced since.
+        static void releaseFadeMaskView() {
             var wrapper = BlazeVanillaFadeRenderer.INSTANCE.mcDepthTextureWrapper;
-            var view = wrapper.getTextureView();
-            if (view != null && view.texture() == texture) {
-                view.close();
-                wrapper.getTextureSampler().close();
-            }
+            wrapper.getTextureView().close();
+            wrapper.getTextureSampler().close();
         }
 
         static void bind() {
+            DhApi.events.bind(DhApiAfterColorDepthTextureCreatedEvent.class,
+                    new DhApiAfterColorDepthTextureCreatedEvent() {
+                        @Override
+                        public void onResize(DhApiEventParam<DhApiTextureCreatedParam> event) {
+                            textureWidth = event.value.newWidth;
+                            textureHeight = event.value.newHeight;
+                        }
+                    });
             DhApi.events.bind(DhApiBeforeApplyShaderRenderEvent.class, new DhApiBeforeApplyShaderRenderEvent() {
                 @Override
                 public void beforeRender(DhApiCancelableEventParam<DhApiRenderParam> event) {
@@ -320,16 +363,27 @@ public final class DistantHorizonsCompat {
             if (far == null || !FarVisuals.available()) return;
             IDhApiRenderProxy proxy = DhApi.Delayed.renderProxy;
             var engine = proxy.getRenderingEngine();
-            // Compat with DH 3.3.5: an API render definition (Iris 1.12) owns the terrain textures.
-            if (engine != EDhApiRenderingEngine.OPEN_GL && engine != EDhApiRenderingEngine.BLAZE_3D) return;
+            GpuTextureView terrainDepth;
+            if (engine == EDhApiRenderingEngine.BLAZE_3D || engine == EDhApiRenderingEngine.OPEN_GL) {
+                terrainDepth = depthView(proxy);
+            } else {
+                // Compat with DH 3.4.1: an API render definition owns the terrain textures; without a registered
+                // host, far visuals cannot draw under it.
+                if (apiDepth == null) {
+                    if (far.prepared()) {
+                        throw new IllegalStateException(
+                                "Far visuals prepared under an unhosted DH API render definition");
+                    }
+                    return;
+                }
+                terrainDepth = apiDepth.get();
+            }
             RenderTarget main = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-            int terrainDepth = engine == EDhApiRenderingEngine.BLAZE_3D
-                    ? glId(proxy.getDhDepthTextureBlazeWrapper()) : payload(proxy.getDhDepthTextureGlId());
             Matrix4f terrainProjection = DistantHorizonsFade.joml(param.dhProjectionMatrix)
                                                             .mul(DistantHorizonsFade.joml(param.dhModelViewMatrix))
                                                             .mul(DistantHorizonsFade.joml(param.mcModelViewMatrix)
                                                                                     .invert());
-            far.afterOpaque(new FarDepth(terrainDepth, 0,
+            far.afterOpaque(new FarDepth(terrainDepth, null,
                     main.width, main.height, terrainProjection, DistantHorizonsFade.joml(param.mcProjectionMatrix),
                     proxy.getDepthRange() == EDhApiDepthRange.ZERO_TO_POS_ONE,
                     proxy.getDepthDirection().farDepth < 0.5f,
@@ -349,20 +403,30 @@ public final class DistantHorizonsCompat {
             if (far == null || far.size() == 0) {
                 return;
             }
-            far.draw(farHost(param));
+            var host = farHost(param);
+            if (DhApi.Delayed.renderProxy.getRenderingEngine() == EDhApiRenderingEngine.OPEN_GL) {
+                far.drawForeignGl(host);
+            } else {
+                far.draw(host);
+            }
         }
 
         private static FarHost farHost(DhApiRenderParam param) {
             IDhApiRenderProxy proxy = DhApi.Delayed.renderProxy;
             RenderTarget main = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-            int colour;
-            int depth;
-            if (proxy.getRenderingEngine() == EDhApiRenderingEngine.BLAZE_3D) {
-                colour = glId(proxy.getDhColorTextureBlazeWrapper());
-                depth = glId(proxy.getDhDepthTextureBlazeWrapper());
+            GpuTextureView colour;
+            GpuTextureView depth;
+            var engine = proxy.getRenderingEngine();
+            if (engine == EDhApiRenderingEngine.BLAZE_3D) {
+                colour = view(proxy.getDhColorTextureBlazeWrapper());
+                depth = depthView(proxy);
+            } else if (engine == EDhApiRenderingEngine.OPEN_GL) {
+                colour = GL_COLOR.view(payload(proxy.getDhColorTextureGlId()), textureWidth, textureHeight);
+                depth = depthView(proxy);
             } else {
-                colour = payload(proxy.getDhColorTextureGlId());
-                depth = payload(proxy.getDhDepthTextureGlId());
+                // An API render definition's shaderpack writes its own colour targets.
+                colour = null;
+                depth = Objects.requireNonNull(apiDepth, "DH API render definition without a registered host").get();
             }
             Matrix4f viewToHostClip = DistantHorizonsFade.joml(param.dhProjectionMatrix)
                                                          .mul(DistantHorizonsFade.joml(param.dhModelViewMatrix))
@@ -375,35 +439,13 @@ public final class DistantHorizonsCompat {
 
         private static GpuTextureView depthView(IDhApiRenderProxy proxy) {
             if (proxy.getRenderingEngine() == EDhApiRenderingEngine.BLAZE_3D) {
-                return (GpuTextureView) ((Object[]) payload(proxy.getDhDepthTextureBlazeWrapper())
-                        .getWrappedMcObject())[1];
+                return view(proxy.getDhDepthTextureBlazeWrapper());
             }
-            int id = payload(proxy.getDhDepthTextureGlId());
-            RenderTarget main = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-            GlTextureView view = glDepth;
-            if (view == null || view.glId() != id || view.getWidth(0) != main.width
-                    || view.getHeight(0) != main.height) {
-                if (view != null) {
-                    view.close();
-                }
-                view = glDepth = wrapForeign(id, main.width, main.height);
-            }
-            return view;
+            return GL_DEPTH.view(payload(proxy.getDhDepthTextureGlId()), textureWidth, textureHeight);
         }
 
-        private static GlTextureView wrapForeign(int id, int width, int height) {
-            // DH owns the texture ID; only the view is released when its size or ID changes.
-            FrameBufferCache unused = new FrameBufferCache();
-            GlTexture texture = new GlTexture(GpuTexture.USAGE_TEXTURE_BINDING, "Distant Horizons depth",
-                    GpuFormat.D32_FLOAT, width, height, 1, 1, id, unused) {
-            };
-            return new GlTextureView(texture, 0, 1, unused) {
-            };
-        }
-
-        private static int glId(DhApiResult<IDhApiBlazeTextureWrapper> wrapper) {
-            return ((GlTexture) ((GpuTextureView) ((Object[]) payload(wrapper).getWrappedMcObject())[1]).texture())
-                    .glId();
+        private static GpuTextureView view(DhApiResult<IDhApiBlazeTextureWrapper> wrapper) {
+            return (GpuTextureView) ((Object[]) payload(wrapper).getWrappedMcObject())[1];
         }
 
         private static <T> T payload(DhApiResult<T> result) {

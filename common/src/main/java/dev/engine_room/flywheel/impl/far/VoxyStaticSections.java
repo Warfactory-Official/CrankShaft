@@ -5,6 +5,7 @@ import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.backend.compile.FlwPrograms;
 import dev.engine_room.flywheel.backend.compile.AsyncGlProgram;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import dev.engine_room.flywheel.backend.engine.far.FarBuffer;
 import dev.engine_room.flywheel.backend.engine.far.FarGlState;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
@@ -287,14 +288,14 @@ public final class VoxyStaticSections implements AutoCloseable {
         boolean first = section.boundMembers == 0;
         boolean last = section.boundMembers == 1;
         int xBounds = updateBoundAxis(section, 0,
-                Mth.clamp(Mth.floor((bounds.minX() - x) / scale), 0, 31),
-                Mth.clamp(Mth.ceil((bounds.maxX() - x) / scale) - 1, 0, 31), add, first, last);
+                Math.clamp(Mth.floor((bounds.minX() - x) / scale), 0, 31),
+                Math.clamp(Mth.ceil((bounds.maxX() - x) / scale) - 1, 0, 31), add, first, last);
         int yBounds = updateBoundAxis(section, 1,
-                Mth.clamp(Mth.floor((bounds.minY() - y) / scale), 0, 31),
-                Mth.clamp(Mth.ceil((bounds.maxY() - y) / scale) - 1, 0, 31), add, first, last);
+                Math.clamp(Mth.floor((bounds.minY() - y) / scale), 0, 31),
+                Math.clamp(Mth.ceil((bounds.maxY() - y) / scale) - 1, 0, 31), add, first, last);
         int zBounds = updateBoundAxis(section, 2,
-                Mth.clamp(Mth.floor((bounds.minZ() - z) / scale), 0, 31),
-                Mth.clamp(Mth.ceil((bounds.maxZ() - z) / scale) - 1, 0, 31), add, first, last);
+                Math.clamp(Mth.floor((bounds.minZ() - z) / scale), 0, 31),
+                Math.clamp(Mth.ceil((bounds.maxZ() - z) / scale) - 1, 0, 31), add, first, last);
         section.bounds = xBounds | yBounds | zBounds;
         section.boundMembers += add ? 1 : -1;
     }
@@ -610,7 +611,8 @@ public final class VoxyStaticSections implements AutoCloseable {
                 GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 2, viewport.visibilityBuffer.id);
                 hashBuffer.bindStorage(3);
                 groupBuffer.bindStorage(4);
-                GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 5, meshes.templateBuffer());
+                GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 5,
+                        ((GlBuffer) meshes.templateBuffer()).handle());
                 partitionBuffer.bindStorage(6);
                 countBuffer.bindStorage(7);
                 commandBuffer.bindStorage(8);
@@ -645,7 +647,8 @@ public final class VoxyStaticSections implements AutoCloseable {
         try (var _ = FarGlState.capture()) {
             GlCompat.pushDebugGroup("far/static_voxy_draw");
             try {
-                provider.draw(meshes, drawPackets, mappingBuffer.handle(), clipBuffer.handle(), pipeline, viewport);
+                provider.draw(meshes, drawPackets, mappingBuffer.gpuBuffer(), clipBuffer.gpuBuffer(), pipeline,
+                        viewport);
             } finally {
                 GlCompat.popDebugGroup();
             }
@@ -691,7 +694,8 @@ public final class VoxyStaticSections implements AutoCloseable {
         try (var _ = FarGlState.capture()) {
             GlCompat.pushDebugGroup("far/static_voxy_near");
             try {
-                provider.draw(meshes, mainBatches, mappingBuffer.handle(), clipBuffer.handle(), pipeline, viewport);
+                provider.draw(meshes, mainBatches, mappingBuffer.gpuBuffer(), clipBuffer.gpuBuffer(), pipeline,
+                        viewport);
             } finally {
                 GlCompat.popDebugGroup();
             }
@@ -713,7 +717,7 @@ public final class VoxyStaticSections implements AutoCloseable {
             try {
                 selectMainPages(context.camera().position());
                 if (mainBatches.isEmpty()) return;
-                provider.drawMain(meshes, mainBatches, mappingBuffer.handle(), clipBuffer.handle(), pipeline,
+                provider.drawMain(meshes, mainBatches, mappingBuffer.gpuBuffer(), clipBuffer.gpuBuffer(), pipeline,
                         currentViewport, context);
                 mainDrawEpoch = epoch;
             } finally {
@@ -768,8 +772,8 @@ public final class VoxyStaticSections implements AutoCloseable {
             int count = words.size() / 5;
             mainCommands.write((long) firstWord * 4, words.elements(), words.size());
             counts[counter] = count;
-            mainBatches.add(new FarStaticDraw.DrawBatch(entry.getIntKey(), mainCommands.handle(),
-                    (long) firstWord * 4, mainCounts.handle(), (long) counter * 4, count));
+            mainBatches.add(new FarStaticDraw.DrawBatch(entry.getIntKey(), mainCommands.gpuBuffer(),
+                    (long) firstWord * 4, mainCounts.gpuBuffer(), (long) counter * 4, count));
             firstWord += words.size();
             counter++;
         }
@@ -855,8 +859,8 @@ public final class VoxyStaticSections implements AutoCloseable {
         for (var entry : partitions.int2ObjectEntrySet()) {
             var partition = entry.getValue();
             if (partition.groups != 0) {
-                batches.add(new FarStaticDraw.DrawBatch(entry.getIntKey(), commandBuffer.handle(),
-                        (long) partition.first * 20, countBuffer.handle(), (long) entry.getIntKey() * 4,
+                batches.add(new FarStaticDraw.DrawBatch(entry.getIntKey(), commandBuffer.gpuBuffer(),
+                        (long) partition.first * 20, countBuffer.gpuBuffer(), (long) entry.getIntKey() * 4,
                         partition.groups));
             }
         }
@@ -927,8 +931,8 @@ public final class VoxyStaticSections implements AutoCloseable {
                         jobWords[at + 2] = group.clip;
                         jobWords[at + 3] = command++;
                     }
-                    pendingBatches.add(new FarStaticDraw.DrawBatch(entry.getIntKey(), pendingCommands.handle(),
-                            (long) first * 20, 0, 0, command - first));
+                    pendingBatches.add(new FarStaticDraw.DrawBatch(entry.getIntKey(), pendingCommands.gpuBuffer(),
+                            (long) first * 20, null, 0, command - first));
                 }
                 pendingCommands.write(0, commandWords, commandWords.length);
                 pendingJobs.write(0, jobWords, jobWords.length);

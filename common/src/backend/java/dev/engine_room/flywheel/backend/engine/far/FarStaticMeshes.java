@@ -20,6 +20,7 @@ import net.minecraft.core.Vec3i;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
 
@@ -54,10 +55,11 @@ public final class FarStaticMeshes {
     public static final int CARDINAL_ENTITY = 16;
     public static final int CARDINAL_CHUNK = 32;
 
-    private final Uploads vertices = new Uploads();
-    private final Uploads indices = new Uploads();
-    private final Uploads instanceData = new Uploads();
-    private final Uploads templateData = new Uploads();
+    private final FarGpu gpu;
+    private final Uploads vertices;
+    private final Uploads indices;
+    private final Uploads instanceData;
+    private final Uploads templateData;
     private final FarRanges vertexRanges = new FarRanges();
     private final FarRanges indexRanges = new FarRanges();
     private final Map<TemplateKey, LiveTemplate> templateKeys = new HashMap<>();
@@ -73,11 +75,24 @@ public final class FarStaticMeshes {
     private long generation;
     private boolean resetPending;
 
-    public FarStaticMeshes() {
+    public FarStaticMeshes(FarGpu gpu) {
+        this.gpu = gpu;
+        vertices = new Uploads(gpu);
+        indices = new Uploads(gpu);
+        instanceData = new Uploads(gpu);
+        templateData = new Uploads(gpu);
     }
 
-    public FarStaticMeshes(Listener listener) {
+    public FarStaticMeshes(FarGpu gpu, Listener listener) {
+        this(gpu);
         addListener(listener);
+    }
+
+    /**
+     * The device holding these buffers; host draws of them record into it.
+     */
+    public FarGpu gpu() {
+        return gpu;
     }
 
     /**
@@ -299,20 +314,20 @@ public final class FarStaticMeshes {
         return templates.size();
     }
 
-    public int vertexBuffer() {
-        return vertices.buffer.handle();
+    public GpuBuffer vertexBuffer() {
+        return vertices.buffer.gpuBuffer();
     }
 
-    public int indexBuffer() {
-        return indices.buffer.handle();
+    public GpuBuffer indexBuffer() {
+        return indices.buffer.gpuBuffer();
     }
 
-    public int instanceBuffer() {
-        return instanceData.buffer.handle();
+    public GpuBuffer instanceBuffer() {
+        return instanceData.buffer.gpuBuffer();
     }
 
-    public int templateBuffer() {
-        return templateData.buffer.handle();
+    public GpuBuffer templateBuffer() {
+        return templateData.buffer.gpuBuffer();
     }
 
     public void clear() {
@@ -632,11 +647,15 @@ public final class FarStaticMeshes {
     }
 
     private static final class Uploads {
-        private final FarBuffer buffer = new FarBuffer();
+        private final FarGpu.Buffer buffer;
         private final List<Span> spans = new ArrayList<>();
         private @Nullable MemoryBlock staging;
         private long used;
         private long required;
+
+        private Uploads(FarGpu gpu) {
+            buffer = gpu.buffer();
+        }
 
         private long allocate(long offset, long bytes) {
             long next = used + bytes;

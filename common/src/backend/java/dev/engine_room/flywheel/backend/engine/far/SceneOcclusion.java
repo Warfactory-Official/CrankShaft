@@ -1,7 +1,6 @@
 package dev.engine_room.flywheel.backend.engine.far;
 
 import dev.engine_room.flywheel.api.backend.RenderContext;
-import dev.engine_room.flywheel.backend.compile.IndirectPrograms;
 import dev.engine_room.flywheel.backend.gl.shader.GlProgram;
 import dev.engine_room.flywheel.lib.util.LevelAttached;
 import net.minecraft.world.level.LevelAccessor;
@@ -31,7 +30,7 @@ public final class SceneOcclusion {
 
     private final Matrix4f projection = new Matrix4f();
     private @Nullable FarOcclusion pyramid;
-    private @Nullable IndirectPrograms programs;
+    private @Nullable Object programs;
     private @Nullable View view;
     private long farWork;
     private int farMode;
@@ -98,15 +97,24 @@ public final class SceneOcclusion {
      */
     public @Nullable View capture(FarDepth source) {
         if (view != null || !requested()) return view;
-        var current = IndirectPrograms.get();
+        var current = FarOcclusion.programs();
         if (programs != current) {
             deleteGpu();
-            pyramid = new FarOcclusion();
+            pyramid = FarOcclusion.create();
             programs = current;
         }
         if (!pyramid.capture(source, projection)) return null;
         return view = new View(pyramid, source.width(), source.height(), pyramid.levels(),
                 new Matrix4f(projection));
+    }
+
+    /**
+     * {@link #capture} outside any far device scope, borrowing only the state the capture touches.
+     */
+    public @Nullable View captureStandalone(FarDepth source) {
+        try (var _ = FarOcclusion.borrowState()) {
+            return capture(source);
+        }
     }
 
     public @Nullable View view() {
@@ -145,8 +153,15 @@ public final class SceneOcclusion {
             this.projection = projection;
         }
 
+        public void bind(FarGpu gpu) {
+            pyramid.bind(gpu);
+        }
+
+        /**
+         * Binds the pyramid for the GL live-instance cullers.
+         */
         public void bind() {
-            pyramid.bind();
+            ((FarGlOcclusion) pyramid).bindForCull();
         }
 
         public int texture() {

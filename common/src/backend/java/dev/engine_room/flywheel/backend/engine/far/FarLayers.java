@@ -1,18 +1,6 @@
 package dev.engine_room.flywheel.backend.engine.far;
 
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
-import dev.engine_room.flywheel.backend.compile.FarPrograms;
-import dev.engine_room.flywheel.backend.gl.GlCompat;
-import dev.engine_room.flywheel.backend.gl.shader.GlProgram;
 import org.jspecify.annotations.Nullable;
-import org.lwjgl.opengl.GL11C;
-import org.lwjgl.opengl.GL13C;
-import org.lwjgl.opengl.GL15C;
-import org.lwjgl.opengl.GL30C;
-import org.lwjgl.opengl.GL33C;
-import org.lwjgl.opengl.GL42C;
-import org.lwjgl.opengl.GL43C;
-import org.lwjgl.opengl.GL45C;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -30,20 +18,30 @@ final class FarLayers implements AutoCloseable {
     static final int SCRATCH_SIZE = 1024;
     static final int STATUS_BYTES = 96;
     static final int BAKE_HALO = FarAtlas.ALIGN;
-    private static final int[] FORMATS = {GL30C.GL_RGBA16F, FarAtlas.LAYERED_NORMAL_FORMAT, GL30C.GL_RGBA16F,
-            GL30C.GL_RG32F, GL30C.GL_RGBA32UI, GL30C.GL_R32UI};
-    private final FarAtlas atlas = new FarAtlas(true);
-    private final FarBuffer descriptors = new FarBuffer();
-    private final FarBuffer rectangles = new FarBuffer();
-    private final FarBuffer surfaces = new FarBuffer();
+    // Image and sampler units, as layer_sample.glsl and layer_copy.glsl declare them.
+    private static final int[] PLANES = {FarAtlas.COLOR, FarAtlas.NORMAL, FarAtlas.LIGHT, FarAtlas.AUX,
+            FarAtlas.MATERIAL, FarAtlas.SURFACE};
+    private final FarGpu gpu;
+    private final FarAtlas atlas;
+    private final FarGpu.Buffer descriptors;
+    private final FarGpu.Buffer rectangles;
+    private final FarGpu.Buffer surfaces;
     private final FarRanges descriptorSlots = new FarRanges();
     private final FarRanges rectSlots = new FarRanges();
     private final FarRanges surfaceSlots = new FarRanges();
     private final List<Bake> active = new ArrayList<>();
     private final Map<Object, List<Tile>> cache = new HashMap<>();
     private final Map<Tile, Integer> references = new IdentityHashMap<>();
-    private final FarReadback readback = new FarReadback();
-    private final int vertexArray = GL45C.glCreateVertexArrays();
+    private final FarGpu.Readback readback;
+
+    FarLayers(FarGpu gpu) {
+        this.gpu = gpu;
+        atlas = new FarAtlas(gpu, true);
+        descriptors = gpu.buffer();
+        rectangles = gpu.buffer();
+        surfaces = gpu.buffer();
+        readback = gpu.readback();
+    }
 
     static int headOffset(int level) {
         int offset = 0;
@@ -66,12 +64,19 @@ final class FarLayers implements AutoCloseable {
         return active.isEmpty();
     }
 
+    /**
+     * Whether any layered tile was ever published, so its atlas planes exist.
+     */
+    boolean published() {
+        return atlas.allocated();
+    }
+
     Bake reserve(int sources) {
         long surfaceBytes = (long) sources * SURFACE_BYTES;
-        if (surfaceBytes > GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE) {
+        if (surfaceBytes > gpu.maxStorageBlock()) {
             throw new IllegalStateException("Far layered bake source table exceeds the shader storage block limit");
         }
-        var bake = new Bake(sources);
+        var bake = new Bake(gpu, sources);
         active.add(bake);
         return bake;
     }
@@ -80,40 +85,35 @@ final class FarLayers implements AutoCloseable {
         readback.poll();
     }
 
-    void finish(Bake bake, FarPrograms programs, Consumer<Bake> completed) {
+    void finish(Bake bake, Consumer<Bake> completed) {
         bake.bind();
-        var sort = programs.layerSort();
-        sort.bind();
-        sort.setBool("certifyQuads", true);
-        sort.setUInt("sourceCount", bake.sourceCount);
-        GL43C.glDispatchCompute((bake.sourceCount + 255) / 256, 1, 1);
-        GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
-        sort.setBool("certifyQuads", false);
-        sort.setUInt("pixelCount", SCRATCH_SIZE * SCRATCH_SIZE);
-        sort.setBool("sourceOrder", true);
-        sort.setBool("countLayers", true);
-        GL43C.glDispatchCompute(SCRATCH_SIZE * SCRATCH_SIZE / 256, 1, 1);
-        GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
-        var mip = programs.layerMip();
+        gpu.kernelBool(FarKernel.LAYER_SORT, "certifyQuads", true);
+        gpu.kernelUInt(FarKernel.LAYER_SORT, "sourceCount", bake.sourceCount);
+        gpu.dispatch(FarKernel.LAYER_SORT, (bake.sourceCount + 255) / 256);
+        gpu.barrier(FarGpu.BARRIER_STORAGE);
+        gpu.kernelBool(FarKernel.LAYER_SORT, "certifyQuads", false);
+        gpu.kernelUInt(FarKernel.LAYER_SORT, "pixelCount", SCRATCH_SIZE * SCRATCH_SIZE);
+        gpu.kernelBool(FarKernel.LAYER_SORT, "sourceOrder", true);
+        gpu.kernelBool(FarKernel.LAYER_SORT, "countLayers", true);
+        gpu.dispatch(FarKernel.LAYER_SORT, SCRATCH_SIZE * SCRATCH_SIZE / 256);
+        gpu.barrier(FarGpu.BARRIER_STORAGE);
         for (int level = 1; level < FarAtlas.LEVELS; level++) {
             int width = SCRATCH_SIZE >> level;
-            mip.bind();
-            mip.setUInt("level", level);
-            mip.setUInt("capacity", bake.capacity);
-            mip.setUInt("inputOffset", headOffset(level - 1));
-            mip.setUInt("outputOffset", headOffset(level));
-            mip.setUInt("width", width);
-            mip.setUInt("pixelCount", width * width);
-            GL43C.glDispatchCompute((width * width + 255) / 256, 1, 1);
-            GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+            gpu.kernelUInt(FarKernel.LAYER_MIP, "level", level);
+            gpu.kernelUInt(FarKernel.LAYER_MIP, "capacity", bake.capacity);
+            gpu.kernelUInt(FarKernel.LAYER_MIP, "inputOffset", headOffset(level - 1));
+            gpu.kernelUInt(FarKernel.LAYER_MIP, "outputOffset", headOffset(level));
+            gpu.kernelUInt(FarKernel.LAYER_MIP, "width", width);
+            gpu.kernelUInt(FarKernel.LAYER_MIP, "pixelCount", width * width);
+            gpu.dispatch(FarKernel.LAYER_MIP, (width * width + 255) / 256);
+            gpu.barrier(FarGpu.BARRIER_STORAGE);
         }
-        sort.bind();
-        sort.setUInt("pixelCount", headOffset(FarAtlas.LEVELS - 1) + 4096);
-        sort.setBool("sourceOrder", false);
-        sort.setBool("countLayers", false);
-        GL43C.glDispatchCompute((headOffset(FarAtlas.LEVELS - 1) + 4096 + 255) / 256, 1, 1);
-        GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
-        readback.request(bake.status.handle(), 0, STATUS_BYTES, data -> {
+        gpu.kernelUInt(FarKernel.LAYER_SORT, "pixelCount", headOffset(FarAtlas.LEVELS - 1) + 4096);
+        gpu.kernelBool(FarKernel.LAYER_SORT, "sourceOrder", false);
+        gpu.kernelBool(FarKernel.LAYER_SORT, "countLayers", false);
+        gpu.dispatch(FarKernel.LAYER_SORT, (headOffset(FarAtlas.LEVELS - 1) + 4096 + 255) / 256);
+        gpu.barrier(FarGpu.BARRIER_STORAGE);
+        readback.request(bake.status, 0, STATUS_BYTES, data -> {
             if (bake.closed) return;
             bake.overflow = data.getInt(4) != 0;
             if (!bake.overflow) {
@@ -128,7 +128,7 @@ final class FarLayers implements AutoCloseable {
         });
     }
 
-    void compare(Bake bake, Object key, int[] extent, int[] scratch, FarPrograms programs) {
+    void compare(Bake bake, Object key, int[] extent, int[] scratch) {
         bake.comparisonRequested = true;
         var candidates = cache.getOrDefault(key, List.of()).stream()
                               .filter(tile -> tile.sourceCount == bake.sourceCount && tile.ranks == bake.ranks
@@ -140,22 +140,20 @@ final class FarLayers implements AutoCloseable {
         candidates.forEach(tile -> references.merge(tile, 1, Integer::sum));
         bake.compares.ensure(candidates.size() * 4L);
         bake.compares.write(0, new int[candidates.size()], candidates.size());
-        var program = programs.layerCompare();
-        bind(program);
-        bake.heads.bindStorage(13);
-        bake.nodes.bindStorage(14);
-        bake.source.bindStorage(9);
-        bake.compares.bindStorage(11);
-        program.bind();
-        GL30C.glUniform3ui(program.getUniformLocation("extent"), extent[0], extent[1], extent[2]);
-        GL30C.glUniform3ui(program.getUniformLocation("scratch"), scratch[0], scratch[1], scratch[2]);
+        bind();
+        gpu.storage(13, bake.heads);
+        gpu.storage(14, bake.nodes);
+        gpu.storage(9, bake.source);
+        gpu.storage(11, bake.compares);
+        gpu.kernelUVec3(FarKernel.LAYER_COMPARE, "extent", extent[0], extent[1], extent[2]);
+        gpu.kernelUVec3(FarKernel.LAYER_COMPARE, "scratch", scratch[0], scratch[1], scratch[2]);
         for (int i = 0; i < candidates.size(); i++) {
-            program.setUInt("candidate", candidates.get(i).slot);
-            program.setUInt("resultIndex", i);
-            GL43C.glDispatchCompute(FarAtlas.LEVELS * 6, 1, 1);
+            gpu.kernelUInt(FarKernel.LAYER_COMPARE, "candidate", candidates.get(i).slot);
+            gpu.kernelUInt(FarKernel.LAYER_COMPARE, "resultIndex", i);
+            gpu.dispatch(FarKernel.LAYER_COMPARE, FarAtlas.LEVELS * 6);
         }
-        GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
-        readback.request(bake.compares.handle(), 0, candidates.size() * 4, data -> {
+        gpu.barrier(FarGpu.BARRIER_STORAGE);
+        readback.request(bake.compares, 0, candidates.size() * 4, data -> {
             if (!bake.closed) {
                 for (int i = 0; i < candidates.size(); i++) {
                     if (data.getInt(i * 4) == 0) {
@@ -170,8 +168,7 @@ final class FarLayers implements AutoCloseable {
         });
     }
 
-    @Nullable Tile publish(Bake bake, Object key, int[] extent, float[] clipExtent,
-                           int[] scratch, FarPrograms programs) {
+    @Nullable Tile publish(Bake bake, Object key, int[] extent, float[] clipExtent, int[] scratch) {
         if (bake.match != null) {
             var match = bake.match;
             bake.match = null;
@@ -197,9 +194,9 @@ final class FarLayers implements AutoCloseable {
         int slot = descriptorSlots.allocate(1);
         int rectBase = rectSlots.allocate(rectCount);
         int surfaceBase = surfaceSlots.allocate(Math.max(bake.sourceCount, 1));
-        descriptors.ensure((long) descriptorSlots.size() * 32, GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
-        rectangles.ensure((long) rectSlots.size() * 16, GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
-        surfaces.ensure((long) surfaceSlots.size() * SURFACE_BYTES, GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
+        descriptors.ensure((long) descriptorSlots.size() * 32, gpu.maxStorageBlock());
+        rectangles.ensure((long) rectSlots.size() * 16, gpu.maxStorageBlock());
+        surfaces.ensure((long) surfaceSlots.size() * SURFACE_BYTES, gpu.maxStorageBlock());
         int[] words = new int[rectCount * 4];
         int into = FarAtlas.LEVELS;
         int allocatedAt = 0;
@@ -213,25 +210,24 @@ final class FarLayers implements AutoCloseable {
             }
         }
         rectangles.write((long) rectBase * 16, words, words.length);
-        GL45C.glCopyNamedBufferSubData(bake.source.handle(), surfaces.handle(), 0,
-                (long) surfaceBase * SURFACE_BYTES, (long) bake.sourceCount * SURFACE_BYTES);
+        bake.source.copy(0, surfaces, (long) surfaceBase * SURFACE_BYTES, (long) bake.sourceCount * SURFACE_BYTES);
         bake.bind();
-        rectangles.bindStorage(11);
-        var copy = programs.layerCopy();
-        copy.bind();
-        GL30C.glUniform3ui(copy.getUniformLocation("extent"), extent[0], extent[1], extent[2]);
-        GL30C.glUniform3ui(copy.getUniformLocation("scratch"), scratch[0], scratch[1], scratch[2]);
+        gpu.storage(11, rectangles);
+        gpu.kernelUVec3(FarKernel.LAYER_COPY, "extent", extent[0], extent[1], extent[2]);
+        gpu.kernelUVec3(FarKernel.LAYER_COPY, "scratch", scratch[0], scratch[1], scratch[2]);
         for (int level = 0; bake.ranks > 0 && level < FarAtlas.LEVELS && (bake.validMips & 1 << level) != 0; level++) {
-            copy.setUInt("level", level);
-            copy.setUInt("inputOffset", headOffset(level));
-            copy.setUInt("width", SCRATCH_SIZE >> level);
-            copy.setUInt("ranks", bake.ranksByMip[level]);
-            copy.setUInt("rectBase", words[level * 4]);
-            bindImages();
-            GL43C.glDispatchCompute(6, 1, 1);
-            GL42C.glMemoryBarrier(GL43C.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            gpu.kernelUInt(FarKernel.LAYER_COPY, "level", level);
+            gpu.kernelUInt(FarKernel.LAYER_COPY, "inputOffset", headOffset(level));
+            gpu.kernelUInt(FarKernel.LAYER_COPY, "width", SCRATCH_SIZE >> level);
+            gpu.kernelUInt(FarKernel.LAYER_COPY, "ranks", bake.ranksByMip[level]);
+            gpu.kernelUInt(FarKernel.LAYER_COPY, "rectBase", words[level * 4]);
+            for (int i = 0; i < PLANES.length; i++) {
+                gpu.image(i, atlas.plane(PLANES[i]), 0, FarGpu.ACCESS_WRITE);
+            }
+            gpu.dispatch(FarKernel.LAYER_COPY, 6);
+            gpu.barrier(FarGpu.BARRIER_IMAGE);
         }
-        GL42C.glMemoryBarrier(GL43C.GL_TEXTURE_FETCH_BARRIER_BIT | GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+        gpu.barrier(FarGpu.BARRIER_TEXTURE_FETCH | FarGpu.BARRIER_STORAGE);
         descriptors.write((long) slot * 32, new int[]{rectBase, bake.ranks, bake.validMips,
                 Float.floatToRawIntBits(clipExtent[2]), surfaceBase, bake.sourceCount,
                 Float.floatToRawIntBits(clipExtent[0]), Float.floatToRawIntBits(clipExtent[1])}, 8);
@@ -243,30 +239,16 @@ final class FarLayers implements AutoCloseable {
         return tile;
     }
 
-    private void bindImages() {
-        int[] textures = {atlas.color(), atlas.normal(), atlas.light(), atlas.aux(), atlas.material(), atlas.surface()};
-        for (int i = 0; i < textures.length; i++) {
-            GL42C.glBindImageTexture(i, textures[i], 0, true, 0, GL15C.GL_WRITE_ONLY, FORMATS[i]);
+    /**
+     * Binds the published layered storage and atlas planes that layer_sample.glsl reads.
+     */
+    void bind() {
+        gpu.storage(0, descriptors);
+        gpu.storage(3, rectangles);
+        gpu.storage(7, surfaces);
+        for (int i = 0; i < PLANES.length; i++) {
+            gpu.sampled(10 + i, atlas.plane(PLANES[i]));
         }
-    }
-
-    void bind(GlProgram _) {
-        descriptors.bindStorage(0);
-        rectangles.bindStorage(3);
-        surfaces.bindStorage(7);
-        int[] textures = {atlas.color(), atlas.normal(), atlas.light(), atlas.aux(), atlas.material(), atlas.surface()};
-        for (int i = 0; i < textures.length; i++) {
-            int unit = 10 + i;
-            if (unit < 12) {
-                GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + unit);
-                GL11C.glBindTexture(GL30C.GL_TEXTURE_2D_ARRAY, textures[i]);
-            } else GL45C.glBindTextureUnit(unit, textures[i]);
-            GL33C.glBindSampler(unit, 0);
-        }
-    }
-
-    void bindVertexArray() {
-        GlStateManager._glBindVertexArray(vertexArray);
     }
 
     void release(Bake bake) {
@@ -305,23 +287,23 @@ final class FarLayers implements AutoCloseable {
         rectangles.delete();
         surfaces.delete();
         atlas.delete();
-        GL30C.glDeleteVertexArrays(vertexArray);
     }
 
     static final class Bake implements AutoCloseable {
+        final FarGpu gpu;
         final int sourceCount;
-        final int capacity = (int) Math.min(1024L * 1024, GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE / NODE_BYTES);
-        final FarBuffer heads = new FarBuffer();
-        final FarBuffer nodes = new FarBuffer();
-        final FarBuffer status = new FarBuffer();
-        final FarBuffer source = new FarBuffer();
+        final int capacity;
+        final FarGpu.Buffer heads;
+        final FarGpu.Buffer nodes;
+        final FarGpu.Buffer status;
+        final FarGpu.Buffer source;
         // Two vec4 slots per primitive: the four actual transformed corners of a canonical two-triangle quad.
-        final FarBuffer corners = new FarBuffer();
-        final FarBuffer indices = new FarBuffer();
-        final FarBuffer jobs = new FarBuffer();
-        final FarBuffer commands = new FarBuffer();
-        final FarBuffer drawMeta = new FarBuffer();
-        final FarBuffer compares = new FarBuffer();
+        final FarGpu.Buffer corners;
+        final FarGpu.Buffer indices;
+        final FarGpu.Buffer jobs;
+        final FarGpu.Buffer commands;
+        final FarGpu.Buffer drawMeta;
+        final FarGpu.Buffer compares;
         boolean overflow;
         boolean closed;
         int ranks;
@@ -331,30 +313,37 @@ final class FarLayers implements AutoCloseable {
         boolean comparisonReady;
         @Nullable Tile match;
 
-        private Bake(int sourceCount) {
+        private Bake(FarGpu gpu, int sourceCount) {
+            this.gpu = gpu;
             this.sourceCount = sourceCount;
+            capacity = (int) Math.min(1024L * 1024, gpu.maxStorageBlock() / NODE_BYTES);
+            heads = gpu.buffer();
+            nodes = gpu.buffer();
+            status = gpu.buffer();
+            source = gpu.buffer();
+            corners = gpu.buffer();
+            indices = gpu.buffer();
+            jobs = gpu.buffer();
+            commands = gpu.buffer();
+            drawMeta = gpu.buffer();
+            compares = gpu.buffer();
             heads.ensure((long) (headOffset(FarAtlas.LEVELS - 1) + 4096) * 4);
-            nodes.ensure((long) capacity * NODE_BYTES, GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
+            nodes.ensure((long) capacity * NODE_BYTES, gpu.maxStorageBlock());
             status.ensure(STATUS_BYTES);
-            source.ensure(Math.max((long) sourceCount * SURFACE_BYTES, SURFACE_BYTES),
-                    GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
-            corners.ensure(Math.max((long) sourceCount * 32, 32), GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
-            GL45C.glClearNamedBufferData(corners.handle(), GL30C.GL_R32UI, GL30C.GL_RED_INTEGER,
-                    GL11C.GL_UNSIGNED_INT, new int[]{0});
-            GL45C.glClearNamedBufferData(heads.handle(), GL30C.GL_R32UI, GL30C.GL_RED_INTEGER,
-                    GL11C.GL_UNSIGNED_INT, new int[]{-1});
-            GL45C.glClearNamedBufferData(status.handle(), GL30C.GL_R32UI, GL30C.GL_RED_INTEGER,
-                    GL11C.GL_UNSIGNED_INT, new int[]{0});
-            GL45C.glClearNamedBufferData(source.handle(), GL30C.GL_R32UI, GL30C.GL_RED_INTEGER,
-                    GL11C.GL_UNSIGNED_INT, new int[]{0});
+            source.ensure(Math.max((long) sourceCount * SURFACE_BYTES, SURFACE_BYTES), gpu.maxStorageBlock());
+            corners.ensure(Math.max((long) sourceCount * 32, 32), gpu.maxStorageBlock());
+            corners.clear(0);
+            heads.clear(-1);
+            status.clear(0);
+            source.clear(0);
         }
 
         void bind() {
-            heads.bindStorage(0);
-            nodes.bindStorage(3);
-            status.bindStorage(7);
-            source.bindStorage(9);
-            corners.bindStorage(14);
+            gpu.storage(0, heads);
+            gpu.storage(3, nodes);
+            gpu.storage(7, status);
+            gpu.storage(9, source);
+            gpu.storage(14, corners);
         }
 
         @Override

@@ -12,6 +12,7 @@ import com.mojang.renderpearl.backend.opengl.GlDevice;
 import com.mojang.renderpearl.backend.opengl.GlRenderPipeline;
 import com.mojang.renderpearl.backend.opengl.GlSampler;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.renderpearl.backend.opengl.GlTextureView;
 import com.mojang.renderpearl.backend.opengl.Uniform;
 #if MC >= 26.3
@@ -36,7 +37,10 @@ public final class FarGlDraw {
     private final GlProgram uniformLocations;
 
     public FarGlDraw(RenderPipeline info) {
-        #if MC >= 26.3
+        #if MC >= 26.4
+        pipeline = RenderPipelineCompiler.glPipeline(info);
+        uniforms = RenderPipelineCompiler.uniforms(info);
+        #elif MC >= 26.3
         var compiled = (FrontendRenderPipeline) RenderPipelineCompiler.get(info);
         pipeline = (GlRenderPipeline) compiled.backendRenderPipeline();
         uniforms = RenderPipelineCompiler.uniforms(info);
@@ -65,37 +69,37 @@ public final class FarGlDraw {
         var info = pipeline.info();
         var depth = info.getDepthStencilState();
         if (depth == null) {
-            GlStateManager._disableDepthTest();
-            GlStateManager._depthMask(false);
-            GlStateManager._disablePolygonOffset();
+            GlStateOps._disableDepthTest();
+            GlStateOps._depthMask(false);
+            GlStateOps._disablePolygonOffset();
         } else {
-            GlStateManager._enableDepthTest();
-            GlStateManager._depthFunc(GlConst.toGl(depth.depthTest()));
-            GlStateManager._depthMask(depth.writeDepth());
+            GlStateOps._enableDepthTest();
+            GlStateOps._depthFunc(GlConst.toGl(depth.depthTest()));
+            GlStateOps._depthMask(depth.writeDepth());
             if (depth.depthBiasConstant() == 0.0f && depth.depthBiasScaleFactor() == 0.0f) {
-                GlStateManager._disablePolygonOffset();
+                GlStateOps._disablePolygonOffset();
             } else {
-                GlStateManager._polygonOffset(depth.depthBiasScaleFactor(), depth.depthBiasConstant());
-                GlStateManager._enablePolygonOffset();
+                GlStateOps._polygonOffset(depth.depthBiasScaleFactor(), depth.depthBiasConstant());
+                GlStateOps._enablePolygonOffset();
             }
         }
-        if (info.isCull()) GlStateManager._enableCull();
-        else GlStateManager._disableCull();
+        if (info.isCull()) GlStateOps._enableCull();
+        else GlStateOps._disableCull();
         var targets = info.getColorTargetStates();
         for (int i = 0; i < targets.length; i++) {
             var state = targets[i];
             if (state == null) continue;
-            GlStateManager._colorMask(i, state.writeMask());
+            GlStateOps._colorMask(i, state.writeMask());
             if (state.blendFunction().isPresent()) {
                 var blend = state.blendFunction().get();
-                GlStateManager._enableBlend(i);
-                GlStateManager._blendFuncSeparate(GlConst.toGl(blend.color().sourceFactor()),
+                GlStateOps._enableBlend(i);
+                GlStateOps._blendFuncSeparate(GlConst.toGl(blend.color().sourceFactor()),
                         GlConst.toGl(blend.color().destFactor()), GlConst.toGl(blend.alpha().sourceFactor()),
                         GlConst.toGl(blend.alpha().destFactor()));
-                GlStateManager._blendEquationSeparate(GlConst.toGl(blend.color().op()),
+                GlStateOps._blendEquationSeparate(GlConst.toGl(blend.color().op()),
                         GlConst.toGl(blend.alpha().op()));
             } else {
-                GlStateManager._disableBlend(i);
+                GlStateOps._disableBlend(i);
             }
         }
         GlStateManager._polygonMode(GL11C.GL_FRONT_AND_BACK, GlConst.toGl(info.getPolygonMode()));
@@ -113,7 +117,7 @@ public final class FarGlDraw {
                 #if MC < 26.3
                 GlStateManager._glUniform1i(buffer.location(), buffer.samplerIndex());
                 #endif
-                GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + buffer.samplerIndex());
+                GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + buffer.samplerIndex());
                 GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, buffer.texture());
                 GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GlConst.toGlInternalId(buffer.format()),
                         ((GlBuffer) slice.buffer()).handle());
@@ -129,8 +133,8 @@ public final class FarGlDraw {
         GlStateManager._glUniform1i(binding.location(), binding.samplerIndex());
         #endif
         var texture = (GlTextureView) view;
-        GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + binding.samplerIndex());
-        GlStateManager._bindTexture(texture.glId());
+        GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + binding.samplerIndex());
+        GlStateOps._bindTexture(texture.glId());
         GL33C.glBindSampler(binding.samplerIndex(), ((GlSampler) sampler).getId());
     }
 

@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine.far;
 
 import com.mojang.renderpearl.api.GpuFormat;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
@@ -60,7 +61,7 @@ final class FarLayerPipeline {
                                       .withVertexShader(id).withFragmentShader(id)
                                       .withDepthStencilState(
                                               new DepthStencilState(CompareOp.ALWAYS_PASS, false, 0.0f, 0.0f))
-                                      .withColorTargetState(new ColorTargetState(Optional.empty(),
+                                      .withColorTargetState(PipelineOps.colorTarget(Optional.empty(),
                                               GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_NONE));
         var pipeline = builder.build();
         RenderPipelineCompiler.request(pipeline, SOURCE, null);

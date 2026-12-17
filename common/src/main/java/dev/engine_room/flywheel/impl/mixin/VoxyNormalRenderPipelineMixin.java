@@ -18,6 +18,6 @@ abstract class VoxyNormalRenderPipelineMixin {
     // Opaque LoDs are down; SSAO, translucent LoDs and the fogged blit into the main target follow.
     @Inject(method = "postOpaquePreTranslucent", at = @At("HEAD"))
     private void flywheel$drawFarVisuals(Viewport<?> viewport, int sourceDepthTexture, CallbackInfo ci) {
-        VoxyCompat.drawFarVisuals((NormalRenderPipeline) (Object) this, colourTex.id, viewport);
+        VoxyCompat.drawFarVisuals((NormalRenderPipeline) (Object) this, colourTex, viewport);
     }
 }

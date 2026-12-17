@@ -1,6 +1,8 @@
 package dev.engine_room.flywheel.backend.engine.far;
 
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.backend.gl.GlTextureUnit;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import dev.engine_room.flywheel.backend.gl.GlStateTracker;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import org.lwjgl.opengl.GL11C;
@@ -120,19 +122,19 @@ public final class FarGlState implements AutoCloseable {
                 GL43C.GL_SHADER_STORAGE_BUFFER_SIZE, STORAGE_BINDINGS, storageBuffers, storageStarts, storageSizes);
 
         // A host may use raw GL; adopt its actual state before invoking cached Blaze3D setters.
-        GlStateManager.activeTexture = activeTexture - GL13C.GL_TEXTURE0;
+        GlStateOps.activeTexture(activeTexture - GL13C.GL_TEXTURE0);
         for (int i = 0; i < textureUnits.length; i++) {
             int unit = textureUnits[i];
-            GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + unit);
+            GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + unit);
             textures[i] = GL11C.glGetInteger(GL11C.GL_TEXTURE_BINDING_2D);
-            if (unit < 12) GlStateManager.TEXTURES[unit].binding = textures[i];
+            if (GlTextureUnit.tracked(unit)) GlStateOps.textures()[unit].binding = textures[i];
             if (textureUnits == arrayTextureUnits) {
                 arrayTextures[i] = GL11C.glGetInteger(GL30C.GL_TEXTURE_BINDING_2D_ARRAY);
             }
         }
         if (textureUnits != arrayTextureUnits) {
             for (int i = 0; i < arrayTextureUnits.length; i++) {
-                GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + arrayTextureUnits[i]);
+                GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + arrayTextureUnits[i]);
                 arrayTextures[i] = GL11C.glGetInteger(GL30C.GL_TEXTURE_BINDING_2D_ARRAY);
             }
         }
@@ -141,14 +143,14 @@ public final class FarGlState implements AutoCloseable {
             var saved = new int[bindings.units().length];
             extraTextures[i] = saved;
             for (int j = 0; j < saved.length; j++) {
-                GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + bindings.units()[j]);
+                GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + bindings.units()[j]);
                 saved[j] = GL11C.glGetInteger(bindings.bindingQuery());
             }
         }
         for (int i = 0; i < samplerUnits.length; i++) {
             samplers[i] = GL30C.glGetIntegeri(GL33C.GL_SAMPLER_BINDING, samplerUnits[i]);
         }
-        GlStateManager._activeTexture(activeTexture);
+        GlStateOps._activeTexture(activeTexture);
         for (int i = 0; i < clipDistance.length; i++) clipDistance[i] = GL11C.glIsEnabled(GL30C.GL_CLIP_DISTANCE0 + i);
 
         for (int image = 0; image < 8; image++) {
@@ -174,11 +176,11 @@ public final class FarGlState implements AutoCloseable {
                 GL30C.glGetBooleani_v(GL11C.GL_COLOR_WRITEMASK, target, mask);
                 colorMasks[target] = (mask.get(0) != 0 ? 1 : 0) | (mask.get(1) != 0 ? 2 : 0)
                         | (mask.get(2) != 0 ? 4 : 0) | (mask.get(3) != 0 ? 8 : 0);
-                GlStateManager.COLOR_MASK[target] = colorMasks[target];
+                GlStateOps.colorMask()[target] = colorMasks[target];
             }
         }
-        GlStateManager.readFbo = readFramebuffer;
-        GlStateManager.writeFbo = drawFramebuffer;
+        GlStateOps.readFbo(readFramebuffer);
+        GlStateOps.writeFbo(drawFramebuffer);
         GlStateManager.DEPTH.mode.enabled = depth;
         GlStateManager.DEPTH.func = depthFunc;
         GlStateManager.DEPTH.mask = depthMask;
@@ -226,10 +228,10 @@ public final class FarGlState implements AutoCloseable {
 
     @Override
     public void close() {
-        GlStateManager.readFbo = -1;
-        GlStateManager.writeFbo = -1;
-        GlStateManager._glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, readFramebuffer);
-        GlStateManager._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, drawFramebuffer);
+        GlStateOps.readFbo(-1);
+        GlStateOps.writeFbo(-1);
+        GlStateOps._glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, readFramebuffer);
+        GlStateOps._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, drawFramebuffer);
         GlStateManager._viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
         GlStateManager._scissorBox(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
         GlStateManager._glUseProgram(program);
@@ -246,11 +248,11 @@ public final class FarGlState implements AutoCloseable {
         GlStateManager._glBindBuffer(GL43C.GL_SHADER_STORAGE_BUFFER, storage);
         for (int i = 0; i < textureUnits.length; i++) {
             int unit = textureUnits[i];
-            GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + unit);
-            if (unit < 12) {
+            GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + unit);
+            if (GlTextureUnit.tracked(unit)) {
                 // DSA bindings inside our passes bypass the 2D-binding cache.
-                GlStateManager.TEXTURES[unit].binding = -1;
-                GlStateManager._bindTexture(textures[i]);
+                GlStateOps.textures()[unit].binding = -1;
+                GlStateOps._bindTexture(textures[i]);
             } else {
                 GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, textures[i]);
             }
@@ -260,7 +262,7 @@ public final class FarGlState implements AutoCloseable {
         }
         if (textureUnits != arrayTextureUnits) {
             for (int i = 0; i < arrayTextureUnits.length; i++) {
-                GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + arrayTextureUnits[i]);
+                GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + arrayTextureUnits[i]);
                 GL11C.glBindTexture(GL30C.GL_TEXTURE_2D_ARRAY, arrayTextures[i]);
             }
         }
@@ -268,22 +270,22 @@ public final class FarGlState implements AutoCloseable {
             var bindings = extraTextureBindings[i];
             var saved = extraTextures[i];
             for (int j = 0; j < saved.length; j++) {
-                GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + bindings.units()[j]);
+                GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + bindings.units()[j]);
                 GL11C.glBindTexture(bindings.target(), saved[j]);
             }
         }
         for (int i = 0; i < samplerUnits.length; i++) {
             GL33C.glBindSampler(samplerUnits[i], samplers[i]);
         }
-        GlStateManager._activeTexture(activeTexture);
+        GlStateOps._activeTexture(activeTexture);
         for (int image = 0; image < 8; image++) {
             int at = image * IMAGE_FIELDS;
             GL42C.glBindImageTexture(image, images[at], images[at + 1], images[at + 2] != 0, images[at + 3],
                     images[at + 4], images[at + 5]);
         }
         depth(depth);
-        GlStateManager._depthFunc(depthFunc);
-        GlStateManager._depthMask(depthMask);
+        GlStateOps._depthFunc(depthFunc);
+        GlStateOps._depthMask(depthMask);
         if (stencil) GL11C.glEnable(GL11C.GL_STENCIL_TEST);
         else GL11C.glDisable(GL11C.GL_STENCIL_TEST);
         stencilFront.restore(GL11C.GL_FRONT);
@@ -298,11 +300,11 @@ public final class FarGlState implements AutoCloseable {
         cull(cull);
         scissor(scissor);
         polygonOffset(polygonOffset);
-        GlStateManager._polygonOffset(polygonFactor, polygonUnits);
+        GlStateOps._polygonOffset(polygonFactor, polygonUnits);
         GlStateManager._polygonMode(GL11C.GL_FRONT_AND_BACK, polygonMode[0]);
         restoreBlend();
         for (int target = 0; target < TARGETS; target++) {
-            GlStateManager._colorMask(target, colorMasks[target]);
+            GlStateOps._colorMask(target, colorMasks[target]);
         }
         GlStateTracker.invalidateEncoderProgramCache();
     }
@@ -355,16 +357,16 @@ public final class FarGlState implements AutoCloseable {
 
     private void restoreBlend() {
         // Blaze3D's tracked factors/equations apply globally, so restore the remaining indexed targets afterwards.
-        GlStateManager._blendFuncSeparate(blendState[0], blendState[1], blendState[2], blendState[3]);
-        GlStateManager._blendEquationSeparate(blendState[4], blendState[5]);
+        GlStateOps._blendFuncSeparate(blendState[0], blendState[1], blendState[2], blendState[3]);
+        GlStateOps._blendEquationSeparate(blendState[4], blendState[5]);
         #if MC >= 26.3
         for (int target = 0; target < TARGETS; target++) {
-            if (blendEnabled[target]) GlStateManager._enableBlend(target);
-            else GlStateManager._disableBlend(target);
+            if (blendEnabled[target]) GlStateOps._enableBlend(target);
+            else GlStateOps._disableBlend(target);
         }
         #else
-        if (blendEnabled[0]) GlStateManager._enableBlend(0);
-        else GlStateManager._disableBlend(0);
+        if (blendEnabled[0]) GlStateOps._enableBlend(0);
+        else GlStateOps._disableBlend(0);
         #endif
         for (int target = 1; target < TARGETS; target++) {
             int at = target * BLEND_FIELDS;
@@ -379,22 +381,22 @@ public final class FarGlState implements AutoCloseable {
     }
 
     private static void depth(boolean enabled) {
-        if (enabled) GlStateManager._enableDepthTest();
-        else GlStateManager._disableDepthTest();
+        if (enabled) GlStateOps._enableDepthTest();
+        else GlStateOps._disableDepthTest();
     }
 
     private static void cull(boolean enabled) {
-        if (enabled) GlStateManager._enableCull();
-        else GlStateManager._disableCull();
+        if (enabled) GlStateOps._enableCull();
+        else GlStateOps._disableCull();
     }
 
     private static void scissor(boolean enabled) {
-        if (enabled) GlStateManager._enableScissorTest();
-        else GlStateManager._disableScissorTest();
+        if (enabled) GlStateOps._enableScissorTest();
+        else GlStateOps._disableScissorTest();
     }
 
     private static void polygonOffset(boolean enabled) {
-        if (enabled) GlStateManager._enablePolygonOffset();
-        else GlStateManager._disablePolygonOffset();
+        if (enabled) GlStateOps._enablePolygonOffset();
+        else GlStateOps._disablePolygonOffset();
     }
 }

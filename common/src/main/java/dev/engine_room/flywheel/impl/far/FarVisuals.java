@@ -11,18 +11,14 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
-import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.api.visual.FarVisual;
 import dev.engine_room.flywheel.api.visual.Visual;
 import dev.engine_room.flywheel.api.visualization.FarVisualRegistry;
-import dev.engine_room.flywheel.backend.compile.FarPrograms;
+import dev.engine_room.flywheel.backend.engine.far.FarGpu;
 import dev.engine_room.flywheel.backend.engine.far.FarRow;
 import dev.engine_room.flywheel.backend.engine.far.FarStore;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticMeshes;
-import dev.engine_room.flywheel.backend.gl.GlBindlessTable;
-import dev.engine_room.flywheel.backend.gl.GlCompat;
-import dev.engine_room.flywheel.backend.engine.far.FarComputeState;
 import dev.engine_room.flywheel.backend.engine.far.SceneOcclusion;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.impl.compat.DistantHorizonsCompat;
@@ -59,7 +55,6 @@ import org.joml.Matrix4fc;
 import org.joml.Vector4f;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
-import org.lwjgl.opengl.GL30C;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -71,18 +66,21 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 
 import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.impl.compat.NativeLodWater;
+import dev.engine_room.flywheel.impl.compat.NativeWaterReplay;
 import dev.engine_room.flywheel.backend.compile.OitInsertMode;
 import dev.engine_room.flywheel.backend.engine.far.FarLayerView;
 import dev.engine_room.flywheel.backend.engine.indirect.RawOitChain;
 import dev.engine_room.flywheel.backend.engine.indirect.RawOitPass;
+import dev.engine_room.flywheel.backend.engine.indirect.VkRawOitPass;
+import dev.engine_room.flywheel.backend.engine.indirect.VkHostOit;
+import dev.engine_room.flywheel.backend.engine.far.VkFarLayerProducers;
+import dev.engine_room.flywheel.backend.engine.far.NativeWaterLayer;
+import dev.engine_room.flywheel.backend.engine.far.VkNativeWater;
 import dev.engine_room.flywheel.backend.engine.indirect.RawOitTarget;
 import dev.engine_room.flywheel.backend.engine.indirect.MainOitHooks;
-import com.mojang.renderpearl.backend.opengl.GlTextureView;
-import com.mojang.renderpearl.backend.opengl.GlConst;
 
 /**
  * Far geometry for one level, reconstructed from accepted cached terrain or retained when live visuals leave.
@@ -97,7 +95,7 @@ public final class FarVisuals {
     // Reach pruning runs when the camera enters another region of this many blocks.
     private static final int REGION_SHIFT = 6;
     private static final double CHUNK_RADIUS = 8 * Math.sqrt(2);
-    private static boolean shaderpackBridge;
+    private static BooleanSupplier shaderpackBridge = () -> false;
     private static @Nullable TranslucentBridge translucentBridge;
     private static final Set<FarVisuals> LIVE = new HashSet<>();
     private static final LevelAttached<FarVisuals> LEVELS = new LevelAttached<>(level -> {
@@ -121,7 +119,8 @@ public final class FarVisuals {
             @Override
             public boolean ready(@Nullable OitInsertMode mode) {
                 var far = current();
-                return far.nativeLayers.ready(far.store, mode);
+                return VkContext.isVulkanHost() ? far.vkLayers().ready(far.store, mode, false)
+                        : far.nativeLayers.ready(far.store, mode);
             }
 
             @Override
@@ -135,15 +134,20 @@ public final class FarVisuals {
                 boolean zeroToOne = RenderSystem.getDevice().getDeviceInfo().isZZeroToOne();
                 far.mainLayerView = far.layeredView(far.layeredFrame.projection(), width, height,
                         zeroToOne, true, zeroToOne);
-                return new RawOitTarget(((GlTextureView) color).glId(), ((GlTextureView) depth).glId(),
-                        width, height, far.layeredFrame.projection(), zeroToOne, true,
-                        GL30C.GL_DEPTH_ATTACHMENT, -1);
+                return new RawOitTarget(color, depth, width, height, far.layeredFrame.projection(), zeroToOne,
+                        true, -1);
             }
 
             @Override
             public void draw(RawOitPass pass) {
                 var far = current();
                 far.nativeLayers.draw(far.store, far.mainLayerView, pass, LodCompat.vanillaRadius(), true);
+            }
+
+            @Override
+            public void draw(VkRawOitPass pass) {
+                var far = current();
+                far.vkLayers().draw(far.store, far.mainLayerView, pass, LodCompat.vanillaRadius(), true);
             }
         });
         NativeLodWater.register((hostTarget, water) -> {
@@ -153,11 +157,8 @@ public final class FarVisuals {
             if (!far.hasTranslucent()) return false;
             var host = hostTarget.get();
             var target = new RawOitTarget(host.color(), host.depth(), host.width(), host.height(),
-                    host.viewToHostClip(), host.zeroToOne(), host.reverseZ(),
-                    host.stencil() < 0 ? GL30C.GL_DEPTH_ATTACHMENT : GL30C.GL_DEPTH_STENCIL_ATTACHMENT,
-                    host.stencil());
-            return far.prepareTranslucentHost(target, water::ready)
-                    && far.renderTranslucentHost(target, water::draw);
+                    host.viewToHostClip(), host.zeroToOne(), host.reverseZ(), host.stencil());
+            return far.prepareTranslucentHost(target, water) && far.renderTranslucentHost(target, water);
         });
     }
 
@@ -180,7 +181,7 @@ public final class FarVisuals {
     private float staticReach;
     private boolean staticMaterialsDirty;
     private int occlusionMode = SceneOcclusion.AUTO;
-    private @Nullable FarPrograms storePrograms;
+    private @Nullable Object storePrograms;
     private @Nullable GpuTexture color;
     private @Nullable GpuTexture depth;
     private @Nullable GpuTexture normal;
@@ -189,6 +190,9 @@ public final class FarVisuals {
     private @Nullable FarSurface surface;
     private @Nullable GpuTextureView colorView;
     private @Nullable GpuTextureView depthView;
+    private @Nullable GpuTextureView normalView;
+    private @Nullable GpuTextureView lightView;
+    private @Nullable GpuTextureView materialView;
     private @Nullable ProjectionMatrixBuffer projectionBuffer;
     private @Nullable GpuBufferSlice projectionSlice;
     private @Nullable GpuBuffer noFog;
@@ -203,6 +207,10 @@ public final class FarVisuals {
     private boolean mainPending;
     private final FarNativeLayers nativeLayers = new FarNativeLayers();
     private final RawOitChain nativeTranslucent = new RawOitChain();
+    private final FarNativeWater nativeWater = new FarNativeWater();
+    private final NativeWaterLayer waterLayer = new NativeWaterLayer();
+    private @Nullable VkFarLayerProducers vkLayers;
+    private @Nullable VkNativeWater vkWater;
     private @Nullable RenderContext layeredFrame;
     private @Nullable FarLayerView mainLayerView;
     private Vec3i layeredOrigin = Vec3i.ZERO;
@@ -230,26 +238,26 @@ public final class FarVisuals {
     }
 
     /**
-     * A LoD renderer is active and both can draw: the GL device with the far programs.
+     * A LoD renderer is active and the device runs the far programs.
      */
     public static boolean available() {
-        return (VoxyCompat.ACTIVE || DistantHorizonsCompat.ACTIVE) && !VkContext.isVulkanHost()
-                && FarStore.supported();
+        return (VoxyCompat.ACTIVE || DistantHorizonsCompat.ACTIVE) && FarStore.supported();
     }
 
     /**
      * Far visuals reach the screen under the current renderer: {@link #available} and, under a shaderpack, a
-     * registered LoD bridge (the experimental Iris pipeline has none).
+     * LoD bridge hosting the current pipeline. Any thread.
      */
     public static boolean drawsUnderRenderer(boolean shaderpack) {
-        return available() && (!shaderpack || shaderpackBridge);
+        return available() && (!shaderpack || shaderpackBridge.getAsBoolean());
     }
 
     /**
      * Registers the active Iris API's LoD surface bridge during backend registration, on the render thread.
+     * {@code hosts} answers whether the current pipeline's LoD program hosts retained surfaces, on any thread.
      */
-    public static void registerShaderpackBridge() {
-        shaderpackBridge = true;
+    public static void registerShaderpackBridge(BooleanSupplier hosts) {
+        shaderpackBridge = hosts;
     }
 
     /**
@@ -265,6 +273,16 @@ public final class FarVisuals {
         void beginFrame(FarStore store, RenderContext frame, Vec3i origin);
     }
 
+    #if MC >= 26.3
+    /**
+     * Declares the composites into Blaze3D-owned targets in the loading batch, on the render thread after device
+     * creation.
+     */
+    public static void warmGpuResources() {
+        FarPipelineComposite.warm();
+    }
+    #endif
+
     /**
      * Releases every device-lived far resource, before the graphics device closes. Render thread.
      */
@@ -272,6 +290,7 @@ public final class FarVisuals {
         LIVE.forEach(FarVisuals::deleteGpu);
         SceneOcclusion.destroyGpuResources();
         FarComposite.close();
+        FarPipelineComposite.close();
     }
 
     /**
@@ -430,10 +449,16 @@ public final class FarVisuals {
                 boolean ready = translucentBridge != null && translucentBridge.ready(store);
                 store.layeredProducerReady(ready);
                 if (translucentBridge != null) translucentBridge.beginFrame(store, frame, origin);
+            } else if (VkContext.isVulkanHost()) {
+                var mode = OitConfig.resolveInsertMode();
+                store.layeredProducerReady(vkLayers().ready(store, mode, true) & VkHostOit.ready()
+                        & NativeLodWater.readyActiveHost() & (!NativeLodWater.layeredActiveHost()
+                        || VkNativeWater.ready(mode, VkContext.mainDepthFormat())));
             } else {
                 var mode = OitConfig.resolveInsertMode();
                 boolean ready = nativeLayers.readyForBake(store, mode)
-                        & nativeTranslucent.ready(mode, store.hasEmissiveLayers()) & NativeLodWater.readyActiveHost();
+                        & nativeTranslucent.ready(mode, store.hasEmissiveLayers()) & NativeLodWater.readyActiveHost()
+                        & (!NativeLodWater.layeredActiveHost() || nativeWater.ready(mode));
                 store.layeredProducerReady(ready);
             }
         }
@@ -486,9 +511,7 @@ public final class FarVisuals {
             store.prepare(colorView, depthView, frame, projection, modelView, origin,
                     level.dimensionType().cardinalLightType() == CardinalLighting.Type.NETHER,
                     (int) level.getGameTime(), frame.partialTick(), MESH_SCALE,
-                    shaderpack ? ((GlTexture) normal).glId() : 0,
-                    shaderpack ? ((GlTexture) light).glId() : 0,
-                    shaderpack ? ((GlTexture) material).glId() : 0);
+                    shaderpack ? new FarGpu.Surfaces(normalView, lightView, materialView) : null);
             frame.modelView().invert(viewToWorld);
             // A completed tick scan bounds the nearest chunk. Motion can only reduce that distance by its length;
             // new captures stay conservative until the next scan, and fresh part bounds may enlarge the reach.
@@ -524,19 +547,14 @@ public final class FarVisuals {
         if (rendered) return;
         if (!prepared) {
             var scene = SceneOcclusion.of(level);
-            if (scene.requested()) {
-                try (var _ = FarComputeState.captureOcclusion()) {
-                    scene.capture(opaque);
-                }
-            }
+            if (scene.requested()) scene.captureStandalone(opaque);
             return;
         }
-        store.draw(opaque, ((GlTexture) color).glId(), ((GlTexture) depth).glId());
+        store.draw(opaque, colorView, depthView);
         rendered = true;
         if (ShadersModHelper.isShaderPackInUse()) {
-            surface = new FarSurface(((GlTexture) color).glId(), ((GlTexture) normal).glId(),
-                    ((GlTexture) light).glId(), ((GlTexture) material).glId(), ((GlTexture) depth).glId(),
-                    color.getWidth(0), color.getHeight(0), inverseProjection, viewToWorld);
+            surface = new FarSurface(colorView, normalView, lightView, materialView, depthView, color.getWidth(0),
+                    color.getHeight(0), inverseProjection, viewToWorld);
         }
     }
 
@@ -573,11 +591,17 @@ public final class FarVisuals {
     /**
      * Checks all native producers before a host may replace its water draw. Admission applies to the next frame.
      */
-    public boolean prepareTranslucentHost(RawOitTarget target, BooleanSupplier waterReady) {
+    public boolean prepareTranslucentHost(RawOitTarget target, NativeWaterReplay water) {
         if (!hasTranslucent()) return false;
         var mode = OitConfig.resolveInsertMode();
+        if (VkContext.isVulkanHost()) {
+            translucentHostReady = vkLayers().ready(store, mode, false) & VkHostOit.ready() & water.ready()
+                    & VkNativeWater.ready(mode, VkContext.colorFormat(target.depth()));
+            translucentMode = mode;
+            return translucentHostReady;
+        }
         boolean ready = nativeLayers.ready(store, mode) & nativeTranslucent.ready(mode, store.hasEmissiveLayers())
-                & waterReady.getAsBoolean();
+                & water.ready() & (!(water instanceof NativeWaterReplay.Layer) || nativeWater.ready(mode));
         translucentHostReady = ready;
         translucentMode = mode;
         if (ready) nativeTranslucent.prepare(target.width(), target.height(), mode);
@@ -585,16 +609,31 @@ public final class FarVisuals {
     }
 
     /**
-     * Replays every native water fragment and each far layer into the same selected resolve; emissive layers add
-     * their light in its emission window.
+     * Replays the native water and each far layer into the same selected resolve, the water of a layered host as its
+     * water layer; emissive layers add their light in its emission window.
      */
-    public boolean renderTranslucentHost(RawOitTarget target, Consumer<RawOitPass> replayWater) {
+    public boolean renderTranslucentHost(RawOitTarget target, NativeWaterReplay water) {
         if (!hasTranslucent() || !translucentHostReady || translucentMode != OitConfig.resolveInsertMode())
             return false;
         var view = layeredView(target.projection(), target.width(), target.height(), target.zeroToOne(),
                 target.reverseZ(), RenderSystem.getDevice().getDeviceInfo().isZZeroToOne());
+        if (VkContext.isVulkanHost()) {
+            var draws = ((NativeWaterReplay.Layer) water).capture();
+            vkWater().drawLayer(draws, waterLayer, target);
+            VkHostOit.render(target, translucentMode, store.hasEmissiveLayers(), pass -> {
+                if (!pass.emission()) vkWater().draw(waterLayer, pass);
+                vkLayers().draw(store, view, pass, LodCompat.vanillaRadius(), false);
+            });
+            return true;
+        }
+        if (water instanceof NativeWaterReplay.Layer layered) nativeWater.drawLayer(waterLayer, target, layered);
         return nativeTranslucent.render(target, translucentMode, store.hasEmissiveLayers(), pass -> {
-            if (!pass.emission()) replayWater.accept(pass);
+            if (!pass.emission()) {
+                switch (water) {
+                    case NativeWaterReplay.Windows windows -> windows.draw(pass);
+                    case NativeWaterReplay.Layer _ -> nativeWater.draw(waterLayer, pass);
+                }
+            }
             nativeLayers.draw(store, view, pass, LodCompat.vanillaRadius(), false);
         });
     }
@@ -647,11 +686,21 @@ public final class FarVisuals {
     }
 
     /**
-     * Composites this frame's render into {@code host}. Render thread, inside the host's GL work.
+     * Composites this frame's render into {@code host}'s Blaze3D-owned targets, with no stencil test. Render thread,
+     * outside any render pass.
      */
     public void draw(FarHost host) {
         if (rendered && surface == null) {
-            FarComposite.draw(host, ((GlTexture) color).glId(), ((GlTexture) depth).glId(), inverseProjection);
+            FarPipelineComposite.draw(host, colorView, depthView, inverseProjection);
+        }
+    }
+
+    /**
+     * {@link #draw} into foreign GL targets, from inside the host's own GL work.
+     */
+    public void drawForeignGl(FarHost host) {
+        if (rendered && surface == null) {
+            FarComposite.draw(host, colorView, depthView, inverseProjection);
         }
     }
 
@@ -665,18 +714,32 @@ public final class FarVisuals {
     /**
      * Composites this frame's render into the main target where vanilla drew, once a frame and only while an entry
      * may reach into vanilla terrain: hosts show far visuals only where it did not, losing those in front of it.
-     * Render thread, after vanilla opaque terrain, while the main depth within the vanilla radius is vanilla's.
+     * Render thread, after vanilla opaque terrain, while the main depth within the vanilla radius is vanilla's, outside
+     * any render pass.
      */
     public void drawMain() {
-        if (!mainPending || !rendered) {
-            return;
-        }
-        mainPending = false;
+        if (!claimMain()) return;
         RenderTarget main = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-        FarComposite.drawMain(((GlTexture) main.getColorTexture()).glId(), ((GlTexture) main.getDepthTexture()).glId(),
-                GlConst.toGlInternalId(main.getDepthTexture().getFormat()), main.width, main.height,
-                ((GlTexture) color).glId(), ((GlTexture) depth).glId(), inverseProjection,
-                mainProjection, mainInverseViewProjection, LodCompat.vanillaRadius());
+        FarPipelineComposite.drawMain(main.getColorTextureView(), main.getDepthTextureView(), main.width,
+                main.height, colorView, depthView, inverseProjection, mainProjection, mainInverseViewProjection,
+                LodCompat.vanillaRadius());
+    }
+
+    /**
+     * {@link #drawMain} from inside a host's own GL work.
+     */
+    public void drawMainForeignGl() {
+        if (!claimMain()) return;
+        RenderTarget main = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+        FarComposite.drawMain(main.getColorTextureView(), main.getDepthTextureView(), main.width, main.height,
+                colorView, depthView, inverseProjection, mainProjection, mainInverseViewProjection,
+                LodCompat.vanillaRadius());
+    }
+
+    private boolean claimMain() {
+        if (!mainPending || !rendered) return false;
+        mainPending = false;
+        return true;
     }
 
     public int size() {
@@ -737,11 +800,13 @@ public final class FarVisuals {
 
     private void apply(@Nullable Vec3 camera) {
         // Reloads also invalidate snapshots whose chunks remain unloaded and produce no new capture events.
-        var programs = FarPrograms.get();
+        var programs = FarGpu.programs();
         if (storePrograms != programs) {
             translucentHostReady = false;
             nativeLayers.close();
             nativeTranslucent.close();
+            nativeWater.close();
+            deleteVkLayers();
             if (store != null) store.delete();
             store = null;
             storePrograms = programs;
@@ -794,9 +859,7 @@ public final class FarVisuals {
                 for (var template : staticMeshes.templates()) textures.getTexture(template.material().texture());
                 staticMaterialsDirty = false;
             }
-            if (staticMeshes.size() != 0 && GlCompat.SUPPORTS_BINDLESS_TEXTURES) {
-                GlBindlessTable.refresh(Minecraft.getInstance().getTextureManager());
-            }
+            if (staticMeshes.size() != 0 && staticMeshes.gpu().bindless()) staticMeshes.gpu().refreshBindless();
         }
     }
 
@@ -870,7 +933,7 @@ public final class FarVisuals {
             return change.rows;
         }
         if (staticMeshes == null) {
-            staticMeshes = new FarStaticMeshes((before, after) -> {
+            staticMeshes = new FarStaticMeshes(store.gpu(), (before, after) -> {
                 if (DistantHorizonsCompat.ACTIVE) DhStaticVisuals.changed(staticMeshes, before, after);
             });
         }
@@ -898,9 +961,9 @@ public final class FarVisuals {
         if (!available()) {
             return false;
         }
-        FarPrograms programs = FarPrograms.get();
+        var programs = FarGpu.programs();
         if (store == null) {
-            store = new FarStore();
+            store = new FarStore(FarGpu.create());
             storePrograms = programs;
             if (occlusionMode != SceneOcclusion.AUTO) {
                 store.occlusionEnabled(occlusionMode == SceneOcclusion.FORCE_ON);
@@ -943,9 +1006,29 @@ public final class FarVisuals {
         LIVE.remove(this);
     }
 
+    private VkFarLayerProducers vkLayers() {
+        if (vkLayers == null) vkLayers = new VkFarLayerProducers();
+        return vkLayers;
+    }
+
+    private VkNativeWater vkWater() {
+        if (vkWater == null) vkWater = new VkNativeWater();
+        return vkWater;
+    }
+
+    private void deleteVkLayers() {
+        if (vkLayers != null) vkLayers.delete();
+        vkLayers = null;
+        if (vkWater != null) vkWater.delete();
+        vkWater = null;
+    }
+
     private void deleteGpu() {
         nativeLayers.close();
         nativeTranslucent.close();
+        nativeWater.close();
+        waterLayer.close();
+        deleteVkLayers();
         translucentHostReady = false;
         layeredFrame = null;
         terrainRows.clear();
@@ -1017,13 +1100,20 @@ public final class FarVisuals {
         normal = device.createTexture("flywheel:far_normal", usage, GpuFormat.RGBA8_UNORM, width, height, 1, 1);
         light = device.createTexture("flywheel:far_light", usage, GpuFormat.RGBA8_UNORM, width, height, 1, 1);
         material = device.createTexture("flywheel:far_material", usage, GpuFormat.RGBA32_UINT, width, height, 1, 1);
+        normalView = device.createTextureView(normal);
+        lightView = device.createTextureView(light);
+        materialView = device.createTextureView(material);
     }
 
     private void closeSurfaceTargets() {
         if (normal != null) {
+            normalView.close();
+            lightView.close();
+            materialView.close();
             normal.close();
             light.close();
             material.close();
+            normalView = lightView = materialView = null;
             normal = light = material = null;
         }
     }

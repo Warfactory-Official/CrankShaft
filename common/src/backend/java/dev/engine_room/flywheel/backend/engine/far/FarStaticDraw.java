@@ -1,9 +1,14 @@
 package dev.engine_room.flywheel.backend.engine.far;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import com.mojang.renderpearl.backend.opengl.GlSampler;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.backend.gl.GlTextureUnit;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.renderpearl.backend.opengl.GlTextureView;
 import dev.engine_room.flywheel.api.material.Material;
 import dev.engine_room.flywheel.backend.compile.AsyncGlProgram;
@@ -68,36 +73,43 @@ public final class FarStaticDraw implements AutoCloseable {
     /**
      * Binds the current GPU arenas and a host-selected instance mapping. Render thread, inside the host scope.
      */
-    public void geometry(FarStaticMeshes meshes, int mappingBuffer, int clipBuffer) {
+    public void geometry(FarStaticMeshes meshes, GpuBuffer mappingBuffer, @Nullable GpuBuffer clipBuffer) {
         geometry(meshes, mappingBuffer, clipBuffer, INSTANCE_BINDING, MAPPING_BINDING, CLIP_BINDING);
     }
 
-    public void geometry(FarStaticMeshes meshes, int mappingBuffer, int clipBuffer, int instanceBinding,
-                         int mappingBinding, int clipBinding) {
-        GL45C.glVertexArrayVertexBuffer(vertexArray, 0, meshes.vertexBuffer(), 0, FarStaticMeshes.VERTEX_STRIDE);
-        GL45C.glVertexArrayElementBuffer(vertexArray, meshes.indexBuffer());
+    /**
+     * {@code clipBuffer} is read only by indexed-clip draws.
+     */
+    public void geometry(FarStaticMeshes meshes, GpuBuffer mappingBuffer, @Nullable GpuBuffer clipBuffer,
+                         int instanceBinding, int mappingBinding, int clipBinding) {
+        GL45C.glVertexArrayVertexBuffer(vertexArray, 0, handle(meshes.vertexBuffer()), 0,
+                FarStaticMeshes.VERTEX_STRIDE);
+        GL45C.glVertexArrayElementBuffer(vertexArray, handle(meshes.indexBuffer()));
         GlStateManager._glBindVertexArray(vertexArray);
-        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, instanceBinding, meshes.instanceBuffer());
-        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, mappingBinding, mappingBuffer);
-        if (!uniformClip) GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, clipBinding, clipBuffer);
+        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, instanceBinding, handle(meshes.instanceBuffer()));
+        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, mappingBinding, handle(mappingBuffer));
+        if (!uniformClip) {
+            GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, clipBinding,
+                    clipBuffer == null ? 0 : handle(clipBuffer));
+        }
     }
 
     /**
-     * For hosts exposing texture IDs rather than an already-bound framebuffer.
+     * For hosts exposing their targets rather than an already-bound framebuffer.
      */
-    public void target(int color, int depth, int width, int height) {
+    public void target(GpuTextureView color, GpuTextureView depth, int width, int height) {
         if (framebuffer == 0) framebuffer = GL45C.glCreateFramebuffers();
-        GL45C.glNamedFramebufferTexture(framebuffer, GL30C.GL_COLOR_ATTACHMENT0, color, 0);
-        GL45C.glNamedFramebufferTexture(framebuffer, GL30C.GL_DEPTH_ATTACHMENT, depth, 0);
+        GL45C.glNamedFramebufferTexture(framebuffer, GL30C.GL_COLOR_ATTACHMENT0, ((GlTextureView) color).glId(), 0);
+        GL45C.glNamedFramebufferTexture(framebuffer, GL30C.GL_DEPTH_ATTACHMENT, ((GlTextureView) depth).glId(), 0);
         GL45C.glNamedFramebufferDrawBuffer(framebuffer, GL30C.GL_COLOR_ATTACHMENT0);
-        GlStateManager._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, framebuffer);
+        GlStateOps._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, framebuffer);
         GlStateManager._viewport(0, 0, width, height);
     }
 
     /**
      * Keeps a pack's current colour attachments while changing its depth attachment to the main view.
      */
-    public void mainTarget(int targets, int depth, int width, int height) {
+    public void mainTarget(int targets, GpuTextureView depth, int width, int height) {
         int source = GL11C.glGetInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING);
         if (framebuffer == 0) framebuffer = GL45C.glCreateFramebuffers();
         try (var stack = MemoryStack.stackPush()) {
@@ -111,8 +123,8 @@ public final class FarStaticDraw implements AutoCloseable {
             }
             GL45C.glNamedFramebufferDrawBuffers(framebuffer, attachments);
         }
-        GL45C.glNamedFramebufferTexture(framebuffer, GL30C.GL_DEPTH_ATTACHMENT, depth, 0);
-        GlStateManager._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, framebuffer);
+        GL45C.glNamedFramebufferTexture(framebuffer, GL30C.GL_DEPTH_ATTACHMENT, ((GlTextureView) depth).glId(), 0);
+        GlStateOps._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, framebuffer);
         GlStateManager._viewport(0, 0, width, height);
     }
 
@@ -145,12 +157,12 @@ public final class FarStaticDraw implements AutoCloseable {
         program.setSamplerBinding("_flw_staticOverlayTexture", overlayUnit);
         var texture = (GlTextureView) Minecraft.getInstance().getTextureManager().getTexture(material.texture())
                                                .getTextureView();
-        GlStateManager._activeTexture(GL13_TEXTURE0 + albedoUnit);
-        if (albedoUnit < 12) GlStateManager._bindTexture(texture.glId());
+        GlStateOps._activeTexture(GL13_TEXTURE0 + albedoUnit);
+        if (GlTextureUnit.tracked(albedoUnit)) GlStateOps._bindTexture(texture.glId());
         else GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, texture.glId());
         GL33C.glBindSampler(albedoUnit, ((GlSampler) MaterialSamplers.get(material)).getId());
-        if (material.backfaceCulling()) GlStateManager._enableCull();
-        else GlStateManager._disableCull();
+        if (material.backfaceCulling()) GlStateOps._enableCull();
+        else GlStateOps._disableCull();
     }
 
     public boolean bindNative(Matrix4fc viewProjection, Vec3 camera, boolean zeroToOne, boolean reverseZ,
@@ -177,12 +189,12 @@ public final class FarStaticDraw implements AutoCloseable {
         nativeProgram.setSamplerBinding("_flw_staticLightmap", 12);
         bindTexture(12, (GlTextureView) Minecraft.getInstance().gameRenderer.lightmap(),
                 (GlSampler) RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
-        GlStateManager._enableDepthTest();
-        GlStateManager._depthFunc(reverseZ ? GL11C.GL_GEQUAL : GL11C.GL_LEQUAL);
-        GlStateManager._depthMask(true);
-        GlStateManager._disableScissorTest();
-        GlStateManager._disableBlend(0);
-        GlStateManager._colorMask(0, 15);
+        GlStateOps._enableDepthTest();
+        GlStateOps._depthFunc(reverseZ ? GL11C.GL_GEQUAL : GL11C.GL_LEQUAL);
+        GlStateOps._depthMask(true);
+        GlStateOps._disableScissorTest();
+        GlStateOps._disableBlend(0);
+        GlStateOps._colorMask(0, 15);
         return true;
     }
 
@@ -208,8 +220,9 @@ public final class FarStaticDraw implements AutoCloseable {
     public void hostCoverage(int depth, int unit) {
         nativeProgram.setBool("_flw_staticHostCoverageEnabled", true);
         nativeProgram.setSamplerBinding("_flw_staticHostCoverage", unit);
-        GlStateManager._activeTexture(GL13_TEXTURE0 + unit);
-        GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, depth);
+        GlStateOps._activeTexture(GL13_TEXTURE0 + unit);
+        if (GlTextureUnit.tracked(unit)) GlStateOps._bindTexture(depth);
+        else GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, depth);
         GL33C.glBindSampler(unit, ((GlSampler) RenderSystem.getSamplerCache()
                                                            .getClampToEdge(FilterMode.NEAREST)).getId());
     }
@@ -231,8 +244,8 @@ public final class FarStaticDraw implements AutoCloseable {
         program.setMat4("_flw_staticTerrainProjection", source.worldToClip());
         program.setBool("_flw_staticTerrainZeroToOne", source.zeroToOne());
         program.setBool("_flw_staticTerrainReverseZ", source.reverseZ());
-        GlStateManager._activeTexture(GL13_TEXTURE0 + unit);
-        if (unit < 12) GlStateManager._bindTexture(source.texture());
+        GlStateOps._activeTexture(GL13_TEXTURE0 + unit);
+        if (GlTextureUnit.tracked(unit)) GlStateOps._bindTexture(source.texture());
         else GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, source.texture());
         GL33C.glBindSampler(unit, ((GlSampler) RenderSystem.getSamplerCache()
                                                            .getClampToEdge(FilterMode.NEAREST)).getId());
@@ -256,12 +269,12 @@ public final class FarStaticDraw implements AutoCloseable {
     }
 
     public static void indirect(DrawBatch batch) {
-        GlStateManager._glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, batch.commandBuffer());
-        if (batch.countBuffer() == 0) {
+        GlStateManager._glBindBuffer(GL40C.GL_DRAW_INDIRECT_BUFFER, handle(batch.commandBuffer()));
+        if (batch.countBuffer() == null) {
             GL43C.glMultiDrawElementsIndirect(GL11C.GL_TRIANGLES, GL11C.GL_UNSIGNED_INT,
                     batch.commandOffset(), batch.maxDrawCount(), COMMAND_BYTES);
         } else {
-            GL15C.glBindBuffer(ARBIndirectParameters.GL_PARAMETER_BUFFER_ARB, batch.countBuffer());
+            GL15C.glBindBuffer(ARBIndirectParameters.GL_PARAMETER_BUFFER_ARB, handle(batch.countBuffer()));
             ARBIndirectParameters.glMultiDrawElementsIndirectCountARB(GL11C.GL_TRIANGLES, GL11C.GL_UNSIGNED_INT,
                     batch.commandOffset(), batch.countOffset(), batch.maxDrawCount(), COMMAND_BYTES);
         }
@@ -276,16 +289,24 @@ public final class FarStaticDraw implements AutoCloseable {
     private static final int GL13_TEXTURE0 = 0x84C0;
 
     private static void bindTexture(int unit, GlTextureView texture, GlSampler sampler) {
-        GlStateManager._activeTexture(GL13_TEXTURE0 + unit);
-        if (unit < 12) GlStateManager._bindTexture(texture.glId());
+        GlStateOps._activeTexture(GL13_TEXTURE0 + unit);
+        if (GlTextureUnit.tracked(unit)) GlStateOps._bindTexture(texture.glId());
         else GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, texture.glId());
         GL33C.glBindSampler(unit, sampler.getId());
     }
 
     private static AsyncGlProgram nativeProgram(boolean uniformClip) {
+        return AsyncGlProgram.graphics("far/static_native", nativeVertex(uniformClip), nativeFragment(), _ -> {
+        });
+    }
+
+    /**
+     * The native static program's vertex stage, as GL GLSL.
+     */
+    public static Compilation nativeVertex(boolean uniformClip) {
         var vertex = new Compilation();
         vertex.version(GlslVersion.V430);
-        vertex(vertex, uniformClip, INSTANCE_BINDING, MAPPING_BINDING, CLIP_BINDING);
+        vertex(vertex, uniformClip, false, INSTANCE_BINDING, MAPPING_BINDING, CLIP_BINDING);
         vertex.appendComponent(new RawSource("static terrain native projection", """
                 uniform mat4 _flw_staticViewProjection;
                 uniform vec2 _flw_staticDepthTransform;
@@ -296,6 +317,13 @@ public final class FarStaticDraw implements AutoCloseable {
                             + gl_Position.w * _flw_staticDepthTransform.y;
                 }
                 """));
+        return vertex;
+    }
+
+    /**
+     * The native static program's fragment stage, as GL GLSL.
+     */
+    public static Compilation nativeFragment() {
         var fragment = new Compilation();
         fragment.version(GlslVersion.V430);
         fragment.appendComponent(new RawSource("static terrain appearance", FRAGMENT));
@@ -336,8 +364,7 @@ public final class FarStaticDraw implements AutoCloseable {
                     fragColor = color;
                 }
                 """));
-        return AsyncGlProgram.graphics("far/static_native", vertex, fragment, _ -> {
-        });
+        return fragment;
     }
 
     /**
@@ -351,14 +378,14 @@ public final class FarStaticDraw implements AutoCloseable {
             var count = stack.mallocInt(1);
             for (var batch : batches) {
                 int draws = batch.maxDrawCount();
-                if (batch.countBuffer() != 0) {
-                    GL45C.glGetNamedBufferSubData(batch.countBuffer(), batch.countOffset(), count);
+                if (batch.countBuffer() != null) {
+                    GL45C.glGetNamedBufferSubData(handle(batch.countBuffer()), batch.countOffset(), count);
                     draws = Math.min(draws, count.get(0));
                 }
                 if (draws == 0) continue;
                 var commands = MemoryUtil.memAllocInt(draws * COMMAND_BYTES / Integer.BYTES);
                 try {
-                    GL45C.glGetNamedBufferSubData(batch.commandBuffer(), batch.commandOffset(), commands);
+                    GL45C.glGetNamedBufferSubData(handle(batch.commandBuffer()), batch.commandOffset(), commands);
                     for (int draw = 0; draw < draws; draw++) {
                         int at = draw * COMMAND_BYTES / Integer.BYTES;
                         int submitted = commands.get(at + 1);
@@ -375,8 +402,15 @@ public final class FarStaticDraw implements AutoCloseable {
         return new Submitted(drawCount, instances, indices);
     }
 
-    public record DrawBatch(int templateId, int commandBuffer, long commandOffset, int countBuffer, long countOffset,
-                            int maxDrawCount) {
+    /**
+     * {@code countBuffer}: the draw count, or null for {@code maxDrawCount} draws.
+     */
+    public record DrawBatch(int templateId, GpuBuffer commandBuffer, long commandOffset, @Nullable GpuBuffer countBuffer,
+                            long countOffset, int maxDrawCount) {
+    }
+
+    private static int handle(GpuBuffer buffer) {
+        return ((GlBuffer) buffer).handle();
     }
 
     public record Submitted(int draws, long instances, long indices) {
@@ -390,26 +424,37 @@ public final class FarStaticDraw implements AutoCloseable {
     }
 
     /**
-     * Assembles a concrete decoder variant so AST consumers do not need to preserve preprocessor branches.
+     * Assembles a concrete decoder variant so AST consumers do not need to preserve preprocessor branches. A negative
+     * binding leaves that storage block to the host's binding assignment.
      */
     public static void vertex(Compilation source, boolean uniformClip, int instanceBinding, int mappingBinding,
                               int clipBinding) {
+        vertex(source, uniformClip, true, instanceBinding, mappingBinding, clipBinding);
+    }
+
+    /**
+     * {@code material}: the material word and texture slot as outputs; the native fragment stage reads neither.
+     */
+    private static void vertex(Compilation source, boolean uniformClip, boolean material, int instanceBinding,
+                               int mappingBinding, int clipBinding) {
         source.appendComponent(new RawSource("static geometry attributes", VERTEX_INPUTS));
-        source.appendComponent(new RawSource("static instance arena", "layout(std430,binding=" + instanceBinding
-                + ") readonly buffer _FlwStaticInstances { _FlwStaticInstance _flw_staticInstances[]; };"));
+        source.appendComponent(new RawSource("static instance arena", storage(instanceBinding)
+                + " readonly buffer _FlwStaticInstances { _FlwStaticInstance _flw_staticInstances[]; };"));
         if (uniformClip) {
-            source.appendComponent(new RawSource("static uniform section mapping", "layout(std430,binding="
-                    + mappingBinding + ") readonly buffer _FlwStaticMapping { uint _flw_staticMapping[]; };\n"
+            source.appendComponent(new RawSource("static uniform section mapping", storage(mappingBinding)
+                    + " readonly buffer _FlwStaticMapping { uint _flw_staticMapping[]; };\n"
                     + "uniform ivec3 _flw_staticClipMin;\nuniform ivec3 _flw_staticClipMax;\n"
                     + "uniform uint _flw_staticBaseInstance;"));
         } else {
             source.requireExtension("GL_ARB_shader_draw_parameters");
-            source.appendComponent(new RawSource("static indexed section mapping", "layout(std430,binding="
-                    + mappingBinding + ") readonly buffer _FlwStaticMapping { uvec2 _flw_staticMapping[]; };\n"
-                    + "struct _FlwStaticClip { ivec4 lo; ivec4 hi; };\nlayout(std430,binding=" + clipBinding
-                    + ") readonly buffer _FlwStaticClips { _FlwStaticClip _flw_staticClips[]; };"));
+            source.appendComponent(new RawSource("static indexed section mapping", storage(mappingBinding)
+                    + " readonly buffer _FlwStaticMapping { uvec2 _flw_staticMapping[]; };\n"
+                    + "struct _FlwStaticClip { ivec4 lo; ivec4 hi; };\n" + storage(clipBinding)
+                    + " readonly buffer _FlwStaticClips { _FlwStaticClip _flw_staticClips[]; };"));
         }
         source.appendComponent(new RawSource("static geometry varyings", VERTEX_OUTPUTS));
+        source.appendComponent(material ? new RawSource("static material varyings", MATERIAL_OUTPUTS)
+                : new RawSource("static material locals", MATERIAL_LOCALS));
         if (uniformClip) {
             source.appendComponent(new RawSource("static uniform instance address", """
                     void _flw_staticInit() {
@@ -438,11 +483,14 @@ public final class FarStaticDraw implements AutoCloseable {
         source.appendComponent(new RawSource("static captured vertex decode", VERTEX_DECODE));
     }
 
+    private static String storage(int binding) {
+        return binding < 0 ? "layout(std430)" : "layout(std430,binding=" + binding + ")";
+    }
+
     private static final String VERTEX_INPUTS = """
             layout(location=0) in vec3 _flw_staticPosition;
             layout(location=1) in vec4 _flw_staticVertexColor;
             layout(location=2) in vec2 _flw_staticVertexUv;
-            layout(location=3) in ivec2 _flw_staticVertexOverlay;
             layout(location=4) in uvec2 _flw_staticVertexLight;
             layout(location=5) in vec3 _flw_staticVertexNormal;
             struct _FlwStaticInstance { ivec4 anchor; uvec4 appearance; };
@@ -457,12 +505,20 @@ public final class FarStaticDraw implements AutoCloseable {
             out vec3 _flw_staticNormal;
             out vec2 _flw_staticLight;
             flat out ivec2 _flw_staticOverlay;
-            flat out uint _flw_staticMaterial;
-            flat out uint _flw_farTextureSlot;
             out vec3 _flw_staticWorld;
             out vec3 _flw_staticClipPosition;
             flat out vec3 _flw_staticClipExtent;
             flat out uint _flw_staticSectionClip;
+            """;
+
+    private static final String MATERIAL_OUTPUTS = """
+            flat out uint _flw_staticMaterial;
+            flat out uint _flw_farTextureSlot;
+            """;
+
+    private static final String MATERIAL_LOCALS = """
+            uint _flw_staticMaterial;
+            uint _flw_farTextureSlot;
             """;
 
     private static final String VERTEX_DECODE = """
@@ -497,7 +553,6 @@ public final class FarStaticDraw implements AutoCloseable {
             in vec3 _flw_staticNormal;
             in vec2 _flw_staticLight;
             flat in ivec2 _flw_staticOverlay;
-            flat in uint _flw_staticMaterial;
             in vec3 _flw_staticWorld;
             in vec3 _flw_staticClipPosition;
             flat in vec3 _flw_staticClipExtent;

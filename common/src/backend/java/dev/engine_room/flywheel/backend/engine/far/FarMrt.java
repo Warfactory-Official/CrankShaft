@@ -1,6 +1,6 @@
 package dev.engine_room.flywheel.backend.engine.far;
 
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL45C;
@@ -35,9 +35,9 @@ public final class FarMrt implements AutoCloseable {
                 saved |= (writeMask | (blend ? 16 : 0)) << ((i - 1) * 5);
                 // Pack GL calls may have changed the actual state since Blaze3D last installed it.
                 blend(i, blend);
-                GlStateManager._disableBlend(i);
-                GlStateManager._colorMask(i, writeMask);
-                GlStateManager._colorMask(i, 15);
+                GlStateOps._disableBlend(i);
+                GlStateOps._colorMask(i, writeMask);
+                GlStateOps._colorMask(i, 15);
             }
         }
         savedState = saved;
@@ -70,15 +70,15 @@ public final class FarMrt implements AutoCloseable {
         for (int i = 1; i <= targets; i++) {
             int state = savedState >>> ((i - 1) * 5);
             blend(i, (state & 16) != 0);
-            GlStateManager._colorMask(i, state & 15);
+            GlStateOps._colorMask(i, state & 15);
         }
     }
 
     private static void blend(int index, boolean enabled) {
         if (enabled) {
-            GlStateManager._enableBlend(index);
+            GlStateOps._enableBlend(index);
         } else {
-            GlStateManager._disableBlend(index);
+            GlStateOps._disableBlend(index);
         }
     }
 }

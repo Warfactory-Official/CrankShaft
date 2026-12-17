@@ -1,5 +1,8 @@
 package dev.engine_room.flywheel.impl.far;
 
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.opengl.GlConst;
+import com.mojang.renderpearl.backend.opengl.GlTextureView;
 import dev.engine_room.flywheel.backend.compile.AsyncGlProgram;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
@@ -26,9 +29,8 @@ import java.nio.ByteBuffer;
 import java.util.stream.Collectors;
 
 /**
- * Far visuals into a host's targets from inside the host's own GL work, each far fragment re-projected into the host's
- * depth and tested against it; and into the main target where vanilla drew nearer than the vanilla radius, for far
- * pixels in front of it. Every state it sets is read back first and restored. Render thread.
+ * {@link FarPipelineComposite}'s composites from inside a host's own GL work, into its foreign GL targets (DH's OPEN_GL
+ * engine, Voxy), with the host's stencil test. Every state it sets is read back first and restored. Render thread.
  */
 final class FarComposite {
     private static final int COLOR_UNIT = 10;
@@ -55,13 +57,13 @@ final class FarComposite {
     private FarComposite() {
     }
 
-    static void draw(FarHost host, int color, int depth, Matrix4fc inverseProjection) {
+    static void draw(FarHost host, GpuTextureView color, GpuTextureView depth, Matrix4fc inverseProjection) {
         if (!ready()) return;
-        attach(hostFramebuffer, host.color(), host.depth(),
+        attach(hostFramebuffer, id(host.color()), id(host.depth()),
                 host.stencil() >= 0 ? GL30C.GL_DEPTH_STENCIL_ATTACHMENT : GL30C.GL_DEPTH_ATTACHMENT);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             Saved saved = Saved.read(stack, HOST_UNITS, host.stencil() >= 0);
-            begin(hostFramebuffer, hostProgram, host.width(), host.height(), color, depth);
+            begin(hostFramebuffer, hostProgram, host.width(), host.height(), id(color), id(depth));
             GL20C.glUniformMatrix4fv(hostUniforms.inverseProjection, false,
                     inverseProjection.get(stack.mallocFloat(16)));
             GL20C.glUniformMatrix4fv(hostUniforms.viewToHostClip, false,
@@ -84,17 +86,18 @@ final class FarComposite {
      * {@code mainDepth}: zero-to-one reversed-Z, as vanilla leaves it; {@code viewToMainClip} and
      * {@code mainInverseViewProjection} (camera relative): the main projection.
      */
-    static void drawMain(int mainColor, int mainDepth, int mainDepthFormat, int width, int height, int color, int depth,
-                         Matrix4fc inverseProjection, Matrix4fc viewToMainClip, Matrix4fc mainInverseViewProjection,
-                         float vanillaRadius) {
+    static void drawMain(GpuTextureView mainColor, GpuTextureView mainDepth, int width, int height,
+                         GpuTextureView color, GpuTextureView depth, Matrix4fc inverseProjection,
+                         Matrix4fc viewToMainClip, Matrix4fc mainInverseViewProjection, float vanillaRadius) {
         if (!ready()) return;
-        copyMainDepth(mainDepth, mainDepthFormat, width, height);
+        int mainDepthFormat = GlConst.toGlInternalId(mainDepth.texture().getFormat());
+        copyMainDepth(id(mainDepth), mainDepthFormat, width, height);
         boolean stencil = mainDepthFormat == GL30C.GL_DEPTH24_STENCIL8 || mainDepthFormat == GL30C.GL_DEPTH32F_STENCIL8;
-        attach(mainFramebuffer, mainColor, mainDepth,
+        attach(mainFramebuffer, id(mainColor), id(mainDepth),
                 stencil ? GL30C.GL_DEPTH_STENCIL_ATTACHMENT : GL30C.GL_DEPTH_ATTACHMENT);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             Saved saved = Saved.read(stack, MAIN_UNITS, false);
-            begin(mainFramebuffer, mainProgram, width, height, color, depth);
+            begin(mainFramebuffer, mainProgram, width, height, id(color), id(depth));
             GL45C.glBindTextureUnit(MASK_UNIT, mainDepthCopy);
             GL33C.glBindSampler(MASK_UNIT, sampler);
             GL20C.glUniformMatrix4fv(mainUniforms.inverseProjection, false,
@@ -220,6 +223,10 @@ final class FarComposite {
         if (status != GL30C.GL_FRAMEBUFFER_COMPLETE) {
             throw new IllegalStateException("Far composite framebuffer incomplete: 0x" + Integer.toHexString(status));
         }
+    }
+
+    private static int id(GpuTextureView view) {
+        return ((GlTextureView) view).glId();
     }
 
     private static void toggle(int capability, boolean enabled) {

@@ -13,21 +13,22 @@ import java.util.ArrayDeque;
 import java.util.function.Consumer;
 
 /**
- * GPU-written buffer ranges handed to the CPU once the GPU has finished them, in request order, without stalling.
- * Render thread.
+ * The GL {@link FarGpu.Readback}: a client-storage copy per request, handed over once its fence signals.
  */
-final class FarReadback {
+final class FarReadback implements FarGpu.Readback {
     private final ArrayDeque<Request> pending = new ArrayDeque<>();
 
-    void request(int buffer, long offset, int size, Consumer<ByteBuffer> handler) {
+    @Override
+    public void request(FarGpu.Buffer buffer, long offset, int size, Consumer<ByteBuffer> handler) {
         GL42C.glMemoryBarrier(GL42C.GL_BUFFER_UPDATE_BARRIER_BIT);
         int staging = GL45C.glCreateBuffers();
         GL45C.glNamedBufferStorage(staging, size, GL30C.GL_MAP_READ_BIT | GL44C.GL_CLIENT_STORAGE_BIT);
-        GL45C.glCopyNamedBufferSubData(buffer, staging, offset, 0, size);
+        GL45C.glCopyNamedBufferSubData(((FarBuffer) buffer).handle(), staging, offset, 0, size);
         pending.add(new Request(staging, GL32C.glFenceSync(GL32C.GL_SYNC_GPU_COMMANDS_COMPLETE, 0), size, handler));
     }
 
-    void poll() {
+    @Override
+    public void poll() {
         while (!pending.isEmpty()) {
             Request request = pending.peek();
             int status = GL32C.glClientWaitSync(request.fence, 0, 0);
@@ -46,7 +47,8 @@ final class FarReadback {
         }
     }
 
-    void delete() {
+    @Override
+    public void delete() {
         pending.forEach(Request::delete);
         pending.clear();
     }

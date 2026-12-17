@@ -1,9 +1,11 @@
 package dev.engine_room.flywheel.impl.compat;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.GlTextureView;
 import dev.engine_room.flywheel.api.lod.LodSurface;
 import dev.engine_room.flywheel.backend.engine.far.FarDepth;
+import dev.engine_room.flywheel.backend.gl.GlForeignTexture;
 import dev.engine_room.flywheel.impl.far.FarHost;
 import dev.engine_room.flywheel.impl.far.FarVisuals;
 import dev.engine_room.flywheel.impl.visualization.VisualizationManagerImpl;
@@ -16,6 +18,7 @@ import me.cortex.voxy.client.iris.IGetVoxyPatchData;
 import me.cortex.voxy.client.core.NormalRenderPipeline;
 import me.cortex.voxy.client.core.IVoxyRenderSystemHolder;
 import me.cortex.voxy.client.core.VoxyRenderSystem;
+import me.cortex.voxy.client.core.gl.GlTexture;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.util.IrisUtil;
 #if MC >= 26.3
@@ -58,6 +61,32 @@ public final class VoxyCompat {
     }
 
     /**
+     * Views of Voxy's GL targets and of the vanilla depth it reads.
+     */
+    public static final class Targets {
+        public static final GlForeignTexture COLOR = new GlForeignTexture("Voxy colour");
+        public static final GlForeignTexture WATER_COLOR = new GlForeignTexture("Voxy water colour");
+        public static final GlForeignTexture DEPTH = new GlForeignTexture("Voxy depth");
+        public static final GlForeignTexture VANILLA_DEPTH = new GlForeignTexture("Voxy vanilla depth");
+
+        private Targets() {
+        }
+
+        public static GpuTextureView view(GlForeignTexture target, GlTexture texture) {
+            return target.view(texture.id, texture.getWidth(), texture.getHeight());
+        }
+    }
+
+    static void destroyGpuResources() {
+        if (ACTIVE) {
+            Targets.COLOR.close();
+            Targets.WATER_COLOR.close();
+            Targets.DEPTH.close();
+            Targets.VANILLA_DEPTH.close();
+        }
+    }
+
+    /**
      * Whether Voxy draws its LoDs into this Iris pipeline's targets and exposes their depth to its programs.
      */
     public static boolean drawsInto(Object irisPipeline) {
@@ -88,7 +117,7 @@ public final class VoxyCompat {
     /**
      * Far visuals into Voxy's opaque targets. Render thread, mid-pipeline (Voxy's GL state).
      */
-    public static void drawFarVisuals(NormalRenderPipeline pipeline, int colour, Viewport<?> viewport) {
+    public static void drawFarVisuals(NormalRenderPipeline pipeline, GlTexture colour, Viewport<?> viewport) {
         Internals.drawFarVisuals(pipeline, colour, viewport);
     }
 
@@ -122,13 +151,15 @@ public final class VoxyCompat {
             }
             #endif
             var properties = pipeline.properties;
-            far.afterOpaque(new FarDepth(pipeline.fb.getDepthTex().id, sourceDepth, viewport.width, viewport.height,
+            far.afterOpaque(new FarDepth(Targets.view(Targets.DEPTH, pipeline.fb.getDepthTex()),
+                    Targets.VANILLA_DEPTH.view(sourceDepth, sourceWidth, sourceHeight), viewport.width,
+                    viewport.height,
                     viewport.projection, viewport.vanillaProjection,
                     properties.isZero2One(), properties.isReverseZ(),
                     properties.isZero2One(), properties.isReverseZ(), uScale, vScale));
         }
 
-        static void drawFarVisuals(NormalRenderPipeline pipeline, int colour, Viewport<?> viewport) {
+        static void drawFarVisuals(NormalRenderPipeline pipeline, GlTexture colour, Viewport<?> viewport) {
             VisualizationManagerImpl manager = VisualizationManagerImpl.get(Minecraft.getInstance().level);
             FarVisuals far = manager == null ? null : manager.farVisuals();
             if (far == null || far.size() == 0) {
@@ -136,9 +167,10 @@ public final class VoxyCompat {
             }
             // Voxy's setup leaves stencil 1 where no vanilla terrain was drawn: only there may LoDs draw. The main
             // depth holds vanilla terrain alone until Voxy's final blit.
-            far.draw(new FarHost(colour, pipeline.fb.getDepthTex().id, viewport.width, viewport.height,
+            far.drawForeignGl(new FarHost(Targets.view(Targets.COLOR, colour),
+                    Targets.view(Targets.DEPTH, pipeline.fb.getDepthTex()), viewport.width, viewport.height,
                     viewport.projection, pipeline.properties.isZero2One(), pipeline.properties.isReverseZ(), 1));
-            far.drawMain();
+            far.drawMainForeignGl();
         }
 
         static int distance() {

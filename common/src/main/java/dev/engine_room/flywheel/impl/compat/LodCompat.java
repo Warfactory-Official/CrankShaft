@@ -36,6 +36,7 @@ public final class LodCompat {
     public static void warmGpuResources() {
         if (DistantHorizonsCompat.ACTIVE && !ShadersModHelper.isShaderPackInUse()) {
             LodDepthPass.warm();
+            if (FarVisuals.available()) FarVisuals.warmGpuResources();
         }
     }
     #endif
@@ -50,6 +51,7 @@ public final class LodCompat {
         }
         FarVisuals.destroyGpuResources();
         DistantHorizonsCompat.destroyGpuResources();
+        VoxyCompat.destroyGpuResources();
     }
 
     public static int distance() {

@@ -1,6 +1,8 @@
 package dev.engine_room.flywheel.backend.engine.far;
 
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.backend.gl.GlTextureUnit;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import dev.engine_room.flywheel.backend.gl.GlStateTracker;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL13C;
@@ -50,19 +52,19 @@ public final class FarComputeState implements AutoCloseable {
         this.textureTarget = textureTarget;
         textures = new int[textureCount];
         samplers = new int[textureCount];
-        GlStateManager.activeTexture = activeTexture - GL13C.GL_TEXTURE0;
+        GlStateOps.activeTexture(activeTexture - GL13C.GL_TEXTURE0);
         int textureBinding = textureTarget == GL11C.GL_TEXTURE_2D ? GL11C.GL_TEXTURE_BINDING_2D
                 : GL30C.GL_TEXTURE_BINDING_2D_ARRAY;
         for (int i = 0; i < textureCount; i++) {
             int unit = firstTexture + i;
-            GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + unit);
+            GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + unit);
             textures[i] = GL11C.glGetInteger(textureBinding);
-            if (textureTarget == GL11C.GL_TEXTURE_2D && unit < 12) {
-                GlStateManager.TEXTURES[unit].binding = textures[i];
+            if (textureTarget == GL11C.GL_TEXTURE_2D && GlTextureUnit.tracked(unit)) {
+                GlStateOps.textures()[unit].binding = textures[i];
             }
             samplers[i] = GL30C.glGetIntegeri(GL33C.GL_SAMPLER_BINDING, unit);
         }
-        GlStateManager._activeTexture(activeTexture);
+        GlStateOps._activeTexture(activeTexture);
         images = new int[imageCount * IMAGE_FIELDS];
         for (int image = 0; image < imageCount; image++) {
             int at = image * IMAGE_FIELDS;
@@ -104,16 +106,16 @@ public final class FarComputeState implements AutoCloseable {
         if (storageBindings.length != 0) GlStateManager._glBindBuffer(GL43C.GL_SHADER_STORAGE_BUFFER, storage);
         for (int i = 0; i < textures.length; i++) {
             int unit = firstTexture + i;
-            GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + unit);
-            if (textureTarget == GL11C.GL_TEXTURE_2D && unit < 12) {
-                GlStateManager.TEXTURES[unit].binding = -1;
-                GlStateManager._bindTexture(textures[i]);
+            GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + unit);
+            if (textureTarget == GL11C.GL_TEXTURE_2D && GlTextureUnit.tracked(unit)) {
+                GlStateOps.textures()[unit].binding = -1;
+                GlStateOps._bindTexture(textures[i]);
             } else {
                 GL11C.glBindTexture(textureTarget, textures[i]);
             }
             GL33C.glBindSampler(unit, samplers[i]);
         }
-        GlStateManager._activeTexture(activeTexture);
+        GlStateOps._activeTexture(activeTexture);
         for (int image = 0; image < images.length / IMAGE_FIELDS; image++) {
             int at = image * IMAGE_FIELDS;
             GL42C.glBindImageTexture(image, images[at], images[at + 1], images[at + 2] != 0, images[at + 3],

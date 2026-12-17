@@ -1,6 +1,6 @@
 package dev.engine_room.flywheel.impl.compat;
 
-import com.mojang.renderpearl.backend.opengl.GlTexture;
+import com.mojang.renderpearl.backend.opengl.GlTextureView;
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
@@ -43,7 +43,7 @@ public final class DhStaticDrawProvider implements DhStaticVisuals.DrawProvider 
             opaqueWidth = host.width();
             opaqueHeight = host.height();
         }
-        GL43C.glCopyImageSubData(host.depth(), GL11C.GL_TEXTURE_2D, 0, 0, 0, 0,
+        GL43C.glCopyImageSubData(((GlTextureView) host.depth()).glId(), GL11C.GL_TEXTURE_2D, 0, 0, 0, 0,
                 opaqueDepth, GL11C.GL_TEXTURE_2D, 0, 0, 0, 0, host.width(), host.height(), 1);
         mainDepth = new FarStaticDraw.TerrainDepth(opaqueDepth,
                 new Matrix4f(host.viewToHostClip()).mul(context.modelView()), host.zeroToOne(), host.reverseZ());
@@ -68,8 +68,7 @@ public final class DhStaticDrawProvider implements DhStaticVisuals.DrawProvider 
         if (draw == null) draw = new FarStaticDraw(false);
         var mc = Minecraft.getInstance();
         var target = mc.gameRenderer.mainRenderTarget();
-        draw.target(((GlTexture) target.getColorTexture()).glId(), ((GlTexture) target.getDepthTexture()).glId(),
-                target.width, target.height);
+        draw.target(target.getColorTextureView(), target.getDepthTextureView(), target.width, target.height);
         GL11C.glDisable(GL11C.GL_STENCIL_TEST);
         if (!draw.bindNative(new Matrix4f(context.projection()).mul(context.modelView()), context.camera().position(),
                 true, true, mc.level.dimensionType().cardinalLightType() == CardinalLighting.Type.NETHER)) return;

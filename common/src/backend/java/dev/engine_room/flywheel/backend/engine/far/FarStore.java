@@ -1,18 +1,9 @@
 package dev.engine_room.flywheel.backend.engine.far;
 
 import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
-import com.mojang.renderpearl.api.commands.RenderPass;
-import com.mojang.renderpearl.api.pipeline.IndexType;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
-import com.mojang.renderpearl.api.textures.FilterMode;
-import com.mojang.renderpearl.api.textures.GpuSampler;
-import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
-import com.mojang.renderpearl.backend.opengl.GlBuffer;
-import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.material.DepthTest;
@@ -20,27 +11,13 @@ import dev.engine_room.flywheel.api.material.Material;
 import dev.engine_room.flywheel.api.material.Transparency;
 import dev.engine_room.flywheel.api.model.Model;
 import dev.engine_room.flywheel.lib.model.QuadIndexSequence;
-import dev.engine_room.flywheel.backend.compile.FarPrograms;
-import dev.engine_room.flywheel.backend.compile.IndirectPrograms;
-import dev.engine_room.flywheel.backend.compile.PipelineVersions;
 import dev.engine_room.flywheel.backend.compile.ProgramGeneration;
-import dev.engine_room.flywheel.backend.compile.RenderPipelineCompiler;
 import dev.engine_room.flywheel.backend.engine.BindlessSlots;
 import dev.engine_room.flywheel.backend.engine.MaterialEncoder;
 import dev.engine_room.flywheel.backend.engine.MaterialRenderState;
-import dev.engine_room.flywheel.backend.engine.MaterialSamplers;
 import dev.engine_room.flywheel.backend.engine.MeshPool;
 import dev.engine_room.flywheel.backend.engine.RenderPassUniforms;
-import dev.engine_room.flywheel.backend.engine.indirect.IndirectPipeline;
 import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
-import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
-import dev.engine_room.flywheel.backend.engine.uniform.Uniforms;
-import dev.engine_room.flywheel.backend.gl.GlBindlessTable;
-import dev.engine_room.flywheel.backend.gl.GlCompat;
-import dev.engine_room.flywheel.backend.gl.GlStateTracker;
-import dev.engine_room.flywheel.backend.gl.shader.GlProgram;
-import dev.engine_room.flywheel.backend.gl.buffer.GlBufferType;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
@@ -48,10 +25,8 @@ import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Vec3i;
-import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3fc;
@@ -61,21 +36,10 @@ import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
-import org.lwjgl.opengl.GL11C;
-import org.lwjgl.opengl.GL15C;
-import org.lwjgl.opengl.GL20C;
-import org.lwjgl.opengl.GL30C;
-import org.lwjgl.opengl.GL32C;
-import org.lwjgl.opengl.GL40C;
-import org.lwjgl.opengl.GL41C;
-import org.lwjgl.opengl.GL42C;
-import org.lwjgl.opengl.GL43C;
-import org.lwjgl.opengl.GL45C;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
-import java.nio.IntBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -86,22 +50,7 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import java.util.OptionalDouble;
 import java.util.function.Consumer;
-
-import static org.lwjgl.opengl.GL11.GL_TRIANGLES;
-import static org.lwjgl.opengl.GL11.GL_UNSIGNED_INT;
-import static org.lwjgl.opengl.GL30.glBindBufferRange;
-import static org.lwjgl.opengl.GL31.GL_UNIFORM_BUFFER;
-import static org.lwjgl.opengl.GL42.GL_COMMAND_BARRIER_BIT;
-import static org.lwjgl.opengl.GL42.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT;
-import static org.lwjgl.opengl.GL42.glMemoryBarrier;
-import static org.lwjgl.opengl.GL43.GL_DISPATCH_INDIRECT_BUFFER;
-import static org.lwjgl.opengl.GL43.GL_SHADER_STORAGE_BARRIER_BIT;
-import static org.lwjgl.opengl.GL43.glDispatchCompute;
-import static org.lwjgl.opengl.GL43.glDispatchComputeIndirect;
-import static org.lwjgl.opengl.GL43.glMultiDrawElementsIndirect;
 
 /**
  * Far visuals on the GPU. Rows (an instance preceded by its part slot) live in 32-row pages per instancer key in one
@@ -111,7 +60,7 @@ import static org.lwjgl.opengl.GL43.glMultiDrawElementsIndirect;
  * tile, which bricks that look alike share; a part past {@link #BRICK_BLOCKS} is split into bricks on a grid, each
  * its own box and slot. Each frame an entry pass picks every entry's level; mesh-level rows are culled into per-key
  * ranges and drawn by uber multi-draw, impostor-level bricks as ray-marched boxes. CPU work follows captures,
- * removals and readbacks only. Render thread.
+ * removals and readbacks only; every GPU resource and command goes through its {@link FarGpu}. Render thread.
  */
 public final class FarStore {
     private static final int RECORD_UINTS = 1;
@@ -146,8 +95,6 @@ public final class FarStore {
     // Owner word of a pooled page; the cull pass reads it only for valid rows.
     private static final int NO_OWNER = -1;
     private static final int UBO_FAR = 9;
-    private static final int UBO_INSTANCE_DRAW = 11;
-    private static final int UBO_EMBED_DRAW = 12;
     // Storage bindings, as internal/far declares them.
     private static final int SSBO_INPUT = 0;
     private static final int SSBO_OBJECTS = 1;
@@ -169,10 +116,6 @@ public final class FarStore {
     private static final int SSBO_BRICK_BOUNDS = 13;
     private static final int SSBO_BRICK_MASKS = 14;
     private static final int UNIT_SCRATCH_DEPTH = 12;
-    private static final int UNIT_ATLAS_COLOR = 13;
-    private static final int UNIT_ATLAS_AUX = 14;
-    private static final int UNIT_ATLAS_NORMAL = 15;
-    private static final int UNIT_ATLAS_MATERIAL = 16;
     private static final int EMPTY_MIN = sortable(Float.POSITIVE_INFINITY);
     private static final int EMPTY_MAX = sortable(Float.NEGATIVE_INFINITY);
     private static final Comparator<Draw> DRAW_ORDER = Comparator.comparingInt((Draw draw) -> draw.batch.bias)
@@ -185,40 +128,41 @@ public final class FarStore {
 
     private final MeshPool meshPool = new MeshPool();
     private final RenderPassUniforms renderPassUniforms = new RenderPassUniforms();
-    private final FarAtlas atlas = new FarAtlas();
-    private final FarReadback readback = new FarReadback();
+    private final FarGpu gpu;
+    private final FarAtlas atlas;
+    private final FarGpu.Readback readback;
     private @Nullable FarLayers layers;
     private final List<Brick> pendingLayers = new ArrayList<>();
     private boolean layeredProducerReady;
     private boolean frameConstantAmbientLight;
-    private final FarBuffer objects = new FarBuffer();
-    private final FarBuffer pages = new FarBuffer();
-    private final FarBuffer models = new FarBuffer();
-    private final FarBuffer modelBounds = new FarBuffer();
-    private final FarBuffer indices = new FarBuffer();
-    private final FarBuffer draws = new FarBuffer();
-    private final FarBuffer entries = new FarBuffer();
-    private final FarBuffer levels = new FarBuffer();
-    private final FarBuffer parts = new FarBuffer();
-    private final FarBuffer tiles = new FarBuffer();
-    private final FarBuffer newRows = new FarBuffer();
-    private final FarBuffer newPartBounds = new FarBuffer();
-    private final FarBuffer jobs = new FarBuffer();
-    private final FarBuffer brickRows = new FarBuffer();
-    private final FarBuffer brickGrids = new FarBuffer();
-    private final FarBuffer brickBounds = new FarBuffer();
-    private final FarBuffer brickMasks = new FarBuffer();
-    private final FarBuffer bakeIndices = new FarBuffer();
-    private final FarBuffer bakeDraws = new FarBuffer();
-    private final FarBuffer opaqueBounds = new FarBuffer();
-    private final FarBuffer impostors = new FarBuffer();
+    private final FarGpu.Buffer objects;
+    private final FarGpu.Buffer pages;
+    private final FarGpu.Buffer models;
+    private final FarGpu.Buffer modelBounds;
+    private final FarGpu.Buffer indices;
+    private final FarGpu.Buffer draws;
+    private final FarGpu.Buffer entries;
+    private final FarGpu.Buffer levels;
+    private final FarGpu.Buffer parts;
+    private final FarGpu.Buffer tiles;
+    private final FarGpu.Buffer newRows;
+    private final FarGpu.Buffer newPartBounds;
+    private final FarGpu.Buffer jobs;
+    private final FarGpu.Buffer brickRows;
+    private final FarGpu.Buffer brickGrids;
+    private final FarGpu.Buffer brickBounds;
+    private final FarGpu.Buffer brickMasks;
+    private final FarGpu.Buffer bakeIndices;
+    private final FarGpu.Buffer bakeDraws;
+    private final FarGpu.Buffer opaqueBounds;
+    private final FarGpu.Buffer impostors;
     // DrawArraysIndirect, then the next mesh dispatch and the resident row-page group count.
-    private final FarBuffer impostorCommand = new FarBuffer();
-    private final FarBuffer compares = new FarBuffer();
-    private final FarBuffer results = new FarBuffer();
-    private final FarBuffer far = new FarBuffer();
+    private final FarGpu.Buffer impostorCommand;
+    private final FarGpu.Buffer compares;
+    private final FarGpu.Buffer results;
+    private final FarGpu.Buffer far;
     // A light lookup table holding no section.
-    private final FarBuffer noLight = new FarBuffer();
+    private final FarGpu.Buffer noLight;
     private final Map<BatchKey, Batch> batchByKey = new HashMap<>();
     // By batch index; released slots are null until a new batch takes them.
     private final List<@Nullable Batch> batches = new ArrayList<>();
@@ -248,13 +192,8 @@ public final class FarStore {
     private int emissiveMaterials;
     private InstanceTypeIds.@Nullable Snapshot computeSnapshot;
     private ProgramGeneration required = ProgramGeneration.NONE;
-    private @Nullable RenderPipeline impostorPipeline;
-    private @Nullable GpuTexture scratchColor;
-    private @Nullable GpuTexture scratchDepth;
-    private @Nullable GpuTexture scratchNormal;
-    private @Nullable GpuTexture scratchMaterial;
-    private @Nullable GpuTextureView scratchColorView;
-    private @Nullable GpuTextureView scratchDepthView;
+    private FarGpu.@Nullable Pipeline impostorPipeline;
+    private FarGpu.@Nullable Scratch scratch;
     private int entrySlots;
     private int partSlots;
     private int tileSlots;
@@ -268,11 +207,9 @@ public final class FarStore {
     private int tick;
     private float partialTick;
     private float meshScale;
-    private int surfaceNormal;
+    private FarGpu.@Nullable Surfaces surfaces;
     private final Matrix4f drawProjection = new Matrix4f();
     private final Matrix4f occlusionClip = new Matrix4f();
-    private final Map<RenderPipeline, FarGlDraw> rawPipelines = new HashMap<>();
-    private final GpuBufferSlice[] vertexSlices = new GpuBufferSlice[16];
     private @Nullable RenderContext drawFrame;
     private @Nullable GpuBufferSlice projectionSlice;
     private @Nullable GpuBufferSlice fogSlice;
@@ -280,19 +217,43 @@ public final class FarStore {
     private @Nullable GpuBufferSlice transformSlice;
     private SceneOcclusion scene;
     private SceneOcclusion.@Nullable View occlusion;
-    private int rawFramebuffer;
-    private int drawWidth;
-    private int drawHeight;
     private int occlusionWidth;
     private int occlusionHeight;
     private int occlusionLevels;
     private int occlusionMode = SceneOcclusion.AUTO;
     private boolean depthCulling;
-    private int surfaceLight;
-    private int surfaceMaterial;
     private final Vector4f camera = new Vector4f();
 
-    public FarStore() {
+    public FarStore(FarGpu gpu) {
+        this.gpu = gpu;
+        atlas = new FarAtlas(gpu, false);
+        readback = gpu.readback();
+        objects = gpu.buffer();
+        pages = gpu.buffer();
+        models = gpu.buffer();
+        modelBounds = gpu.buffer();
+        indices = gpu.buffer();
+        draws = gpu.buffer();
+        entries = gpu.buffer();
+        levels = gpu.buffer();
+        parts = gpu.buffer();
+        tiles = gpu.buffer();
+        newRows = gpu.buffer();
+        newPartBounds = gpu.buffer();
+        jobs = gpu.buffer();
+        brickRows = gpu.buffer();
+        brickGrids = gpu.buffer();
+        brickBounds = gpu.buffer();
+        brickMasks = gpu.buffer();
+        bakeIndices = gpu.buffer();
+        bakeDraws = gpu.buffer();
+        opaqueBounds = gpu.buffer();
+        impostors = gpu.buffer();
+        impostorCommand = gpu.buffer();
+        compares = gpu.buffer();
+        results = gpu.buffer();
+        far = gpu.uniformBuffer();
+        noLight = gpu.buffer();
         far.ensure(FAR_BYTES);
         impostorCommand.ensure(32);
         noLight.ensure(16);
@@ -300,10 +261,17 @@ public final class FarStore {
     }
 
     /**
-     * The device can run far visuals: the GL compute and multi-draw path with its programs loaded.
+     * The device can run far visuals with its programs loaded.
      */
     public static boolean supported() {
-        return FarPrograms.get() != null && IndirectPrograms.allLoaded();
+        return FarGpu.supported();
+    }
+
+    /**
+     * The device this store records into; resources sharing its frame are made here.
+     */
+    public FarGpu gpu() {
+        return gpu;
     }
 
     /**
@@ -496,63 +464,49 @@ public final class FarStore {
     }
 
     /**
-     * Binds layer_sample.glsl storage, arrays and explicit view uniforms to an already published producer.
-     * No framebuffer, blend/depth state, opaque snapshot or radius policy is installed here. Render thread.
+     * Published layered storage for {@link FarGlSources}; null until a layered material appears.
      */
-    public void bindLayeredSource(GlProgram program, FarLayerView view) {
-        layers.bind(program);
-        parts.bindStorage(15);
-        tiles.bindStorage(12);
-        levels.bindStorage(5);
-        far.bindUniform(9);
-        bindLayerView(program, view);
+    @Nullable FarLayers layers() {
+        return layers;
     }
 
-    private static void bindLayerView(GlProgram program,
-                                      FarLayerView view) {
-        program.bind();
-        program.setMat4("_flw_farLayerViewProjection", view.viewProjection());
-        GL20C.glUniform3i(program.getUniformLocation("_flw_farLayerRenderOrigin"),
-                view.renderOrigin().getX(), view.renderOrigin().getY(), view.renderOrigin().getZ());
-        program.setVec3("_flw_farLayerCamera", (float) (view.camera().x - view.renderOrigin().getX()),
-                (float) (view.camera().y - view.renderOrigin().getY()),
-                (float) (view.camera().z - view.renderOrigin().getZ()));
-        program.setBool("_flw_farLayerZeroToOne", view.zeroToOne());
-        boolean hardwareZeroToOne = view.hardwareZeroToOne();
-        program.setVec2("_flw_farLayerDepthTransform", view.zeroToOne() == hardwareZeroToOne ? 1.0f
-                        : hardwareZeroToOne ? 0.5f : 2.0f,
-                view.zeroToOne() == hardwareZeroToOne ? 0.0f : hardwareZeroToOne ? 0.5f : -1.0f);
-        var matrix = view.viewProjection();
-        program.setFloat("_flw_farLayerPixelScale", (float) Math.sqrt(matrix.m01() * matrix.m01()
-                + matrix.m11() * matrix.m11() + matrix.m21() * matrix.m21()) * view.height() * 0.5f);
+    FarGpu.Buffer partBuffer() {
+        return parts;
     }
 
-    /**
-     * Draws one front box surface per ray; installs backface culling inside the caller's borrowed state scope.
-     */
-    public void drawLayeredBoxes(GlProgram program, FarLayerView view) {
-        bindLayeredSource(program, view);
-        layers.bindVertexArray();
-        GlStateManager._enableCull();
-        GL11C.glFrontFace(GL11C.GL_CCW);
-        impostors.bindStorage(11);
-        program.setBool("_flw_farLayerSingle", false);
-        GlBufferType.DRAW_INDIRECT_BUFFER.bind(impostorCommand.handle());
-        GL40C.glDrawArraysIndirect(GL_TRIANGLES, 0);
+    FarGpu.Buffer tileBuffer() {
+        return tiles;
+    }
+
+    FarGpu.Buffer levelBuffer() {
+        return levels;
+    }
+
+    FarGpu.Buffer farBuffer() {
+        return far;
+    }
+
+    FarGpu.Buffer impostorBuffer() {
+        return impostors;
+    }
+
+    FarGpu.Buffer impostorCommandBuffer() {
+        return impostorCommand;
+    }
+
+    FarGpu.Buffer noLightBuffer() {
+        return noLight;
+    }
+
+    RenderPassUniforms renderPassUniforms() {
+        return renderPassUniforms;
     }
 
     /**
-     * One published brick for bounded pixel/source-window adapters; selection is still checked on the GPU.
+     * This frame's projection, dynamic transform, fog and lighting blocks, in that order.
      */
-    public void drawLayeredBox(GlProgram program, FarLayerView view,
-                               int partSlot) {
-        bindLayeredSource(program, view);
-        layers.bindVertexArray();
-        GlStateManager._enableCull();
-        GL11C.glFrontFace(GL11C.GL_CCW);
-        program.setBool("_flw_farLayerSingle", true);
-        program.setUInt("_flw_farLayerPart", partSlot);
-        GL11C.glDrawArrays(GL_TRIANGLES, 0, 36);
+    GpuBufferSlice[] frameBlocks() {
+        return new GpuBufferSlice[]{projectionSlice, transformSlice, fogSlice, lightingSlice};
     }
 
     /**
@@ -560,9 +514,9 @@ public final class FarStore {
      * The consumer supplies its selected native/Iris transparency program and explicit producer view/state.
      */
     public record MeshBatch(Material material, GpuBuffer vertexBuffer,
-                            GpuBuffer indexBuffer, int commandBuffer,
-                            long commandOffset, int drawCount, int objectBuffer, int indexBufferTable,
-                            int partBuffer, int drawBuffer, RenderPipeline inputPipeline,
+                            GpuBuffer indexBuffer, GpuBuffer commandBuffer,
+                            long commandOffset, int drawCount, GpuBuffer objectBuffer, GpuBuffer indexBufferTable,
+                            GpuBuffer partBuffer, GpuBuffer drawBuffer, FarGpu.Pipeline inputPipeline,
                             ProgramGeneration required, int maximumInstances, int primitiveCount,
                             int modelBatch, int x, int y, int width, int height) {
     }
@@ -614,64 +568,11 @@ public final class FarStore {
                 var draw = drawList.get(i);
                 if (draw.batch.liveRows == 0) continue;
                 consumer.accept(new MeshBatch(draw.material, meshPool.vertexBuffer(), meshPool.indexBuffer(),
-                        draws.handle(), (long) i * DRAW_BYTES, 1, objects.handle(), indices.handle(), parts.handle(),
-                        draws.handle(), run.pipelines[0], draw.required, draw.batch.liveRows,
+                        draws.gpuBuffer(), (long) i * DRAW_BYTES, 1, objects.gpuBuffer(), indices.gpuBuffer(),
+                        parts.gpuBuffer(), draws.gpuBuffer(), run.pipelines[0], draw.required, draw.batch.liveRows,
                         draw.mesh.indexCount() / 3, draw.batch.index, 0, 0, 0, 0));
             }
         }
-    }
-
-    /**
-     * Binds a near-tier batch's original mesh/row/part inputs and fixed engine bindings. The published program must
-     * bind _FlwRenderOrigin at UBO10, _FlwInstanceDraw at11 and _FlwEmbedDraw at12 during link setup. The caller owns
-     * projection/dynamic-transform/fog/light blocks, target/OIT state and material samplers. Render thread.
-     */
-    public void bindTranslucentMeshSource(GlProgram program,
-                                          MeshBatch batch, FarLayerView view) {
-        var input = rawPipelines.get(batch.inputPipeline());
-        vertexSlices[0] = batch.vertexBuffer().slice();
-        input.vertices(vertexSlices);
-        input.indices(batch.indexBuffer());
-        bindLayerView(program, view);
-        if (batch.material().backfaceCulling()) GlStateManager._enableCull();
-        else GlStateManager._disableCull();
-        bindUniform(0, projectionSlice);
-        bindUniform(1, transformSlice);
-        bindUniform(2, fogSlice);
-        bindUniform(3, lightingSlice);
-        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 1, batch.objectBuffer());
-        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 2, batch.indexBufferTable());
-        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 4, batch.drawBuffer());
-        GL30C.glBindBufferBase(GL43C.GL_SHADER_STORAGE_BUFFER, 15, batch.partBuffer());
-        noLight.bindStorage(5);
-        noLight.bindStorage(6);
-        far.bindUniform(9);
-        bindUniform(10, renderPassUniforms.renderOriginSlice());
-        bindUniform(11, renderPassUniforms.material(MaterialEncoder.packProperties(batch.material())));
-        bindUniform(12, renderPassUniforms.embedDraw((int) (batch.commandOffset() / DRAW_BYTES)));
-        if (GlCompat.SUPPORTS_BINDLESS_TEXTURES) GlBindlessTable.bind();
-        GlBufferType.DRAW_INDIRECT_BUFFER.bind(batch.commandBuffer());
-    }
-
-    /**
-     * Publish callback setup for the source-specific near-tier uniform blocks.
-     */
-    public static void setupTranslucentMeshProgram(GlProgram program) {
-        program.setUniformBlockBinding("Projection", 0);
-        program.setUniformBlockBinding("DynamicTransforms", 1);
-        program.setUniformBlockBinding("Fog", 2);
-        program.setUniformBlockBinding("Lighting", 3);
-        program.setUniformBlockBinding("_FlwRenderOrigin", 10);
-        program.setUniformBlockBinding("_FlwInstanceDraw", 11);
-        program.setUniformBlockBinding("_FlwEmbedDraw", 12);
-    }
-
-    /**
-     * Binds the original source inputs; projection/model-view slices and material samplers belong to the producer.
-     */
-    public void bindTranslucentMesh(GlProgram program,
-                                    MeshBatch batch, FarLayerView view) {
-        bindTranslucentMeshSource(program, batch, view);
     }
 
     public int size() {
@@ -830,15 +731,15 @@ public final class FarStore {
     /**
      * Prepares entries of {@code frame}, seen through {@code projection}, baking parts whose bounds arrived.
      * Blaze3D's projection, fog and lighting are the caller's; culling and drawing follow the host's opaque terrain.
-     * Render thread, outside any render pass.
+     * {@code surfaces}: the shaderpack planes drawn beside colour and depth this frame. Render thread, outside any
+     * render pass.
      */
     public void prepare(GpuTextureView color, GpuTextureView depth, RenderContext frame, Matrix4f projection,
                         Matrix4fc modelView, Vec3i origin, boolean constantAmbientLight, int tick, float partialTick,
-                        float meshScale, int surfaceNormal, int surfaceLight, int surfaceMaterial) {
+                        float meshScale, FarGpu.@Nullable Surfaces surfaces) {
         scene = SceneOcclusion.of(frame.camera().entity().level());
         scene.projection(projection);
         depthCulling = false;
-        FarPrograms programs = FarPrograms.get();
         readback.poll();
         if (layers != null) layers.poll();
         // Before the flush, which compacts released meshes and so moves the base vertices the draws record.
@@ -853,7 +754,7 @@ public final class FarStore {
         if (pagesDirty) {
             pages.ensure((long) pageWords.size() * 4);
             pages.write(0, pageWords.elements(), pageWords.size());
-            writeInts(impostorCommand, 16, 0, 1, 1, pageWords.size() / 4);
+            impostorCommand.writeInts(16, 0, 1, 1, pageWords.size() / 4);
             pagesDirty = false;
         }
         levels.ensure((long) entrySlots * 4);
@@ -870,12 +771,8 @@ public final class FarStore {
         this.tick = tick;
         this.partialTick = partialTick;
         this.meshScale = meshScale;
-        this.surfaceNormal = surfaceNormal;
-        this.surfaceLight = surfaceLight;
-        this.surfaceMaterial = surfaceMaterial;
+        this.surfaces = surfaces;
         drawFrame = frame;
-        drawWidth = color.texture().getWidth(0);
-        drawHeight = color.texture().getHeight(0);
         drawProjection.set(projection);
         occlusionClip.set(projection).mul(modelView);
         projectionSlice = RenderSystem.getProjectionMatrixBuffer();
@@ -885,131 +782,123 @@ public final class FarStore {
         camera.set((float) (eye.x - origin.getX()), (float) (eye.y - origin.getY()), (float) (eye.z - origin.getZ()),
                 projection.m11() * color.texture().getHeight(0) * 0.5f);
 
-        computeSnapshot = programs.prepare();
+        computeSnapshot = gpu.preparePrograms();
         int cullTypes = computeSnapshot == null ? 0 : computeSnapshot.types().size();
         boolean bakeReady = computeSnapshot != null && cullTypes >= required.types();
-        rawPipelines.keySet().removeIf(pipeline -> !RenderPipelineCompiler.ready(pipeline));
+        gpu.prunePipelines();
         for (Run run : runs) {
-            run.pipelines = IndirectPipeline.farPipelinesFor(run.material, surfaceNormal != 0);
+            run.pipelines = gpu.rowPipelines(run.material, surfaces != null);
             run.coverage = run.pipelines == null ? ProgramGeneration.NONE
-                    : PipelineVersions.generation(run.pipelines[0]).culledBy(cullTypes);
+                    : run.pipelines[0].generation().culledBy(cullTypes);
             if (layered(run.material)) {
-                run.capture = FarLayerPipeline.get(run.material);
+                run.capture = gpu.capturePipeline(run.material);
                 bakeReady &= run.capture != null
-                        && PipelineVersions.generation(run.capture).culledBy(cullTypes).covers(run.required);
-                if (run.capture != null) rawPipelines.computeIfAbsent(run.capture, FarGlDraw::new);
+                        && run.capture.generation().culledBy(cullTypes).covers(run.required);
+                if (run.capture != null) gpu.preparePipeline(run.capture);
             }
             bakeReady &= run.coverage.covers(run.required);
-            if (run.pipelines != null) rawPipelines.computeIfAbsent(run.pipelines[0], FarGlDraw::new);
+            if (run.pipelines != null) gpu.preparePipeline(run.pipelines[0]);
         }
-        impostorPipeline = FarImpostorPipeline.get(surfaceNormal != 0);
-        if (impostorPipeline != null) rawPipelines.computeIfAbsent(impostorPipeline, FarGlDraw::new);
+        impostorPipeline = gpu.impostorPipeline(surfaces != null);
+        if (impostorPipeline != null) gpu.preparePipeline(impostorPipeline);
         bakeReady &= impostorPipeline != null;
-        if (layers != null) bakeReady &= programs.prepareLayers() && layeredProducerReady;
-        if (bakeReady) finishLayers(programs);
+        if (layers != null) bakeReady &= gpu.prepareLayerPrograms() && layeredProducerReady;
+        if (bakeReady) finishLayers();
         if (bakeReady && (!newParts.isEmpty() || !gridded.isEmpty() || !bakeQueue.isEmpty())) {
-            Uniforms.bindAll();
-            FrameUniforms.bindView(frame, projection);
+            gpu.frameUniforms(frame, projection);
             try {
-                bounds(programs);
-                bricks(programs);
-                bake(programs);
+                bounds();
+                bricks();
+                bake();
             } finally {
-                FrameUniforms.bind();
+                gpu.mainFrameUniforms();
             }
         }
         var textureManager = Minecraft.getInstance().getTextureManager();
         for (Draw draw : drawList) textureManager.getTexture(draw.material.texture());
-        if (GlCompat.SUPPORTS_BINDLESS_TEXTURES) GlBindlessTable.refresh(textureManager);
+        if (gpu.bindless()) gpu.refreshBindless();
         long entryWork = (long) entryByPos.size() * 256;
         long brickWork = 36L * bakedBricks;
         scene.farWork(Math.max(entryWork, brickWork), occlusionMode);
     }
 
     /**
-     * Culls and draws against this frame's completed opaque host depth, inside the host's GL work.
+     * Culls and draws against this frame's completed opaque host depth, inside the host's pass-free window.
      */
-    public void draw(FarDepth source, int color, int depth) {
+    public void draw(FarDepth source, GpuTextureView color, GpuTextureView depth) {
         if (computeSnapshot == null) {
-            try (var _ = FarGlState.capture()) {
+            try (var _ = gpu.hostScope()) {
                 occlusionWidth = source.width();
                 occlusionHeight = source.height();
                 drawRaw(color, depth);
             }
             return;
         }
-        GlCompat.pushDebugGroup("far/render");
-        try (var saved = FarGlState.capture()) {
+        gpu.pushLabel("far/render");
+        try (var saved = gpu.hostScope()) {
             occlusionWidth = source.width();
             occlusionHeight = source.height();
             occlusion = scene.capture(source);
             depthCulling = occlusionMode != SceneOcclusion.FORCE_OFF && occlusion != null;
             if (depthCulling) {
                 occlusionLevels = occlusion.levels();
-                occlusion.bind();
+                occlusion.bind(gpu);
             }
-            var programs = FarPrograms.get();
-            Uniforms.bindAll();
-            FrameUniforms.bindView(drawFrame, drawProjection);
-            GlCompat.pushDebugGroup("far/select_entries");
+            gpu.frameUniforms(drawFrame, drawProjection);
+            gpu.pushLabel("far/select_entries");
             try {
                 writeFar(entrySlots);
-                programs.entries().bind();
-                levels.bindStorage(SSBO_LEVELS);
-                entries.bindStorage(SSBO_ENTRIES);
-                models.bindStorage(SSBO_MODELS);
-                impostorCommand.bindStorage(SSBO_RESULTS);
-                glDispatchCompute((Math.max(entrySlots, batches.size()) + 63) / 64, 1, 1);
-                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
+                gpu.storage(SSBO_LEVELS, levels);
+                gpu.storage(SSBO_ENTRIES, entries);
+                gpu.storage(SSBO_MODELS, models);
+                gpu.storage(SSBO_RESULTS, impostorCommand);
+                gpu.dispatch(FarKernel.ENTRIES, (Math.max(entrySlots, batches.size()) + 63) / 64);
+                gpu.barrier(FarGpu.BARRIER_STORAGE | FarGpu.BARRIER_COMMAND);
             } finally {
-                GlCompat.popDebugGroup();
+                gpu.popLabel();
             }
 
-            GlCompat.pushDebugGroup("far/cull_rows");
+            gpu.pushLabel("far/cull_rows");
             try {
-                programs.cull(computeSnapshot).bind();
-                pages.bindStorage(SSBO_INPUT);
-                objects.bindStorage(SSBO_OBJECTS);
-                indices.bindStorage(SSBO_INDICES);
-                levels.bindStorage(SSBO_LEVELS);
-                parts.bindStorage(SSBO_PARTS);
-                GL15C.glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, impostorCommand.handle());
-                glDispatchComputeIndirect(16);
-                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                gpu.storage(SSBO_INPUT, pages);
+                gpu.storage(SSBO_OBJECTS, objects);
+                gpu.storage(SSBO_INDICES, indices);
+                gpu.storage(SSBO_LEVELS, levels);
+                gpu.storage(SSBO_PARTS, parts);
+                gpu.dispatchIndirect(FarKernel.CULL, impostorCommand, 16);
+                gpu.barrier(FarGpu.BARRIER_STORAGE);
             } finally {
-                GlCompat.popDebugGroup();
+                gpu.popLabel();
             }
 
-            GlCompat.pushDebugGroup("far/apply_counts");
+            gpu.pushLabel("far/apply_counts");
             try {
-                IndirectPrograms.get().getApplyProgram().bind();
-                draws.bindStorage(SSBO_DRAWS);
-                glDispatchCompute(GlCompat.getComputeGroupCount(drawList.size()), 1, 1);
+                gpu.storage(SSBO_DRAWS, draws);
+                gpu.kernelUInt(FarKernel.APPLY, "_flw_drawCount", drawList.size());
+                gpu.dispatch(FarKernel.APPLY, gpu.computeGroups(drawList.size()));
             } finally {
-                GlCompat.popDebugGroup();
+                gpu.popLabel();
             }
 
-            GlCompat.pushDebugGroup("far/select_parts");
+            gpu.pushLabel("far/select_parts");
             try {
-                programs.parts().bind();
-                levels.bindStorage(SSBO_LEVELS);
-                parts.bindStorage(SSBO_PARTS);
-                impostors.bindStorage(SSBO_IMPOSTORS);
-                tiles.bindStorage(SSBO_TILES);
-                glDispatchCompute((partSlots + 63) / 64, 1, 1);
-                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
+                gpu.storage(SSBO_LEVELS, levels);
+                gpu.storage(SSBO_PARTS, parts);
+                gpu.storage(SSBO_IMPOSTORS, impostors);
+                gpu.storage(SSBO_TILES, tiles);
+                gpu.dispatch(FarKernel.PARTS, (partSlots + 63) / 64);
+                gpu.barrier(FarGpu.BARRIER_STORAGE | FarGpu.BARRIER_COMMAND);
             } finally {
-                GlCompat.popDebugGroup();
+                gpu.popLabel();
             }
-            GlStateTracker.invalidateEncoderProgramCache();
-            GlCompat.pushDebugGroup("far/draw_targets");
+            gpu.pushLabel("far/draw_targets");
             try {
                 drawRaw(color, depth);
             } finally {
-                GlCompat.popDebugGroup();
+                gpu.popLabel();
             }
         } finally {
-            GlCompat.popDebugGroup();
+            gpu.popLabel();
         }
     }
 
@@ -1032,16 +921,16 @@ public final class FarStore {
      */
     public Submitted submitted() {
         try (var stack = MemoryStack.stackPush()) {
-            IntBuffer values = stack.mallocInt(Math.max(drawList.size() * (DRAW_BYTES / 4), 4));
+            ByteBuffer values = stack.malloc(Math.max(drawList.size() * DRAW_BYTES, 16));
             int rows = 0;
             if (!drawList.isEmpty()) {
-                values.limit(drawList.size() * (DRAW_BYTES / 4));
-                GL45C.glGetNamedBufferSubData(draws.handle(), 0, values);
-                for (int i = 0; i < drawList.size(); i++) rows += values.get(i * (DRAW_BYTES / 4) + 4 / 4);
+                values.limit(drawList.size() * DRAW_BYTES);
+                draws.read(0, values);
+                for (int i = 0; i < drawList.size(); i++) rows += values.getInt(i * DRAW_BYTES + 4);
             }
-            values.clear().limit(4);
-            GL45C.glGetNamedBufferSubData(impostorCommand.handle(), 0, values);
-            return new Submitted(rows, values.get(1));
+            values.clear().limit(16);
+            impostorCommand.read(0, values);
+            return new Submitted(rows, values.getInt(4));
         }
     }
 
@@ -1077,20 +966,13 @@ public final class FarStore {
         if (layers != null) layers.close();
         pendingLayers.clear();
         readback.delete();
-        if (rawFramebuffer != 0) GL30C.glDeleteFramebuffers(rawFramebuffer);
-        for (FarBuffer buffer : List.of(objects, pages, models, modelBounds, indices, draws, entries, levels, parts,
+        for (var buffer : List.of(objects, pages, models, modelBounds, indices, draws, entries, levels, parts,
                 tiles, newRows, newPartBounds, jobs, brickRows, brickGrids, brickBounds, brickMasks, bakeIndices,
                 bakeDraws, opaqueBounds, impostors, impostorCommand, compares, results, far, noLight)) {
             buffer.delete();
         }
-        if (scratchColor != null) {
-            scratchColorView.close();
-            scratchDepthView.close();
-            scratchColor.close();
-            scratchDepth.close();
-            scratchNormal.close();
-            scratchMaterial.close();
-        }
+        if (scratch != null) scratch.delete();
+        gpu.delete();
     }
 
     private Part addPart(Entry entry, Vec3i origin, List<FarRow> rows, int light) {
@@ -1134,7 +1016,7 @@ public final class FarStore {
             for (var material : batches.get(batchIndex).materials) part.layerClasses |= layerClass(material).bit();
         }
         part.layered = part.layerClasses != 0;
-        if (part.layered && layers == null) layers = new FarLayers();
+        if (part.layered && layers == null) layers = new FarLayers(gpu);
         newParts.add(part);
 
         FarRow pose = rows.get(0);
@@ -1186,7 +1068,7 @@ public final class FarStore {
     }
 
     // Grows the bounds of entries and parts by their rows added since the last render, then reads the parts' back.
-    private void bounds(FarPrograms programs) {
+    private void bounds() {
         if (newParts.isEmpty()) {
             return;
         }
@@ -1211,18 +1093,17 @@ public final class FarStore {
             newRows.ensure(rows.size() * 4L);
             newRows.write(0, rows.elements(), rows.size());
             writeFar(rowCount);
-            programs.bounds(computeSnapshot).bind();
-            newRows.bindStorage(SSBO_INPUT);
-            objects.bindStorage(SSBO_OBJECTS);
-            models.bindStorage(SSBO_MODELS);
-            modelBounds.bindStorage(SSBO_MODEL_BOUNDS);
-            parts.bindStorage(SSBO_PARTS);
-            entries.bindStorage(SSBO_ENTRIES);
-            newPartBounds.bindStorage(SSBO_JOBS);
-            glDispatchCompute(GlCompat.getComputeGroupCount(rowCount), 1, 1);
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            gpu.storage(SSBO_INPUT, newRows);
+            gpu.storage(SSBO_OBJECTS, objects);
+            gpu.storage(SSBO_MODELS, models);
+            gpu.storage(SSBO_MODEL_BOUNDS, modelBounds);
+            gpu.storage(SSBO_PARTS, parts);
+            gpu.storage(SSBO_ENTRIES, entries);
+            gpu.storage(SSBO_JOBS, newPartBounds);
+            gpu.dispatch(FarKernel.BOUNDS, gpu.computeGroups(rowCount));
+            gpu.barrier(FarGpu.BARRIER_STORAGE);
         }
-        readback.request(newPartBounds.handle(), 0, empty.length * 4, data -> {
+        readback.request(newPartBounds, 0, empty.length * 4, data -> {
             for (int i = 0; i < bounded.size(); i++) {
                 Part part = bounded.get(i);
                 if (!part.removed) {
@@ -1276,7 +1157,7 @@ public final class FarStore {
 
     // The rows of gridded parts into their bricks, read back: each brick a row reaches gets the rows' boxes clipped to
     // it and the rows that reach it.
-    private void bricks(FarPrograms programs) {
+    private void bricks() {
         List<Grid> grids = new ArrayList<>();
         for (Grid grid : gridded) {
             if (!grid.part.removed) {
@@ -1323,18 +1204,17 @@ public final class FarStore {
         brickBounds.write(0, empty, empty.length);
         brickMasks.ensure(rowCount * 32L);
         writeFar(rowCount);
-        programs.bricks(computeSnapshot).bind();
-        brickRows.bindStorage(SSBO_INPUT);
-        objects.bindStorage(SSBO_OBJECTS);
-        modelBounds.bindStorage(SSBO_MODEL_BOUNDS);
-        parts.bindStorage(SSBO_PARTS);
-        brickGrids.bindStorage(SSBO_BRICK_GRIDS);
-        brickBounds.bindStorage(SSBO_BRICK_BOUNDS);
-        brickMasks.bindStorage(SSBO_BRICK_MASKS);
-        glDispatchCompute(GlCompat.getComputeGroupCount(rowCount), 1, 1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        gpu.storage(SSBO_INPUT, brickRows);
+        gpu.storage(SSBO_OBJECTS, objects);
+        gpu.storage(SSBO_MODEL_BOUNDS, modelBounds);
+        gpu.storage(SSBO_PARTS, parts);
+        gpu.storage(SSBO_BRICK_GRIDS, brickGrids);
+        gpu.storage(SSBO_BRICK_BOUNDS, brickBounds);
+        gpu.storage(SSBO_BRICK_MASKS, brickMasks);
+        gpu.dispatch(FarKernel.BRICKS, gpu.computeGroups(rowCount));
+        gpu.barrier(FarGpu.BARRIER_STORAGE);
         int[] masks = new int[rowCount * 2];
-        readback.request(brickMasks.handle(), 0, rowCount * 32, data -> {
+        readback.request(brickMasks, 0, rowCount * 32, data -> {
             data.asIntBuffer().get(masks);
             int rowBase = 0;
             for (Grid grid : grids) {
@@ -1347,7 +1227,7 @@ public final class FarStore {
                 rowBase += grid.part.rows.length;
             }
         });
-        readback.request(brickBounds.handle(), 0, brickCount * 32, data -> {
+        readback.request(brickBounds, 0, brickCount * 32, data -> {
             int brickBase = 0;
             int rowBase = 0;
             for (Grid grid : grids) {
@@ -1418,8 +1298,7 @@ public final class FarStore {
             if (brick != part) {
                 // Pose, entry and light as its part; no tile, live, not baked: the part has not been baked either.
                 parts.ensure((long) partSlots * PART_BYTES);
-                GL45C.glCopyNamedBufferSubData(parts.handle(), parts.handle(), (long) part.slot * PART_BYTES,
-                        (long) brick.slot * PART_BYTES, PART_BYTES);
+                parts.copy((long) part.slot * PART_BYTES, parts, (long) brick.slot * PART_BYTES, PART_BYTES);
             }
             bricks[k] = brick;
         }
@@ -1460,9 +1339,9 @@ public final class FarStore {
                 MAX_FACE_TEXELS);
     }
 
-    private void bake(FarPrograms programs) {
+    private void bake() {
         for (int round = 0; round < MAX_ROUNDS; round++) {
-            if (!bakeRound(programs)) {
+            if (!bakeRound()) {
                 return;
             }
         }
@@ -1471,7 +1350,7 @@ public final class FarStore {
     // Queued bricks while they fit the scratch: a brick of a known appearance is probed (its scratch view compared with
     // that appearance's tiles, a match taken once read back, a miss queued again for a tile of its own), any other is
     // baked into a new tile with its levels. False once nothing was queued.
-    private boolean bakeRound(FarPrograms programs) {
+    private boolean bakeRound() {
         List<Job> full = new ArrayList<>();
         List<Job> probes = new ArrayList<>();
         Scratch scratch = new Scratch();
@@ -1567,42 +1446,40 @@ public final class FarStore {
             Arrays.fill(opaqueWords, at, at + 4, EMPTY_MIN);
             Arrays.fill(opaqueWords, at + 4, at + 8, EMPTY_MAX);
         }
-        opaqueBounds.ensure(opaqueWords.length * 4L, GlCompat.MAX_SHADER_STORAGE_BLOCK_SIZE);
+        opaqueBounds.ensure(opaqueWords.length * 4L, gpu.maxStorageBlock());
         opaqueBounds.write(0, opaqueWords, opaqueWords.length);
         bakeRows();
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        gpu.barrier(FarGpu.BARRIER_STORAGE);
         for (Job job : round) {
             if (job.brick.part.layered && job.brick.layerTile == null && job.brick.layerBake == null) {
-                captureLayers(job, programs);
+                captureLayers(job);
             }
         }
-        jobs.bindStorage(SSBO_JOBS);
+        gpu.storage(SSBO_JOBS, jobs);
 
         if (!full.isEmpty()) {
-            programs.bakeFinish().bind();
-            jobs.bindStorage(SSBO_JOBS);
-            tiles.bindStorage(SSBO_TILES);
+            gpu.storage(SSBO_JOBS, jobs);
+            gpu.storage(SSBO_TILES, tiles);
             bindScratch();
-            FarAtlas.bindImage(1, atlas.color(), 0, GL15C.GL_WRITE_ONLY, false);
-            FarAtlas.bindImage(2, atlas.aux(), 0, GL15C.GL_WRITE_ONLY, true);
-            FarAtlas.bindImage(4, atlas.normal(), 0, GL15C.GL_WRITE_ONLY, false);
-            atlas.bindMaterialImage(6, 0, GL15C.GL_WRITE_ONLY);
-            glDispatchCompute(full.size() * 6, 1, 1);
-            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+            gpu.image(1, atlas.plane(FarAtlas.COLOR), 0, FarGpu.ACCESS_WRITE);
+            gpu.image(2, atlas.plane(FarAtlas.AUX), 0, FarGpu.ACCESS_WRITE);
+            gpu.image(4, atlas.plane(FarAtlas.NORMAL), 0, FarGpu.ACCESS_WRITE);
+            gpu.image(6, atlas.plane(FarAtlas.MATERIAL), 0, FarGpu.ACCESS_WRITE);
+            gpu.dispatch(FarKernel.BAKE_FINISH, full.size() * 6);
+            gpu.barrier(FarGpu.BARRIER_IMAGE | FarGpu.BARRIER_STORAGE);
 
-            programs.bakeMip().bind();
             for (int level = 1; level < FarAtlas.LEVELS; level++) {
                 writeFar(level);
-                FarAtlas.bindImage(0, atlas.color(), level - 1, GL15C.GL_READ_ONLY, false);
-                FarAtlas.bindImage(1, atlas.color(), level, GL15C.GL_WRITE_ONLY, false);
-                FarAtlas.bindImage(2, atlas.aux(), level - 1, GL15C.GL_READ_ONLY, true);
-                FarAtlas.bindImage(3, atlas.aux(), level, GL15C.GL_WRITE_ONLY, true);
-                FarAtlas.bindImage(4, atlas.normal(), level - 1, GL15C.GL_READ_ONLY, false);
-                FarAtlas.bindImage(5, atlas.normal(), level, GL15C.GL_WRITE_ONLY, false);
-                atlas.bindMaterialImage(6, level - 1, GL15C.GL_READ_ONLY);
-                atlas.bindMaterialImage(7, level, GL15C.GL_WRITE_ONLY);
-                glDispatchCompute(full.size() * 6, 1, 1);
-                glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+                gpu.image(0, atlas.plane(FarAtlas.COLOR), level - 1, FarGpu.ACCESS_READ);
+                gpu.image(1, atlas.plane(FarAtlas.COLOR), level, FarGpu.ACCESS_WRITE);
+                gpu.image(2, atlas.plane(FarAtlas.AUX), level - 1, FarGpu.ACCESS_READ);
+                gpu.image(3, atlas.plane(FarAtlas.AUX), level, FarGpu.ACCESS_WRITE);
+                gpu.image(4, atlas.plane(FarAtlas.NORMAL), level - 1, FarGpu.ACCESS_READ);
+                gpu.image(5, atlas.plane(FarAtlas.NORMAL), level, FarGpu.ACCESS_WRITE);
+                gpu.image(6, atlas.plane(FarAtlas.MATERIAL), level - 1, FarGpu.ACCESS_READ);
+                gpu.image(7, atlas.plane(FarAtlas.MATERIAL), level, FarGpu.ACCESS_WRITE);
+                gpu.dispatch(FarKernel.BAKE_MIP, full.size() * 6);
+                gpu.barrier(FarGpu.BARRIER_IMAGE);
             }
             for (Job job : full) {
                 writeInt(parts, (long) job.brick.slot * PART_BYTES + 52, job.tile.slot);
@@ -1610,7 +1487,7 @@ public final class FarStore {
             }
         }
         if (!probes.isEmpty()) {
-            compare(programs, probes, full.size());
+            compare(probes, full.size());
         }
         return true;
     }
@@ -1638,7 +1515,7 @@ public final class FarStore {
         return rows.toIntArray();
     }
 
-    private void captureLayers(Job job, FarPrograms programs) {
+    private void captureLayers(Job job) {
         Brick brick = job.brick;
         int[] captureRows = layerRows(brick);
         int sources = 0;
@@ -1699,75 +1576,46 @@ public final class FarStore {
         }
         bake.drawMeta.ensure(metadata.length * 4L);
         bake.drawMeta.write(0, metadata, metadata.length);
-        GlStateTracker.invalidateEncoderProgramCache();
-        try (var saved = FarGlState.capture()) {
-            // The existing scratch framebuffer provides dimensions only; capture writes SSBOs, never its attachments.
-            if (rawFramebuffer == 0) rawFramebuffer = GL45C.glCreateFramebuffers();
-            GL45C.glNamedFramebufferTexture(rawFramebuffer, GL30C.GL_DEPTH_ATTACHMENT, 0, 0);
-            GL45C.glNamedFramebufferTexture(rawFramebuffer, GL30C.GL_STENCIL_ATTACHMENT, 0, 0);
-            GL45C.glNamedFramebufferTexture(rawFramebuffer, GL30C.GL_COLOR_ATTACHMENT0,
-                    ((GlTexture) scratchColor).glId(), 0);
-            for (int attachment = 1; attachment < 4; attachment++)
-                GL45C.glNamedFramebufferTexture(rawFramebuffer, GL30C.GL_COLOR_ATTACHMENT0 + attachment, 0, 0);
-            GL45C.glNamedFramebufferDrawBuffer(rawFramebuffer, GL30C.GL_COLOR_ATTACHMENT0);
-            GlStateManager._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, rawFramebuffer);
-            GlStateManager._viewport(0, 0, SCRATCH_SIZE, SCRATCH_SIZE);
-            GL11C.glDisable(GL32C.GL_DEPTH_CLAMP);
-            for (int i = 0; i < 4; i++) GL11C.glEnable(GL30C.GL_CLIP_DISTANCE0 + i);
-            vertexSlices[0] = meshPool.vertexBuffer().slice();
-            objects.bindStorage(SSBO_OBJECTS);
-            parts.bindStorage(SSBO_PARTS);
-            noLight.bindStorage(SSBO_LIGHT_LUT);
-            noLight.bindStorage(SSBO_LIGHT_SECTIONS);
-            tiles.bindStorage(SSBO_TILES);
-            far.bindUniform(UBO_FAR);
-            bake.indices.bindStorage(SSBO_INDICES);
-            bake.jobs.bindStorage(SSBO_JOBS);
-            bake.commands.bindStorage(SSBO_DRAWS);
-            bake.drawMeta.bindStorage(11);
+        try (var pass = gpu.capture(scratch, bake.commands, rowInputs())) {
+            gpu.storage(SSBO_OBJECTS, objects);
+            gpu.storage(SSBO_PARTS, parts);
+            gpu.storage(SSBO_LIGHT_LUT, noLight);
+            gpu.storage(SSBO_LIGHT_SECTIONS, noLight);
+            gpu.storage(SSBO_TILES, tiles);
+            gpu.uniform(UBO_FAR, far);
+            gpu.storage(SSBO_INDICES, bake.indices);
+            gpu.storage(SSBO_JOBS, bake.jobs);
+            gpu.storage(SSBO_DRAWS, bake.commands);
+            gpu.storage(11, bake.drawMeta);
             bake.bind();
-            if (GlCompat.SUPPORTS_BINDLESS_TEXTURES) GlBindlessTable.bind();
-            GlBufferType.DRAW_INDIRECT_BUFFER.bind(bake.commands.handle());
             for (Run run : runs) {
                 if (!layered(run.material)) continue;
-                var pipeline = rawPipeline(run.capture);
-                pipeline.vertices(vertexSlices);
-                pipeline.indices(meshPool.indexBuffer());
-                int program = pipeline.program();
-                GL41C.glProgramUniform1ui(program,
-                        pipeline.uniformLocation("_flw_farLayerNodeCapacity"), bake.capacity);
-                GL41C.glProgramUniform1f(program,
-                        pipeline.uniformLocation("_flw_farLayerDensity"), brick.part.density);
-                GL41C.glProgramUniform3f(program,
-                        pipeline.uniformLocation("_flw_farLayerExtent"),
-                        brick.extent[0], brick.extent[1], brick.extent[2]);
-                if (GlCompat.SUPPORTS_BINDLESS_TEXTURES) {
-                    submit(run.start, run.end);
+                pass.pipeline(run.capture);
+                pass.window(bake.capacity, brick.part.density, brick.extent);
+                if (gpu.bindless()) {
+                    submit(pass, run.start, run.end);
                 } else {
                     for (int d = run.start; d < run.end; d++) {
-                        var material = drawList.get(d).material;
-                        pipeline.texture("Sampler0", Minecraft.getInstance().getTextureManager()
-                                                              .getTexture(material.texture()).getTextureView(),
-                                MaterialSamplers.get(material));
-                        submit(d, d + 1);
+                        pass.texture(drawList.get(d).material);
+                        submit(pass, d, d + 1);
                     }
                 }
             }
-            GL42C.glMemoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
-            layers.finish(bake, programs, completed -> {
+            gpu.barrier(FarGpu.BARRIER_STORAGE);
+            layers.finish(bake, completed -> {
                 if (!brick.part.removed && brick.layerBake == completed) brick.layerSummaryReady = true;
             });
         }
     }
 
-    private void finishLayers(FarPrograms programs) {
+    private void finishLayers() {
         if (pendingLayers.isEmpty()) return;
-        try (var state = FarComputeState.captureLayerPublication()) {
-            finishLayerJobs(programs);
+        try (var _ = gpu.publicationScope()) {
+            finishLayerJobs();
         }
     }
 
-    private void finishLayerJobs(FarPrograms programs) {
+    private void finishLayerJobs() {
         for (var brick : List.copyOf(pendingLayers)) {
             if (!brick.layerSummaryReady) continue;
             var bake = brick.layerBake;
@@ -1779,12 +1627,11 @@ public final class FarStore {
                 continue;
             }
             if (!bake.comparisonRequested) {
-                layers.compare(bake, layerAppearance(brick),
-                        brick.extent, brick.layerScratch, programs);
+                layers.compare(bake, layerAppearance(brick), brick.extent, brick.layerScratch);
             }
             if (!bake.comparisonReady) continue;
-            var tile = layers.publish(bake, layerAppearance(brick),
-                    brick.extent, brick.clipExtent, brick.layerScratch, programs);
+            var tile = layers.publish(bake, layerAppearance(brick), brick.extent, brick.clipExtent,
+                    brick.layerScratch);
             if (tile == null) throw new IllegalStateException("Far layered atlas byte capacity exhausted");
             brick.layerTile = tile;
             brick.layerBake = null;
@@ -1827,8 +1674,7 @@ public final class FarStore {
         brick.key = new Appearance(brick.part.batchIndices, brick.extent, brick.part.density, 0, SINGLE_GRID);
         next.key = new Appearance(next.part.batchIndices, next.extent, next.part.density, 0, SINGLE_GRID);
         parts.ensure((long) partSlots * PART_BYTES);
-        GL45C.glCopyNamedBufferSubData(parts.handle(), parts.handle(), (long) brick.slot * PART_BYTES,
-                (long) next.slot * PART_BYTES, PART_BYTES);
+        parts.copy((long) brick.slot * PART_BYTES, parts, (long) next.slot * PART_BYTES, PART_BYTES);
         for (var child : List.of(brick, next)) {
             writeInts(parts, (long) child.slot * PART_BYTES + 64,
                     Float.floatToRawIntBits(child.boxMin[0]), Float.floatToRawIntBits(child.boxMin[1]),
@@ -1843,15 +1689,12 @@ public final class FarStore {
     }
 
     private void bindScratch() {
-        opaqueBounds.bindStorage(SSBO_INPUT);
-        parts.bindStorage(SSBO_PARTS);
-        GL45C.glBindTextureUnit(UNIT_SCRATCH_DEPTH, ((GlTexture) scratchDepth).glId());
-        GL42C.glBindImageTexture(0, ((GlTexture) scratchColor).glId(), 0, false, 0, GL15C.GL_READ_ONLY,
-                GL11C.GL_RGBA8);
-        GL42C.glBindImageTexture(3, ((GlTexture) scratchNormal).glId(), 0, false, 0, GL15C.GL_READ_ONLY,
-                GL11C.GL_RGBA8);
-        GL42C.glBindImageTexture(5, ((GlTexture) scratchMaterial).glId(), 0, false, 0, GL15C.GL_READ_ONLY,
-                GL30C.GL_RGBA32UI);
+        gpu.storage(SSBO_INPUT, opaqueBounds);
+        gpu.storage(SSBO_PARTS, parts);
+        gpu.sampled(UNIT_SCRATCH_DEPTH, scratch.depth());
+        gpu.image(0, scratch.color(), 0, FarGpu.ACCESS_READ);
+        gpu.image(3, scratch.normal(), 0, FarGpu.ACCESS_READ);
+        gpu.image(5, scratch.material(), 0, FarGpu.ACCESS_READ);
     }
 
     // An impostor at fewer texels per block than a block's pixels would magnify: the entry stays mesh until then.
@@ -1903,56 +1746,45 @@ public final class FarStore {
 
     // The scratch views of this round's rows.
     private void bakeRows() {
-        if (scratchColor == null) {
-            var device = RenderSystem.getDevice();
-            int usage = GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING
-                    | GpuTexture.USAGE_COPY_DST;
-            scratchColor = device.createTexture("flywheel:far_bake_color", usage, GpuFormat.RGBA8_UNORM, SCRATCH_SIZE,
-                    SCRATCH_SIZE, 1, 1);
-            scratchDepth = device.createTexture("flywheel:far_bake_depth", usage, GpuFormat.D32_FLOAT, SCRATCH_SIZE,
-                    SCRATCH_SIZE, 1, 1);
-            scratchNormal = device.createTexture("flywheel:far_bake_normal", usage, GpuFormat.RGBA8_UNORM,
-                    SCRATCH_SIZE, SCRATCH_SIZE, 1, 1);
-            scratchMaterial = device.createTexture("flywheel:far_bake_material", usage, GpuFormat.RGBA32_UINT,
-                    SCRATCH_SIZE, SCRATCH_SIZE, 1, 1);
-            scratchColorView = device.createTextureView(scratchColor);
-            scratchDepthView = device.createTextureView(scratchDepth);
-        }
-        RenderSystem.getDevice().createCommandEncoder().clearColorAndDepthTextures(scratchColor, new Vector4f(0),
-                scratchDepth, 0.0);
+        if (scratch == null) scratch = gpu.scratch(SCRATCH_SIZE);
+        scratch.clear();
         if (drawList.isEmpty() || meshPool.vertexBuffer() == null || meshPool.indexBuffer() == null) {
             return;
         }
-        GlStateTracker.invalidateEncoderProgramCache();
-        try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
-                () -> "flywheel:far_bake", scratchColorView, Optional.empty(), scratchDepthView,
-                OptionalDouble.empty())) {
-            beginRows(pass, new Matrix4f());
-            opaqueBounds.bindStorage(SSBO_INPUT);
-            bakeIndices.bindStorage(SSBO_INDICES);
-            bakeDraws.bindStorage(SSBO_DRAWS);
-            jobs.bindStorage(SSBO_JOBS);
-            tiles.bindStorage(SSBO_TILES);
-            // A brick's face rects clip its part's rows (gl_ClipDistance 0-3); rows in front of a face clamp onto it
-            // (depth 1), capping what the brick cuts, and those behind to 0, uncovered. State Blaze3D does not track.
-            int[] capabilities = {GL30C.GL_CLIP_DISTANCE0, GL30C.GL_CLIP_DISTANCE0 + 1, GL30C.GL_CLIP_DISTANCE0 + 2,
-                    GL30C.GL_CLIP_DISTANCE0 + 3, GL32C.GL_DEPTH_CLAMP};
-            boolean[] enabled = new boolean[capabilities.length];
-            for (int i = 0; i < capabilities.length; i++) {
-                enabled[i] = GL11C.glIsEnabled(capabilities[i]);
-                GL11C.glEnable(capabilities[i]);
-            }
-            drawRows(pass, bakeDraws, true);
-            for (int i = 0; i < capabilities.length; i++) {
-                if (!enabled[i]) {
-                    GL11C.glDisable(capabilities[i]);
+        try (var pass = gpu.bake(scratch, bakeDraws, rowInputs())) {
+            gpu.storage(SSBO_OBJECTS, objects);
+            gpu.storage(SSBO_PARTS, parts);
+            gpu.storage(SSBO_LIGHT_LUT, noLight);
+            gpu.storage(SSBO_LIGHT_SECTIONS, noLight);
+            gpu.uniform(UBO_FAR, far);
+            gpu.storage(SSBO_INPUT, opaqueBounds);
+            gpu.storage(SSBO_INDICES, bakeIndices);
+            gpu.storage(SSBO_DRAWS, bakeDraws);
+            gpu.storage(SSBO_JOBS, jobs);
+            gpu.storage(SSBO_TILES, tiles);
+            for (Run run : runs) {
+                if (layered(run.material)) continue;
+                pass.pipeline(run.pipelines[1]);
+                if (gpu.bindless()) {
+                    submit(pass, run.start, run.end);
+                    continue;
+                }
+                int start = run.start;
+                for (int i = run.start; i < run.end; i++) {
+                    Material material = drawList.get(i).material;
+                    if (i + 1 < run.end && !textureDiffers(material, drawList.get(i + 1).material)) {
+                        continue;
+                    }
+                    pass.texture(material);
+                    submit(pass, start, i + 1);
+                    start = i + 1;
                 }
             }
         }
     }
 
     // Each probe's scratch view against its candidates, read back: the first within tolerance becomes its tile.
-    private void compare(FarPrograms programs, List<Job> probes, int firstJob) {
+    private void compare(List<Job> probes, int firstJob) {
         IntArrayList pairs = new IntArrayList();
         for (int i = 0; i < probes.size(); i++) {
             Job job = probes.get(i);
@@ -1969,19 +1801,18 @@ public final class FarStore {
         compares.write(0, pairs.elements(), pairs.size());
         results.ensure(count * 4L);
         results.write(0, new int[count], count);
-        programs.bakeCompare().bind();
-        jobs.bindStorage(SSBO_JOBS);
-        tiles.bindStorage(SSBO_TILES);
-        results.bindStorage(SSBO_RESULTS);
-        compares.bindStorage(SSBO_COMPARES);
+        gpu.storage(SSBO_JOBS, jobs);
+        gpu.storage(SSBO_TILES, tiles);
+        gpu.storage(SSBO_RESULTS, results);
+        gpu.storage(SSBO_COMPARES, compares);
         bindScratch();
-        FarAtlas.bindImage(1, atlas.color(), 0, GL15C.GL_READ_ONLY, false);
-        FarAtlas.bindImage(2, atlas.aux(), 0, GL15C.GL_READ_ONLY, true);
-        FarAtlas.bindImage(4, atlas.normal(), 0, GL15C.GL_READ_ONLY, false);
-        atlas.bindMaterialImage(6, 0, GL15C.GL_READ_ONLY);
-        glDispatchCompute(count * 6, 1, 1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-        readback.request(results.handle(), 0, count * 4, data -> {
+        gpu.image(1, atlas.plane(FarAtlas.COLOR), 0, FarGpu.ACCESS_READ);
+        gpu.image(2, atlas.plane(FarAtlas.AUX), 0, FarGpu.ACCESS_READ);
+        gpu.image(4, atlas.plane(FarAtlas.NORMAL), 0, FarGpu.ACCESS_READ);
+        gpu.image(6, atlas.plane(FarAtlas.MATERIAL), 0, FarGpu.ACCESS_READ);
+        gpu.dispatch(FarKernel.BAKE_COMPARE, count * 6);
+        gpu.barrier(FarGpu.BARRIER_STORAGE);
+        readback.request(results, 0, count * 4, data -> {
             for (Job job : probes) {
                 Tile match = null;
                 for (int c = 0; c < job.candidates.size() && match == null; c++) {
@@ -2046,176 +1877,57 @@ public final class FarStore {
         freeTileSlots.push(tile.slot);
     }
 
-    private FarGlDraw rawPipeline(RenderPipeline pipeline) {
-        var draw = rawPipelines.get(pipeline);
-        draw.bind();
-        draw.uniform("Projection", projectionSlice);
-        draw.uniform("Fog", fogSlice);
-        draw.uniform("Lighting", lightingSlice);
-        draw.uniform("DynamicTransforms", transformSlice);
-        draw.uniform("_FlwRenderOrigin", renderPassUniforms.renderOriginSlice());
-        var mc = Minecraft.getInstance();
-        var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
-        draw.texture("Sampler1", mc.gameRenderer.overlayTexture().getTextureView(), sampler);
-        draw.texture("Sampler2", mc.gameRenderer.lightmap(), sampler);
-        GL11C.glDisable(GL11C.GL_STENCIL_TEST);
-        GlStateManager._disableScissorTest();
-        return draw;
+    private FarGpu.RowInputs rowInputs() {
+        return new FarGpu.RowInputs(meshPool, projectionSlice, fogSlice, lightingSlice, transformSlice,
+                renderPassUniforms.renderOriginSlice());
     }
 
-    private void drawRaw(int color, int depth) {
-        if (rawFramebuffer == 0) rawFramebuffer = GL45C.glCreateFramebuffers();
-        GL45C.glNamedFramebufferTexture(rawFramebuffer, GL30C.GL_COLOR_ATTACHMENT0, color, 0);
-        GL45C.glNamedFramebufferTexture(rawFramebuffer, GL30C.GL_DEPTH_ATTACHMENT, depth, 0);
-        GL45C.glNamedFramebufferDrawBuffer(rawFramebuffer, GL30C.GL_COLOR_ATTACHMENT0);
-        GL30C.glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, rawFramebuffer);
-        GL11C.glViewport(0, 0, drawWidth, drawHeight);
-        GlStateManager._disableScissorTest();
-        GlStateManager._colorMask(0, 15);
-        GlStateManager._depthMask(true);
-        GL45C.glClearNamedFramebufferfv(rawFramebuffer, GL11C.GL_COLOR, 0, new float[]{0, 0, 0, 0});
-        GL45C.glClearNamedFramebufferfv(rawFramebuffer, GL11C.GL_DEPTH, 0, new float[]{0});
-        if (computeSnapshot != null && !drawList.isEmpty()
-                && meshPool.vertexBuffer() != null && meshPool.indexBuffer() != null) {
-            vertexSlices[0] = meshPool.vertexBuffer().slice();
-            objects.bindStorage(SSBO_OBJECTS);
-            parts.bindStorage(SSBO_PARTS);
-            noLight.bindStorage(SSBO_LIGHT_LUT);
-            noLight.bindStorage(SSBO_LIGHT_SECTIONS);
-            far.bindUniform(UBO_FAR);
-            indices.bindStorage(SSBO_INDICES);
-            draws.bindStorage(SSBO_DRAWS);
-            if (GlCompat.SUPPORTS_BINDLESS_TEXTURES) GlBindlessTable.bind();
-            GlBufferType.DRAW_INDIRECT_BUFFER.bind(draws.handle());
-            for (Run run : runs) {
-                if (layered(run.material) || run.pipelines == null) continue;
-                var pipeline = rawPipeline(run.pipelines[0]);
-                pipeline.vertices(vertexSlices);
-                pipeline.indices(meshPool.indexBuffer());
-                if (GlCompat.SUPPORTS_BINDLESS_TEXTURES) {
-                    submitCoveredRows(run.start, run.end, run);
-                } else {
-                    int start = run.start;
-                    for (int i = run.start; i < run.end; i++) {
-                        var material = drawList.get(i).material;
-                        if (i + 1 < run.end && !textureDiffers(material, drawList.get(i + 1).material)) continue;
-                        pipeline.texture("Sampler0", Minecraft.getInstance().getTextureManager()
-                                                              .getTexture(material.texture()).getTextureView(),
-                                MaterialSamplers.get(material));
-                        submitCoveredRows(start, i + 1, run);
-                        start = i + 1;
+    private void drawRaw(GpuTextureView color, GpuTextureView depth) {
+        try (var pass = gpu.targets(color, depth, surfaces, draws, rowInputs())) {
+            if (computeSnapshot != null && !drawList.isEmpty()
+                    && meshPool.vertexBuffer() != null && meshPool.indexBuffer() != null) {
+                gpu.storage(SSBO_OBJECTS, objects);
+                gpu.storage(SSBO_PARTS, parts);
+                gpu.storage(SSBO_LIGHT_LUT, noLight);
+                gpu.storage(SSBO_LIGHT_SECTIONS, noLight);
+                gpu.uniform(UBO_FAR, far);
+                gpu.storage(SSBO_INDICES, indices);
+                gpu.storage(SSBO_DRAWS, draws);
+                for (Run run : runs) {
+                    if (layered(run.material) || run.pipelines == null) continue;
+                    pass.pipeline(run.pipelines[0]);
+                    if (gpu.bindless()) {
+                        submitCoveredRows(pass, run.start, run.end, run);
+                    } else {
+                        int start = run.start;
+                        for (int i = run.start; i < run.end; i++) {
+                            var material = drawList.get(i).material;
+                            if (i + 1 < run.end && !textureDiffers(material, drawList.get(i + 1).material)) continue;
+                            pass.texture(material);
+                            submitCoveredRows(pass, start, i + 1, run);
+                            start = i + 1;
+                        }
                     }
                 }
             }
-        }
-        if (tileSlots == 0 || impostorPipeline == null || computeSnapshot == null) {
-            return;
-        }
-        {
-            var pipeline = rawPipeline(impostorPipeline);
-            vertexSlices[0] = null;
-            pipeline.vertices(vertexSlices);
-            parts.bindStorage(SSBO_PARTS);
-            impostors.bindStorage(SSBO_IMPOSTORS);
-            tiles.bindStorage(SSBO_TILES);
-            far.bindUniform(UBO_FAR);
-            GL45C.glBindTextureUnit(UNIT_ATLAS_COLOR, atlas.color());
-            GL45C.glBindTextureUnit(UNIT_ATLAS_AUX, atlas.aux());
-            GL45C.glBindTextureUnit(UNIT_ATLAS_NORMAL, atlas.normal());
-            if (surfaceNormal != 0) {
-                GL45C.glBindTextureUnit(UNIT_ATLAS_MATERIAL, atlas.material());
+            if (tileSlots == 0 || impostorPipeline == null || computeSnapshot == null) {
+                return;
             }
-            GlBufferType.DRAW_INDIRECT_BUFFER.bind(impostorCommand.handle());
-            if (surfaceNormal == 0) {
-                GL40C.glDrawArraysIndirect(GL_TRIANGLES, 0);
-            } else {
-                try (var _ = FarMrt.attach(rawFramebuffer, surfaceNormal, surfaceLight, surfaceMaterial)) {
-                    GL40C.glDrawArraysIndirect(GL_TRIANGLES, 0);
-                }
-            }
+            gpu.storage(SSBO_PARTS, parts);
+            gpu.storage(SSBO_IMPOSTORS, impostors);
+            gpu.storage(SSBO_TILES, tiles);
+            gpu.uniform(UBO_FAR, far);
+            pass.impostors(impostorPipeline, atlas.images(), impostorCommand);
         }
     }
 
-    // The state every row draw shares: transforms, mesh buffers, overlay and lightmap, render origin, rows, parts, and
-    // an empty light storage in place of the main engine's.
-    private void beginRows(RenderPass pass, Matrix4fc modelView) {
-        Minecraft mc = Minecraft.getInstance();
-        GpuSampler lightOverlaySampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
-        RenderSystem.bindDefaultUniforms(pass);
-        pass.setUniform("DynamicTransforms", RenderSystem.getDynamicUniforms().writeTransform(
-                new Matrix4f(modelView)));
-        pass.setVertexBuffer(0, meshPool.vertexBuffer().slice());
-        meshPool.bindExtras(pass);
-        pass.setIndexBuffer(meshPool.indexBuffer(), IndexType.INT);
-        pass.setUniform("Sampler1", mc.gameRenderer.overlayTexture().getTextureView(), lightOverlaySampler);
-        pass.setUniform("Sampler2", mc.gameRenderer.lightmap(), lightOverlaySampler);
-        pass.setUniform("_FlwRenderOrigin", renderPassUniforms.renderOriginSlice());
-        objects.bindStorage(SSBO_OBJECTS);
-        parts.bindStorage(SSBO_PARTS);
-        noLight.bindStorage(SSBO_LIGHT_LUT);
-        noLight.bindStorage(SSBO_LIGHT_SECTIONS);
-        far.bindUniform(UBO_FAR);
+    private void submit(FarGpu.RowPass pass, int start, int end) {
+        pass.submit(start, end, renderPassUniforms.material(0), renderPassUniforms::embedDraw);
     }
 
-    private void drawRows(RenderPass pass, FarBuffer commands, boolean bake) {
-        TextureManager textureManager = Minecraft.getInstance().getTextureManager();
-        boolean bindless = GlCompat.SUPPORTS_BINDLESS_TEXTURES;
-        if (bindless) {
-            GlBindlessTable.refresh(textureManager);
-            GlBindlessTable.bind();
-        }
-        GlBufferType.DRAW_INDIRECT_BUFFER.bind(commands.handle());
-        RenderPipeline lastPipeline = null;
-        Identifier lastTexture = null;
-        GpuSampler lastSampler = null;
-        for (Run run : runs) {
-            if (layered(run.material)) continue;
-            RenderPipeline pipeline = run.pipelines[bake ? 1 : 0];
-            boolean prime = pipeline != lastPipeline;
-            if (prime) {
-                lastPipeline = pipeline;
-                pass.setRenderPipeline(pipeline);
-            }
-            if (bindless) {
-                if (prime) {
-                    pass.drawIndexed(0, 0, 0, 0, 0);
-                }
-                submitRows(run.start, run.end, bake);
-                continue;
-            }
-            int start = run.start;
-            for (int i = run.start; i < run.end; i++) {
-                Material material = drawList.get(i).material;
-                if (i + 1 < run.end && !textureDiffers(material, drawList.get(i + 1).material)) {
-                    continue;
-                }
-                GpuSampler sampler = MaterialSamplers.get(material);
-                if (!material.texture().equals(lastTexture) || sampler != lastSampler) {
-                    lastTexture = material.texture();
-                    lastSampler = sampler;
-                    pass.setUniform("Sampler0", textureManager.getTexture(lastTexture).getTextureView(), sampler);
-                    prime = true;
-                }
-                if (prime) {
-                    pass.drawIndexed(0, 0, 0, 0, 0);
-                    prime = false;
-                }
-                submitRows(start, i + 1, bake);
-                start = i + 1;
-            }
-        }
-    }
-
-    private void submit(int start, int end) {
-        bindUniform(UBO_INSTANCE_DRAW, renderPassUniforms.material(0));
-        bindUniform(UBO_EMBED_DRAW, renderPassUniforms.embedDraw(start));
-        glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, (long) start * DRAW_BYTES, end - start,
-                DRAW_BYTES);
-    }
-
-    private void submitCoveredRows(int start, int end, Run run) {
+    private void submitCoveredRows(FarGpu.RowPass pass, int start, int end, Run run) {
         if (run.coverage.covers(run.required)) {
-            submitRows(start, end, false);
+            submit(pass, start, end);
             return;
         }
         int first = -1;
@@ -2223,23 +1935,11 @@ public final class FarStore {
             if (run.coverage.covers(drawList.get(i).required)) {
                 if (first < 0) first = i;
             } else if (first >= 0) {
-                submitRows(first, i, false);
+                submit(pass, first, i);
                 first = -1;
             }
         }
-        if (first >= 0) submitRows(first, end, false);
-    }
-
-    private void submitRows(int start, int end, boolean bake) {
-        int normal = bake ? ((GlTexture) scratchNormal).glId() : surfaceNormal;
-        if (normal == 0) {
-            submit(start, end);
-        } else {
-            try (var _ = FarMrt.attach(normal, bake ? 0 : surfaceLight,
-                    bake ? ((GlTexture) scratchMaterial).glId() : surfaceMaterial)) {
-                submit(start, end);
-            }
-        }
+        if (first >= 0) submit(pass, first, end);
     }
 
     private void writeFar(int count) {
@@ -2254,7 +1954,7 @@ public final class FarStore {
                   .putInt(partSlots).putInt(0).putInt(0).putInt(0);
             far.write(0, MemoryUtil.memAddress0(buffer), FAR_BYTES);
         }
-        far.bindUniform(UBO_FAR);
+        gpu.uniform(UBO_FAR, far);
     }
 
     private void uploadModels() {
@@ -2330,7 +2030,7 @@ public final class FarStore {
     }
 
     // Every draw command, instanceCount and baseInstance per batch.
-    private void writeDraws(FarBuffer buffer, int[] counts, int[] bases) {
+    private void writeDraws(FarGpu.Buffer buffer, int[] counts, int[] bases) {
         if (drawList.isEmpty()) {
             return;
         }
@@ -2447,20 +2147,12 @@ public final class FarStore {
         return page << 5;
     }
 
-    private static void writeInt(FarBuffer buffer, long offset, int value) {
-        writeInts(buffer, offset, value);
+    private static void writeInt(FarGpu.Buffer buffer, long offset, int value) {
+        buffer.writeInts(offset, value);
     }
 
-    private static void writeInts(FarBuffer buffer, long offset, int... values) {
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            GL45C.nglNamedBufferSubData(buffer.handle(), offset, values.length * 4L,
-                    MemoryUtil.memAddress(stack.ints(values)));
-        }
-    }
-
-    private static void bindUniform(int binding, GpuBufferSlice slice) {
-        glBindBufferRange(GL_UNIFORM_BUFFER, binding, ((GlBuffer) slice.buffer()).handle(), slice.offset(),
-                slice.length());
+    private static void writeInts(FarGpu.Buffer buffer, long offset, int... values) {
+        buffer.writeInts(offset, values);
     }
 
     private static boolean textureDiffers(Material a, Material b) {
@@ -2497,8 +2189,8 @@ public final class FarStore {
         final int start;
         final int end;
         final ProgramGeneration required;
-        RenderPipeline @Nullable [] pipelines;
-        private @Nullable RenderPipeline capture;
+        FarGpu.Pipeline @Nullable [] pipelines;
+        private FarGpu.@Nullable Pipeline capture;
         ProgramGeneration coverage = ProgramGeneration.NONE;
 
         private Run(Material material, int start, int end, ProgramGeneration required) {

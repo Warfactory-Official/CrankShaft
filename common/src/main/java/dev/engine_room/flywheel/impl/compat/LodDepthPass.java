@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.impl.compat;
 
 import com.mojang.blaze3d.buffers.Std140Builder;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 import com.mojang.blaze3d.buffers.Std140SizeCalculator;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -44,9 +45,10 @@ import java.util.Optional;
  * </ul>
  */
 final class LodDepthPass {
+    private static final String SCREEN_TRIANGLE = #if MC >= 26.4 "core/screentriangle" #else "core/screenquad" #endif;
     private static final RenderPipeline DEPTH = RenderPipeline.builder()
                                                               .withLocation(ResourceUtil.rl("pipeline/lod_depth"))
-                                                              .withVertexShader("core/screenquad")
+                                                              .withVertexShader(SCREEN_TRIANGLE)
                                                               .withFragmentShader(ResourceUtil.rl("core/lod_depth"))
                                                               .withBindGroupLayout(BindGroupLayout.builder()
                                                                                                   .withImageSampler(
@@ -59,7 +61,7 @@ final class LodDepthPass {
                                                                       CompareOp.GREATER_THAN_OR_EQUAL, true, 0.0f,
                                                                       0.0f))
                                                               .withColorTargetState(
-                                                                      new ColorTargetState(Optional.empty(),
+                                                                      PipelineOps.colorTarget(Optional.empty(),
                                                                               GpuFormat.RGBA8_UNORM,
                                                                               ColorTargetState.WRITE_NONE))
                                                               .withCull(false)
@@ -67,7 +69,7 @@ final class LodDepthPass {
                                                               .build();
     private static final RenderPipeline MASK = RenderPipeline.builder()
                                                              .withLocation(ResourceUtil.rl("pipeline/lod_fade_mask"))
-                                                             .withVertexShader("core/screenquad")
+                                                             .withVertexShader(SCREEN_TRIANGLE)
                                                              .withFragmentShader(ResourceUtil.rl("core/lod_fade_mask"))
                                                              .withBindGroupLayout(BindGroupLayout.builder()
                                                                                                  .withImageSampler(
@@ -85,7 +87,7 @@ final class LodDepthPass {
                                                                                                          UniformType.UNIFORM_BUFFER)
                                                                                                  .build())
                                                              .withColorTargetState(
-                                                                     new ColorTargetState(Optional.empty(),
+                                                                     PipelineOps.colorTarget(Optional.empty(),
                                                                              GpuFormat.R32_FLOAT,
                                                                              ColorTargetState.WRITE_ALL))
                                                              .withCull(false)
@@ -117,15 +119,14 @@ final class LodDepthPass {
 
     #if MC >= 26.3
     static void warm() {
-        RenderPipelineCompiler.precompileNative(DEPTH, true);
-        RenderPipelineCompiler.precompileNative(MASK, false);
+        // 26.4: the depth attachment comes from the pass layout.
+        RenderPipelineCompiler.precompileNative(DEPTH #if MC < 26.4 , true #endif);
+        RenderPipelineCompiler.precompileNative(MASK #if MC < 26.4 , false #endif);
     }
     #endif
 
     static void close() {
-        if (mask != null) {
-            DistantHorizonsCompat.releaseFadeMaskView(mask);
-        }
+        DistantHorizonsCompat.releaseFadeMaskView();
         DEPTH_UNIFORMS.close();
         OPAQUE_MASK_UNIFORMS.close();
         TRANSPARENT_MASK_UNIFORMS.close();

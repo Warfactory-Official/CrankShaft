@@ -3,7 +3,7 @@ package dev.engine_room.flywheel.impl.compat;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticMeshes;
 import dev.engine_room.flywheel.api.backend.RenderContext;
-import com.mojang.renderpearl.backend.opengl.GlTexture;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
 import me.cortex.voxy.client.core.NormalRenderPipeline;
@@ -29,8 +29,8 @@ public final class VoxyStaticDrawProvider implements VoxyStaticVisuals.DrawProvi
     }
 
     @Override
-    public void draw(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, int mappingBuffer,
-                     int clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport) {
+    public void draw(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, GpuBuffer mappingBuffer,
+                     GpuBuffer clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport) {
         if (draw == null) draw = new FarStaticDraw(false);
         var camera = new Vec3(viewport.cameraX, viewport.cameraY, viewport.cameraZ);
         draw.geometry(meshes, mappingBuffer, clipBuffer);
@@ -41,13 +41,12 @@ public final class VoxyStaticDrawProvider implements VoxyStaticVisuals.DrawProvi
     }
 
     @Override
-    public void drawMain(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, int mappingBuffer,
-                         int clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport,
+    public void drawMain(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, GpuBuffer mappingBuffer,
+                         GpuBuffer clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport,
                          RenderContext context) {
         if (draw == null) draw = new FarStaticDraw(false);
         var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-        draw.target(((GlTexture) target.getColorTexture()).glId(), ((GlTexture) target.getDepthTexture()).glId(),
-                target.width, target.height);
+        draw.target(target.getColorTextureView(), target.getDepthTextureView(), target.width, target.height);
         GL11C.glDisable(GL11C.GL_STENCIL_TEST);
         draw.geometry(meshes, mappingBuffer, clipBuffer);
         if (!draw.bindNative(new Matrix4f(context.projection()).mul(context.modelView()), context.camera().position(),

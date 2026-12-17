@@ -1,6 +1,7 @@
 {
   "client": [
     "CloudRendererMixin",
+    "GpuDeviceLodMixin",
     "LevelRendererTransparencyMixin",
     "LevelRenderStateMixin",
     "MixinChunkSectionsToRender",

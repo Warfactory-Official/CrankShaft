@@ -5,13 +5,12 @@ import com.seibel.distanthorizons.core.pos.DhSectionPos;
 import com.seibel.distanthorizons.core.render.RenderBufferHandler;
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
 import dev.engine_room.flywheel.api.backend.RenderContext;
-import dev.engine_room.flywheel.backend.engine.far.FarBuffer;
-import dev.engine_room.flywheel.backend.engine.far.FarGlState;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import dev.engine_room.flywheel.backend.engine.far.FarGpu;
 import dev.engine_room.flywheel.backend.engine.far.FarRanges;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticMeshes;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
-import dev.engine_room.flywheel.backend.gl.GlCompat;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.impl.visualization.VisualizationManagerImpl;
 import dev.engine_room.flywheel.impl.far.FarHost;
@@ -41,6 +40,7 @@ import java.util.Map;
 public final class DhStaticVisuals {
     private static final Map<FarStaticMeshes, Sections> SOURCES = new IdentityHashMap<>();
     private static DrawProvider nativeDraw;
+    private static DrawProvider vulkanDraw;
     private static DrawProvider packDraw;
     private static Submitted submitted = new Submitted(0, 0, 0);
 
@@ -48,10 +48,12 @@ public final class DhStaticVisuals {
     }
 
     /**
-     * Registers a direct host draw provider before captures can be handed to DH. Render thread.
+     * Registers the direct host draw providers of each graphics API before captures can be handed to DH. Render
+     * thread.
      */
-    public static void registerNative(DrawProvider provider) {
-        nativeDraw = provider;
+    public static void registerNative(DrawProvider gl, DrawProvider vulkan) {
+        nativeDraw = gl;
+        vulkanDraw = vulkan;
     }
 
     /**
@@ -62,9 +64,14 @@ public final class DhStaticVisuals {
     }
 
     public static boolean available() {
-        if (!DistantHorizonsCompat.ACTIVE || VkContext.isVulkanHost()) return false;
-        var provider = ShadersModHelper.isShaderPackInUse() ? packDraw : nativeDraw;
+        if (!DistantHorizonsCompat.ACTIVE) return false;
+        var provider = provider();
         return provider != null && provider.available();
+    }
+
+    private static DrawProvider provider() {
+        if (ShadersModHelper.isShaderPackInUse()) return packDraw;
+        return VkContext.isVulkanHost() ? vulkanDraw : nativeDraw;
     }
 
     /**
@@ -78,7 +85,7 @@ public final class DhStaticVisuals {
             if (SOURCES.isEmpty()) closeProviders();
             return;
         }
-        var sections = SOURCES.computeIfAbsent(meshes, _ -> new Sections());
+        var sections = SOURCES.computeIfAbsent(meshes, _ -> new Sections(meshes.gpu()));
         if (before != null) sections.update(before, false);
         if (after != null) sections.update(after, true);
     }
@@ -107,6 +114,7 @@ public final class DhStaticVisuals {
 
     private static void closeProviders() {
         if (nativeDraw != null) nativeDraw.close();
+        if (vulkanDraw != null) vulkanDraw.close();
         if (packDraw != null) packDraw.close();
     }
 
@@ -119,7 +127,7 @@ public final class DhStaticVisuals {
         var far = manager == null ? null : manager.farVisuals();
         var meshes = far == null ? null : far.staticMeshes();
         var sections = SOURCES.get(meshes);
-        var provider = ShadersModHelper.isShaderPackInUse() ? packDraw : nativeDraw;
+        var provider = provider();
         if (sections == null || provider == null || !provider.available()) return;
         var context = manager.currentFrameContext();
         var batches = sections.selected(meshes, buffers.flywheel$staticSections(), context);
@@ -129,12 +137,13 @@ public final class DhStaticVisuals {
             sections.mainPrepared = true;
         }
         if (batches.isEmpty()) return;
-        GlCompat.pushDebugGroup("far/dh/static");
-        try (var state = FarGlState.capture()) {
+        var gpu = meshes.gpu();
+        gpu.pushLabel("far/dh/static");
+        try (var _ = gpu.hostScope()) {
             provider.draw(meshes, batches, params);
             recordSubmitted(batches);
         } finally {
-            GlCompat.popDebugGroup();
+            gpu.popLabel();
         }
     }
 
@@ -148,24 +157,25 @@ public final class DhStaticVisuals {
         if (far == null || !far.nearVanilla()) return;
         var meshes = far.staticMeshes();
         var sections = SOURCES.get(meshes);
-        var provider = ShadersModHelper.isShaderPackInUse() ? packDraw : nativeDraw;
+        var provider = provider();
         if (sections == null || !sections.selectedThisFrame || !sections.mainPrepared
                 || provider == null || !provider.available()) return;
         var batches = sections.selectedMain(meshes, context);
         if (batches.isEmpty()) return;
-        GlCompat.pushDebugGroup("far/dh/static_main");
-        try (var state = FarGlState.capture()) {
+        var gpu = meshes.gpu();
+        gpu.pushLabel("far/dh/static_main");
+        try (var _ = gpu.hostScope()) {
             provider.drawMain(meshes, batches, context);
             recordSubmitted(batches);
         } finally {
-            GlCompat.popDebugGroup();
+            gpu.popLabel();
         }
     }
 
     /**
      * Cached indirect commands sharing one template and the source's global mapping/clip buffers.
      */
-    public record Batch(FarStaticMeshes.Template template, int mappingBuffer, int clipBuffer,
+    public record Batch(FarStaticMeshes.Template template, GpuBuffer mappingBuffer, GpuBuffer clipBuffer,
                         FarStaticDraw.DrawBatch commands, long instances, long indices) {
     }
 
@@ -234,10 +244,10 @@ public final class DhStaticVisuals {
         private final LinkedHashSet<Page> dirtyPages = new LinkedHashSet<>();
         private final FarRanges mappingRanges = new FarRanges();
         private final FarRanges clipRanges = new FarRanges();
-        private final FarBuffer mappings = new FarBuffer();
-        private final FarBuffer clips = new FarBuffer();
-        private final Commands selected = new Commands();
-        private final Commands main = new Commands();
+        private final FarGpu.Buffer mappings;
+        private final FarGpu.Buffer clips;
+        private final Commands selected;
+        private final Commands main;
         private final LongOpenHashSet selectedPositions = new LongOpenHashSet();
         private long membershipVersion;
         private long selectedVersion = -1;
@@ -254,6 +264,13 @@ public final class DhStaticVisuals {
         private int mainRadiusBits;
         private boolean selectedThisFrame;
         private boolean mainPrepared;
+
+        Sections(FarGpu gpu) {
+            mappings = gpu.buffer();
+            clips = gpu.buffer();
+            selected = new Commands(gpu);
+            main = new Commands(gpu);
+        }
 
         void update(FarStaticMeshes.Entry entry, boolean add) {
             membershipVersion++;
@@ -314,7 +331,7 @@ public final class DhStaticVisuals {
                 var page = pages.get(positions.getLong(i));
                 if (page != null) selected.add(page, meshes, blockX, ySlice, blockZ);
             }
-            selected.upload(meshes, mappings.handle(), clips.handle());
+            selected.upload(meshes, mappings.gpuBuffer(), clips.gpuBuffer());
             return selected.batches;
         }
 
@@ -358,7 +375,7 @@ public final class DhStaticVisuals {
                     if (page != null) main.add(page, meshes, blockX, ySlice, blockZ);
                 }
             }
-            main.upload(meshes, mappings.handle(), clips.handle());
+            main.upload(meshes, mappings.gpuBuffer(), clips.gpuBuffer());
             return main.batches;
         }
 
@@ -485,12 +502,16 @@ public final class DhStaticVisuals {
     }
 
     private static final class Commands implements AutoCloseable {
-        private final FarBuffer buffer = new FarBuffer();
+        private final FarGpu.Buffer buffer;
         private final Int2ObjectOpenHashMap<IntArrayList> words = new Int2ObjectOpenHashMap<>();
         private final Int2LongOpenHashMap instances = new Int2LongOpenHashMap();
         private final Int2LongOpenHashMap indices = new Int2LongOpenHashMap();
         private final List<Batch> batches = new ArrayList<>();
         private int commandCount;
+
+        Commands(FarGpu gpu) {
+            buffer = gpu.buffer();
+        }
 
         void begin() {
             words.clear();
@@ -516,7 +537,7 @@ public final class DhStaticVisuals {
             }
         }
 
-        void upload(FarStaticMeshes meshes, int mapping, int clip) {
+        void upload(FarStaticMeshes meshes, GpuBuffer mapping, GpuBuffer clip) {
             if (words.isEmpty()) return;
             int count = words.values().stream().mapToInt(IntArrayList::size).sum();
             commandCount = count / 5;
@@ -527,7 +548,7 @@ public final class DhStaticVisuals {
                 var data = entry.getValue();
                 long offset = (long) first * Integer.BYTES;
                 buffer.write(offset, data.elements(), data.size());
-                var commands = new FarStaticDraw.DrawBatch(template, buffer.handle(), offset, 0, 0,
+                var commands = new FarStaticDraw.DrawBatch(template, buffer.gpuBuffer(), offset, null, 0,
                         data.size() / 5);
                 batches.add(new Batch(meshes.template(template), mapping, clip, commands, instances.get(template),
                         indices.get(template)));

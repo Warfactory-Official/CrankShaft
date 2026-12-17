@@ -1,6 +1,8 @@
 package dev.engine_room.flywheel.impl.compat;
 
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.backend.compile.NativeLayerSource;
+import dev.engine_room.flywheel.backend.engine.far.NativeLayerDraws;
 import dev.engine_room.flywheel.backend.engine.indirect.RawOitPass;
 import dev.engine_room.flywheel.backend.engine.indirect.RawOitShaders;
 import dev.engine_room.flywheel.backend.gl.GlStateTracker;
@@ -17,10 +19,11 @@ public final class NativeLodWater {
     private static Coordinator coordinator = (_, _) -> false;
     private static @Nullable NativeWaterShaders shaders;
     private static @Nullable RawOitPass pass;
+    private static @Nullable NativeLayerDraws capturing;
+    private static @Nullable Runnable layerTarget;
     private static @Nullable NativeWaterRenderer dh;
     private static @Nullable NativeWaterSource voxy;
     private static Host activeHost = Host.NONE;
-    private static int nativeDepthFunc;
 
     private NativeLodWater() {
     }
@@ -73,6 +76,13 @@ public final class NativeLodWater {
         };
     }
 
+    /**
+     * Whether the host that selected this frame's opaque terrain draws into the native water layer.
+     */
+    public static boolean layeredActiveHost() {
+        return activeHost == Host.DH;
+    }
+
     public static void releaseDh() {
         dh = null;
         if (activeHost == Host.DH) activeHost = Host.NONE;
@@ -89,8 +99,44 @@ public final class NativeLodWater {
      * Runs before the ordinary water pass; shaderpack hosts retain their own translucent program integration.
      */
     public static boolean render(Supplier<FarHost> target, NativeWaterReplay replay) {
-        nativeDepthFunc = GlStateManager.DEPTH.func;
-        return !ShadersModHelper.isShaderPackInUse() && coordinator.render(target, replay);
+        if (ShadersModHelper.isShaderPackInUse()) return false;
+        return coordinator.render(target, replay);
+    }
+
+    /**
+     * Vulkan: runs {@code draw}, the host's translucent draw, outside any pass, its passes recording their draw calls
+     * for {@code source}'s pipeline instead of drawing. Render thread.
+     */
+    public static NativeLayerDraws capture(NativeLayerSource source, Runnable draw) {
+        capturing = new NativeLayerDraws(source);
+        draw.run();
+        var draws = capturing;
+        capturing = null;
+        return draws;
+    }
+
+    /**
+     * The capture in progress, into which the host's passes record.
+     */
+    public static @Nullable NativeLayerDraws capturing() {
+        return capturing;
+    }
+
+    /**
+     * GL: runs {@code draw}, the host's translucent draw, into the native water layer, which {@code target} binds in
+     * place of the host's own targets. Render thread.
+     */
+    public static void drawLayer(Runnable target, Runnable draw) {
+        layerTarget = target;
+        draw.run();
+        layerTarget = null;
+    }
+
+    /**
+     * Inside {@link #drawLayer}, retargets the host's next draw after its own setup.
+     */
+    public static void bindLayer() {
+        if (layerTarget != null) layerTarget.run();
     }
 
     public static void draw(NativeWaterShaders source, RawOitPass producer, Runnable draw) {
@@ -106,22 +152,6 @@ public final class NativeLodWater {
     }
 
     /**
-     * Replaces a native program bind only inside an accepted native-water producer callback.
-     */
-    public static int program(int nativeProgram) {
-        return shaders != null && shaders.nativeProgram() == nativeProgram
-                ? shaders.program(pass).handle() : nativeProgram;
-    }
-
-    /**
-     * Remaps DH's cached standalone uniform locations while its original fill routines target a replay program.
-     */
-    public static int uniform(int nativeProgram, int location) {
-        return shaders != null && shaders.nativeProgram() == nativeProgram
-                ? shaders.uniform(pass, location) : location;
-    }
-
-    /**
      * Reasserts producer attachments/state after the host has set up its draw resources.
      */
     public static void bindProducer() {
@@ -133,36 +163,12 @@ public final class NativeLodWater {
         }
     }
 
-    /**
-     * Preserves the Blaze pipeline's depth comparison and native culling after producer binding. Render thread.
-     */
-    public static void bindProducerWithNativeCull() {
-        bindDhProducer(GlStateManager.DEPTH.func);
-    }
-
-    /**
-     * DH GL inherits its depth comparison from meta setup, before the shared producer changes it. Render thread.
-     */
-    public static void bindGlDhProducer() {
-        bindDhProducer(nativeDepthFunc);
-    }
-
-    private static void bindDhProducer(int depthFunc) {
-        if (pass != null) {
-            boolean cull = GlStateManager.CULL.enable.enabled;
-            bindProducer();
-            GlStateManager._depthFunc(depthFunc);
-            if (cull) GlStateManager._enableCull();
-            else GlStateManager._disableCull();
-        }
-    }
-
     private enum Host {NONE, DH, VOXY}
 
     @FunctionalInterface
     public interface Coordinator {
         /**
-         * {@code target} is built only once the far renderer takes the frame; it is GL-only.
+         * {@code target} is built only once the far renderer takes the frame.
          */
         boolean render(Supplier<FarHost> target, NativeWaterReplay replay);
     }

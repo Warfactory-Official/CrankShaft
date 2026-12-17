@@ -19,7 +19,9 @@ flat out vec3 _flw_farEye;
 flat out mat4 _flw_farToClip;
 // xy: lightmap coordinate; z: level of detail.
 flat out vec3 _flw_farShade;
+#ifdef _FLW_FAR_SURFACE
 flat out mat3 _flw_farRotation;
+#endif
 out vec3 _flw_farTexel;
 
 // Two counter-clockwise triangles of a positive face in (u, v); a negative face swaps u and v.
@@ -82,7 +84,9 @@ void main() {
     uvec2 light = uvec2(part.info.z & 0xFFFFu, part.info.z >> 16u);
     _flw_farShade = vec3(vec2(light) / 256.0, lod);
     _flw_farTileSlot = part.info.y;
+    #ifdef _FLW_FAR_SURFACE
     _flw_farRotation = rotation;
+    #endif
     _flw_farTexel = q;
     gl_Position = _flw_farToClip * vec4(q, 1.0);
 }

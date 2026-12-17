@@ -16,7 +16,9 @@ flat in uint _flw_farTileSlot;
 flat in vec3 _flw_farEye;
 flat in mat4 _flw_farToClip;
 flat in vec3 _flw_farShade;
+#ifdef _FLW_FAR_SURFACE
 flat in mat3 _flw_farRotation;
+#endif
 in vec3 _flw_farTexel;
 
 #if __VERSION__ >= 420

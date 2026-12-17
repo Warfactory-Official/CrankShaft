@@ -1,5 +1,6 @@
 package dev.engine_room.flywheel.impl.compat;
 
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticMeshes;
@@ -72,11 +73,12 @@ public final class VoxyStaticVisuals {
     public interface DrawProvider {
         boolean available(AbstractRenderPipeline pipeline);
 
-        void draw(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, int mappingBuffer,
-                  int clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport);
+        void draw(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, GpuBuffer mappingBuffer,
+                  GpuBuffer clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport);
 
-        void drawMain(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, int mappingBuffer,
-                      int clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport, RenderContext context);
+        void drawMain(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, GpuBuffer mappingBuffer,
+                      GpuBuffer clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport,
+                      RenderContext context);
 
         default void close(AbstractRenderPipeline pipeline) {
         }

@@ -5,6 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import dev.engine_room.flywheel.backend.engine.indirect.RawOitPass;
 import dev.engine_room.flywheel.impl.compat.NativeLodWater;
 import dev.engine_room.flywheel.impl.compat.NativeWaterReplay;
+import dev.engine_room.flywheel.impl.compat.VoxyCompat;
 import dev.engine_room.flywheel.impl.far.FarHost;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
 import me.cortex.voxy.client.core.NormalRenderPipeline;
@@ -47,10 +48,13 @@ abstract class VoxyWaterRenderMixin {
     @WrapMethod(method = "renderTranslucent(Lme/cortex/voxy/client/core/rendering/section/backend/mdic/MDICViewport;)V")
     private void flywheel$water(MDICViewport viewport, Operation<Void> original) {
         if (pipeline instanceof NormalRenderPipeline normal) {
-            Supplier<FarHost> target = () -> new FarHost(((VoxyWaterTargetAccessor) normal).flywheel$waterColor().id,
-                    pipeline.fb.getDepthTex().id, viewport.width, viewport.height, viewport.projection,
-                    pipeline.properties.isZero2One(), pipeline.properties.isReverseZ(), 1);
-            boolean drawn = NativeLodWater.render(target, new NativeWaterReplay() {
+            Supplier<FarHost> target = () -> new FarHost(
+                    VoxyCompat.Targets.view(VoxyCompat.Targets.WATER_COLOR,
+                            ((VoxyWaterTargetAccessor) normal).flywheel$waterColor()),
+                    VoxyCompat.Targets.view(VoxyCompat.Targets.DEPTH, pipeline.fb.getDepthTex()), viewport.width,
+                    viewport.height,
+                    viewport.projection, pipeline.properties.isZero2One(), pipeline.properties.isReverseZ(), 1);
+            boolean drawn = NativeLodWater.render(target, new NativeWaterReplay.Windows() {
                 @Override
                 public boolean ready() {
                     return translucentTerrainShader.flywheel$waterShaders().ready();

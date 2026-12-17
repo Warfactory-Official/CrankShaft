@@ -12,7 +12,7 @@ import java.util.concurrent.CompletableFuture;
 
 @Mixin(DhApiTerrainDataRepo.class)
 abstract class DhApiTerrainDataRepoMixin {
-    // Compat with DH 3.3.x: the API read waited, without timeout, on DH's prioritised, pausable file-handler queue.
+    // Compat with DH 3.4.1: the API read waits, without timeout, on DH's prioritised, pausable file-handler queue.
     // Read on the calling thread; the repository opens a connection per thread.
     @WrapOperation(method = "getTerrainDataColumnArray", at = @At(value = "INVOKE",
             target = "Lcom/seibel/distanthorizons/core/file/fullDatafile/V2/FullDataSourceProviderV2;getAsync(J)Ljava/util/concurrent/CompletableFuture;"))

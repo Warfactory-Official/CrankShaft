@@ -13,16 +13,16 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(GlCommandEncoder.class)
 abstract class DhWaterGlCommandEncoderMixin {
-    // Blaze uploads/binds its original UBOs and textures first; only the final draw program and OIT state change.
+    // Blaze binds its own framebuffer, state and resources first; the water layer replaces only the framebuffer.
     #if MC >= 26.3
     @Inject(method = "setupDraw", at = @At("RETURN"))
-    private void flywheel$waterProducer(CallbackInfo ci) {
-        NativeLodWater.bindProducerWithNativeCull();
+    private void flywheel$waterLayer(CallbackInfo ci) {
+        NativeLodWater.bindLayer();
     }
     #else
     @Inject(method = "trySetup", at = @At("RETURN"))
-    private void flywheel$waterProducer(CallbackInfoReturnable<Boolean> cir) {
-        if (cir.getReturnValue()) NativeLodWater.bindProducerWithNativeCull();
+    private void flywheel$waterLayer(CallbackInfoReturnable<Boolean> cir) {
+        if (cir.getReturnValue()) NativeLodWater.bindLayer();
     }
     #endif
 }
