@@ -1,14 +1,13 @@
 plugins {
     id("multiloader-platform")
 
-    id("net.neoforged.moddev") version ("2.0.149")
+    id("net.neoforged.moddev") version ("2.0.150")
     `maven-publish`
 }
 
 val quickPlay: String? = providers.gradleProperty("quickPlay").orNull
 val vulkan = providers.gradleProperty("vulkan").isPresent
-val experimentalIris = minecraftVersion == "26.3" && providers.gradleProperty("iris.experimental").isPresent
-val iris = providers.gradleProperty("iris").isPresent || experimentalIris
+val iris = providers.gradleProperty("iris").isPresent
 
 evaluationDependsOn(siblingProjectPath("common"))
 
@@ -94,20 +93,11 @@ dependencies {
 
     jarJar(project(path = siblingProjectPath("iris"), configuration = "neoforgeRuntimeElements"))
 
-    if (experimentalIris || project.hasProperty("sodium") && !iris) {
-        runtimeOnly("net.caffeinemc:sodium-neoforge:${sodiumVersion}")
-    } else if (iris) {
+    if (iris) {
         runtimeOnly("net.caffeinemc:sodium-neoforge:${irisSodiumVersion}")
-    }
-    val experimentalIrisJar = providers.gradleProperty("iris.experimental.neoforgeJar")
-    if (experimentalIris && experimentalIrisJar.isPresent) {
-        runtimeOnly(files(rootProject.file(experimentalIrisJar.get())))
-    } else if (experimentalIris) {
-        runtimeOnly("dev.engine_room:iris-neoforge-reference:${property("iris_experimental_version")}") {
-            isTransitive = false
-        }
-    } else if (iris) {
-        runtimeOnly("maven.modrinth:iris:${irisVersion}-neoforge")
+        runtimeOnly(irisDependency("neoforge"))
+    } else if (project.hasProperty("sodium")) {
+        runtimeOnly("net.caffeinemc:sodium-neoforge:${sodiumVersion}")
     }
 }
 
@@ -119,7 +109,7 @@ sourceSets {
 
 neoForge {
     version = neoVersion
-    accessTransformers.from(file("src/main/resources/META-INF/accesstransformer.cfg"))
+    accessTransformers.from(versionedModuleFile("src/main/resources/META-INF/accesstransformer.cfg"))
     validateAccessTransformers = true
 
     addModdingDependenciesTo(sourceSets["api"])
@@ -191,6 +181,15 @@ sourceSets {
 
 tenon.sourceSet(sourceSets["main"]) {
     access.mixinInputs.from(commonMainJava, commonBackendJava)
+}
+
+// Vanillate compiles against NeoForgeConfigWriter. Classes, not the jar: the jar nests Vanillate's.
+val neoforgeMainJava: Configuration = configurations.create("neoforgeMainJava") {
+    isCanBeResolved = false
+    isCanBeConsumed = true
+}
+artifacts.add(neoforgeMainJava.name, tasks.compileJava.flatMap { it.destinationDirectory }) {
+    builtBy(tasks.compileJava)
 }
 
 tasks {

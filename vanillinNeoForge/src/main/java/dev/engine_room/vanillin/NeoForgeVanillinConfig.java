@@ -1,6 +1,7 @@
 package dev.engine_room.vanillin;
 
 import com.electronwill.nightconfig.core.Config;
+import dev.engine_room.flywheel.impl.NeoForgeConfigWriter;
 import dev.engine_room.vanillin.config.*;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.ModList;
@@ -15,6 +16,7 @@ public class NeoForgeVanillinConfig implements VanillinConfig {
 
     private final Configurator configurator;
     private final ModConfigSpec clientSpec;
+    private NeoForgeConfigWriter writer;
 
     private final ModConfigSpec.BooleanValue enabled;
     private final ConfigSection blockEntities;
@@ -129,7 +131,7 @@ public class NeoForgeVanillinConfig implements VanillinConfig {
 
     @Override
     public void setEnabled(boolean value) {
-        enabled.set(value);
+        writer.set(() -> enabled.set(value));
     }
 
     @Override
@@ -144,12 +146,13 @@ public class NeoForgeVanillinConfig implements VanillinConfig {
 
     @Override
     public void setVisual(boolean blockEntity, String key, VisualConfigValue value) {
-        (blockEntity ? blockEntities : entities).config().get(key).set(value);
+        var entry = (blockEntity ? blockEntities : entities).config().get(key);
+        writer.set(() -> entry.set(value));
     }
 
     @Override
     public void saveAndApply() {
-        clientSpec.save();
+        writer.save();
         apply();
     }
 
@@ -169,7 +172,7 @@ public class NeoForgeVanillinConfig implements VanillinConfig {
     public void registerSpecs(ModContainer context) {
         // 26.2: register against the injected ModContainer directly (mirrors NeoForgeFlwConfig), not the removed
         // ModLoadingContext.get().getActiveContainer() path.
-        context.registerConfig(ModConfig.Type.CLIENT, clientSpec);
+        writer = NeoForgeConfigWriter.register(context, ModConfig.Type.CLIENT, clientSpec);
     }
 
     private record ConfigSection(Map<String, ModConfigSpec.EnumValue<VisualConfigValue>> config,

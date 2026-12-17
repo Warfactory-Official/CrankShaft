@@ -25,12 +25,11 @@ tenon.access {
     mixins.set(true)
     if (loader == "neoforge" || loader == "vanillinNeoForge") {
         platform.set("neoforge")
-        accessTransformers.from(rootProject.file("neoforge/versions/$minecraftVersion/src/main/resources/META-INF/accesstransformer.cfg"))
-        accessTransformers.from(rootProject.file("neoforge/versions/$minecraftVersion/src/main/resources/META-INF/crankshaft-access.cfg"))
+        accessTransformers.from(project.versionedRootFile("neoforge", "src/main/resources/META-INF/accesstransformer.cfg"))
+        accessTransformers.from(project.versionedRootFile("neoforge", "src/main/resources/META-INF/crankshaft-access.cfg"))
     } else {
         platform.set("fabric")
-        accessWideners.from(rootProject.file("common/versions/$minecraftVersion/crankshaft.accesswidener")
-            .takeIf { it.isFile } ?: rootProject.file("common/crankshaft.accesswidener"))
+        accessWideners.from(project.versionedRootFile("common", "crankshaft.accesswidener"))
     }
 }
 tenon.macros {
@@ -42,12 +41,13 @@ tenon.inject {
 }
 sourceSets.configureEach {
     val sourceSetName = name
-    val sharedRoot = project.sharedModuleFile("src/$sourceSetName")
-    val localRoot = project.file("src/$sourceSetName")
-    java.srcDir(sharedRoot.resolve("java"))
-    resources.srcDir(sharedRoot.resolve("resources"))
-    java.excludeShadowedSharedSources(sharedRoot.resolve("java"), localRoot.resolve("java"))
-    resources.excludeShadowedSharedSources(sharedRoot.resolve("resources"), localRoot.resolve("resources"))
+    // The first layer is the node's own default source directory.
+    val javaLayers = project.sourceLayers(sourceSetName, "java")
+    val resourceLayers = project.sourceLayers(sourceSetName, "resources")
+    javaLayers.drop(1).forEach(java::srcDir)
+    resourceLayers.drop(1).forEach(resources::srcDir)
+    java.excludeShadowedSources(javaLayers)
+    resources.excludeShadowedSources(resourceLayers)
     val sourceResources = resources
     tasks.named<ProcessResources>(processResourcesTaskName) { mergeMixinConfigs(sourceResources) }
 

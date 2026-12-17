@@ -20,3 +20,13 @@ type com.mojang.renderpearl.api.pipeline.PrimitiveTopology -> com.mojang.blaze3d
 type com.mojang.renderpearl.api.pipeline.ShaderSource -> com.mojang.blaze3d.shaders.ShaderSource;
 type com.mojang.renderpearl.api.pipeline.UniformType -> com.mojang.blaze3d.shaders.UniformType;
 #endif
+#if MC >= 26.4
+type com.mojang.renderpearl.api.pipeline.RenderPipeline -> com.mojang.blaze3d.pipeline.RenderPipeline;
+type com.mojang.renderpearl.api.pipeline.ShaderSource -> com.mojang.blaze3d.pipeline.ShaderSource;
+type com.mojang.renderpearl.frontend.shaders.GlslCompiler -> com.mojang.blaze3d.pipeline.GlslCompiler;
+type com.mojang.renderpearl.frontend.shaders.PipelineBuilder -> com.mojang.blaze3d.pipeline.PipelineBuilder;
+type com.mojang.renderpearl.backend.api.SpvModule -> com.mojang.renderpearl.api.pipeline.SpvModule;
+type com.mojang.blaze3d.systems.ScissorState -> com.mojang.renderpearl.util.ScissorState;
+type net.minecraft.client.renderer.RenderPipelines -> net.minecraft.client.renderer.pipeline.RenderPipelines;
+package com.mojang.renderpearl.api.vertex -> com.mojang.blaze3d.vertex;
+#endif

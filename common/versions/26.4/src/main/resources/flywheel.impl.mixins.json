@@ -1,0 +1,17 @@
+{
+  "client": [
+    "-GlyphStitcherMixin",
+    "FontTextureMixin",
+    "GlPipelineRecompilerMixin",
+    "GlStateManagerTextureUnitsMixin",
+    "-VulkanDepthlessPipelineMixin",
+    "-VulkanPipelineDestroyMixin",
+    "VulkanDescriptorPoolMixin",
+    "VulkanFeatureSetsMixin",
+    "-BufferBuilderReceiverMixin",
+    "SectionBufferBuilderReceiverMixin",
+    "-FrontendCommandEncoderDescriptorMixin",
+    "-OitRenderPassProviderMixin",
+    "-RenderPipelineDepthBoundsMixin"
+  ]
+}

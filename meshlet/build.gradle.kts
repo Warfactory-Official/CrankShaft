@@ -2,7 +2,7 @@ plugins {
     id("multiloader-base")
     id("java-library")
 
-    id("net.fabricmc.fabric-loom") version ("1.19.6")
+    id("net.fabricmc.fabric-loom") version ("1.20.2")
 }
 
 base {

@@ -1,14 +1,14 @@
 <div style="text-align: center;">
 <h1>CrankShaft</h1>
-<h6>Unofficial Minecraft 26.2 and 26.3 Vulkan + OpenGL port of Flywheel.</h6>
+<h6>Unofficial Minecraft 26.2, 26.3 and 26.4 Vulkan + OpenGL port of Flywheel.</h6>
 <a href="LICENSE"><img src="https://img.shields.io/github/license/Warfactory-Official/CrankShaft?style=flat&color=900c3f" alt="License"></a>
 <br>
 </div>
 
 ### About
 
-CrankShaft is an **unofficial port** of [Flywheel](https://github.com/Engine-Room/Flywheel) to Minecraft 26.2 and 26.3
-for NeoForge and Fabric, building on the work of Jozufozu and the Engine-Room team and on CrankShaft's 1.12.2
+CrankShaft is an **unofficial port** of [Flywheel](https://github.com/Engine-Room/Flywheel) to Minecraft 26.2, 26.3 and
+26.4 for NeoForge and Fabric, building on the work of Jozufozu and the Engine-Room team and on CrankShaft's 1.12.2
 backport. Its shaderpack support adapts [Colorwheel](https://github.com/djefrey/Colorwheel)'s shaderpack contract and
 wavelet OIT. It is not affiliated with or supported by Flywheel, Colorwheel or their maintainers; please report bugs
 here.
@@ -17,13 +17,14 @@ The bundled **Vanillate** (our counterpart to Vanillin) instances vanilla entiti
 single entries off on its settings page, in `config/vanillate.json` (Fabric) or in `config/vanillate-client.toml`
 (NeoForge).
 
-`multiversion` is the development branch for both Minecraft versions; `26.2` keeps the earlier single-version build.
+`multiversion` is the development branch for all supported Minecraft versions; `26.2` keeps the earlier single-version build.
 
 ### Features
 
 - OpenGL and Vulkan backends with GPU culling and indirect draws, selected automatically.
 - Order-independent transparency (OIT) for translucent instances and terrain. On 26.3, vanilla's Improved
-  Transparency uses it on both graphics APIs.
+  Transparency uses it on both graphics APIs; on 26.4, CrankShaft's translucents join vanilla's depth-binned Improved
+  Transparency.
 - With Sodium: GPU-culled opaque terrain and mesh-shader backends.
 - Iris shaderpacks draw instances and terrain through the pack's own programs, shadows included, with deferred
   multi-layer transparency for Sundial, iterationRP and SEUS PTGI.
@@ -31,19 +32,20 @@ single entries off on its settings page, in `config/vanillate.json` (Fabric) or 
 
 ### Requirements
 
-- Minecraft 26.2 or 26.3, NeoForge or Fabric (+ Fabric API), Java 25.
+- Minecraft 26.2, 26.3 or 26.4, NeoForge or Fabric (+ Fabric API), Java 25.
 - Any GPU and driver that run the matching vanilla version; features the hardware lacks fall back.
 
 Optional, with the versions CrankShaft is built and tested against (Sodium: below 0.10):
 
-| Mod                                                      | 26.2        | 26.3                                                        |
-|----------------------------------------------------------|-------------|-------------------------------------------------------------|
-| [Sodium](https://modrinth.com/mod/sodium)                | 0.9.2+      | 0.9.3-beta.1+                                               |
-| [Iris](https://modrinth.com/mod/iris)                    | 1.11.4      | 1.11.7 (OpenGL); experimental 1.12.1 (OpenGL and Vulkan)    |
-| [Voxy](https://modrinth.com/mod/voxy)                    | 0.2.19-beta | 0.2.20-beta (with Iris 1.11.7)                              |
-| [Distant Horizons](https://modrinth.com/mod/distanthorizons) | 3.3.3   | 3.3.4; 3.3.5 with experimental Iris                         |
+| Mod                                                          | 26.2         | 26.3                       | 26.4                               |
+|--------------------------------------------------------------|--------------|----------------------------|------------------------------------|
+| [Sodium](https://modrinth.com/mod/sodium)                    | 0.9.2+       | 0.9.3-beta.1+              | 0.9.4+                             |
+| [Iris](https://modrinth.com/mod/iris)                        | 1.11.4       | 1.12.3 (OpenGL and Vulkan) | 1.12.4 (OpenGL and Vulkan; Fabric) |
+| [Voxy](https://modrinth.com/mod/voxy)                        | 0.2.19-beta  | 0.2.21-beta                | —                                  |
+| [Distant Horizons](https://modrinth.com/mod/distanthorizons) | 3.4.1        | 3.4.1                      | 3.4.1                              |
 
-Experimental Iris 1.12.1 and Distant Horizons 3.3.5 are unreleased upstream builds.
+Iris 1.12.4 for 26.4 is published for Fabric only; CrankShaft's NeoForge build supports it once a NeoForge release
+exists.
 
 Sodium enables the `opaque` and `full` terrain modes, the mesh-shader backends and the settings pages.
 
@@ -60,14 +62,14 @@ backend falls back to the next, down to `off`, and logs why.
 | `gl_mesh_shader`                   | OpenGL | `GL_NV_mesh_shader` (NVIDIA); requires Sodium.                 |
 | `instancing`                       | OpenGL | Default on Intel and the OpenGL fallback; no GPU culling.      |
 | `iris_indirect`, `iris_instancing` | OpenGL | Used automatically while a shaderpack is active.               |
-| `iris_vk_indirect`                 | Vulkan | Shaderpacks with experimental Iris on 26.3.                    |
+| `iris_vk_indirect`                 | Vulkan | Shaderpacks on Vulkan (26.3 and later).                        |
 | `iris_mesh_shader`                 | OpenGL | Experimental shaderpack mesh terrain (NVIDIA); never automatic. |
 | `off`                              | —      | Vanilla draws everything.                                      |
 
 `-Dcrankshaft.shader.strict=true` makes recoverable availability failures fatal, which helps bug reports.
 
 **Vulkan:** select *Options → Video Settings → Graphics API → Vulkan* and restart; CrankShaft follows. On NeoForge,
-also set `earlyWindowControl = false` in `config/fml.toml`. Shaderpacks on Vulkan need experimental Iris.
+also set `earlyWindowControl = false` in `config/fml.toml`. Shaderpacks on Vulkan need 26.3 or later.
 
 ### Shaderpacks
 
@@ -107,7 +109,7 @@ Client-side; changes are saved to the config. Tab completion lists every option,
 |------------------------------------------------------------|-------------------------------------------------------------|
 | `/flywheel backend [<id>\|DEFAULT]`                        | Show or set the backend.                                    |
 | `/flywheel terrain off\|translucent\|opaque\|full`         | Terrain mode (below).                                       |
-| `/flywheel oit mode auto\|wavelet\|kbuffer\|mlab\|abuffer` | OIT method (below); shaderpacks use their own.              |
+| `/flywheel oit mode auto\|<base>\|kbuffer\|mlab\|abuffer`  | OIT method (below); shaderpacks use their own.              |
 | `/flywheel oit layers <0-32>`, `/flywheel oit reset`       | Layer budget of the active insert method (`0` = preset).    |
 | `/flywheel oit exactweather true\|false`                   | 26.2: rain and snow per fragment instead of one layer.      |
 | `/flywheel lightSmoothness <mode>`                         | `flat`, `tri_linear`, `smooth` (default) or `smooth_inner_face_corrected`. |
@@ -117,14 +119,15 @@ Client-side; changes are saved to the config. Tab completion lists every option,
 
 | OIT method       | Behaviour                                                                    |
 |------------------|------------------------------------------------------------------------------|
-| `auto` (default) | `mlab` with fragment-shader interlock, else `wavelet`.                       |
-| `wavelet`        | Approximate wavelet transmittance; works everywhere.                         |
+| `auto` (default) | `mlab` with fragment-shader interlock, else the base method.                 |
+| `wavelet`        | Base method on 26.2 and 26.3: approximate wavelet transmittance.             |
+| `depth_bin`      | Base method on 26.4: vanilla's depth-binned transparency.                    |
 | `kbuffer`        | First *K* fragments per pixel (preset 4), sorted.                            |
 | `mlab`           | *K* sorted layers (preset 8), merging the farthest; needs interlock.         |
 | `abuffer`        | Per-pixel lists, nearest *N* (preset 16); most memory.                       |
 
 The insert methods are exact within their budget. On OpenGL they need a GPU that runs `indirect` and exposes 28
-storage-buffer bindings; otherwise they use `wavelet`.
+storage-buffer bindings; otherwise they use the base method, which works everywhere.
 
 | Terrain mode            | Opaque terrain         | Translucent terrain      | Requires                   |
 |-------------------------|------------------------|--------------------------|----------------------------|
@@ -153,12 +156,14 @@ uses a local checkout).
 ```powershell
 .\gradlew.bat :fabric:26.2:build :neoforge:26.2:build
 .\gradlew.bat :fabric:26.3:build :neoforge:26.3:build
-.\gradlew.bat :neoforge:26.3:runClient
+.\gradlew.bat :fabric:26.4:build :neoforge:26.4:build
+.\gradlew.bat :neoforge:26.4:runClient
 ```
 
 Jars are written to `build/mods/<minecraft-version>/`. Shared sources in `<module>/src/` use 26.3 imports, which
 `tenon.relocations` maps for 26.2, with `#if MC >= 26.3` for remaining differences. A file under
-`<module>/versions/<minecraft-version>/src/` replaces its shared counterpart for that version. Dependency pins and
+`<module>/versions/<minecraft-version>/src/` replaces its shared counterpart for that version; 26.4 inherits 26.3's
+files (`source_parent`), and `<File>.removed` drops an inherited one. Dependency pins and
 supported mod ranges live in `versions/<minecraft-version>/gradle.properties`.
 
 ### Using CrankShaft as a dependency
@@ -174,7 +179,7 @@ dependencies {
 }
 ```
 
-Versions carry their Minecraft version (`+mc26.2`, `+mc26.3`); see the
+Versions carry their Minecraft version (`+mc26.2`, `+mc26.3`, `+mc26.4`); see the
 [Fabric](https://repo.warfactory.co/releases/dev/engine_room/crankshaft-fabric/) and
 [NeoForge](https://repo.warfactory.co/releases/dev/engine_room/crankshaft-neoforge/) listings.
 

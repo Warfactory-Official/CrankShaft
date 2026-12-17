@@ -1,7 +1,7 @@
 plugins {
     id("multiloader-platform")
 
-    id("net.neoforged.moddev") version ("2.0.149")
+    id("net.neoforged.moddev") version ("2.0.150")
 }
 
 base {
@@ -32,6 +32,10 @@ val commonVanillinResources: Configuration = configurations.create("commonVanill
     isCanBeResolved = true
     isCanBeConsumed = false
 }
+val neoforgeMainJava: Configuration = configurations.create("neoforgeMainJava") {
+    isCanBeResolved = true
+    isCanBeConsumed = false
+}
 
 dependencies {
     compileOnly("net.caffeinemc:sodium-neoforge-api:${sodiumVersion}")
@@ -43,6 +47,9 @@ dependencies {
     commonVanillinJava(project(path = siblingProjectPath("common"), configuration = "commonVanillinJava"))
 
     commonVanillinResources(project(path = siblingProjectPath("common"), configuration = "commonVanillinResources"))
+
+    // Provided at runtime by Crankshaft, which Vanillate requires.
+    neoforgeMainJava(project(path = siblingProjectPath("neoforge"), configuration = "neoforgeMainJava"))
 }
 
 sourceSets {
@@ -52,6 +59,7 @@ sourceSets {
         compileClasspath += commonLibJava
         compileClasspath += commonBackendJava
         compileClasspath += commonVanillinJava
+        compileClasspath += neoforgeMainJava
         runtimeClasspath += commonMainJava
         runtimeClasspath += commonApiJava
         runtimeClasspath += commonLibJava

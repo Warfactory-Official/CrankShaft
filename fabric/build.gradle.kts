@@ -1,14 +1,13 @@
 plugins {
     id("multiloader-platform")
 
-    id("net.fabricmc.fabric-loom") version ("1.19.6")
+    id("net.fabricmc.fabric-loom") version ("1.20.2")
     `maven-publish`
 }
 
 val quickPlay: String? = providers.gradleProperty("quickPlay").orNull
 val vulkan = providers.gradleProperty("vk").isPresent
 val vulkanValidation = providers.gradleProperty("vkvalidation").isPresent
-val experimentalIris = minecraftVersion == "26.3" && providers.gradleProperty("iris.experimental").isPresent
 
 evaluationDependsOn(siblingProjectPath("common"))
 
@@ -119,20 +118,16 @@ dependencies {
 
     localRuntime(project(siblingProjectPath("iris")))
 
-    if (experimentalIris || project.hasProperty("sodium") && !project.hasProperty("iris")) {
-        localRuntime("net.caffeinemc:sodium-fabric:${sodiumVersion}")
-    } else if (project.hasProperty("iris")) {
+    if (project.hasProperty("iris")) {
         localRuntime("net.caffeinemc:sodium-fabric:${irisSodiumVersion}")
-    }
-    if (experimentalIris) {
-        localRuntime(project(path = siblingProjectPath("iris"), configuration = "experimentalIrisReference"))
-    } else if (project.hasProperty("iris")) {
-        localRuntime("maven.modrinth:iris:${irisVersion}-fabric")
+        localRuntime(irisDependency("fabric"))
+    } else if (project.hasProperty("sodium")) {
+        localRuntime("net.caffeinemc:sodium-fabric:${sodiumVersion}")
     }
 }
 
 loom {
-    accessWidenerPath.set(file("src/main/resources/crankshaft.accesswidener"))
+    accessWidenerPath.set(versionedModuleFile("src/main/resources/crankshaft.accesswidener"))
 
     mixin {
         useLegacyMixinAp = false

@@ -1,0 +1,9 @@
+{
+  "client": [
+    "-MixinVulkanConst",
+    "-VulkanPipelineDestroyMixin",
+    "-VulkanStencilCommandEncoderMixin",
+    "-VulkanStencilPipelineMixin",
+    "-VulkanStencilRenderPassMixin"
+  ]
+}

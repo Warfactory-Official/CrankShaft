@@ -3,8 +3,10 @@ import groovy.json.JsonSlurper
 import org.gradle.api.Project
 import org.gradle.api.file.FileCollection
 import org.gradle.api.file.SourceDirectorySet
+import org.gradle.api.provider.Provider
 import org.gradle.language.jvm.tasks.ProcessResources
 import java.io.File
+import java.util.Properties
 
 private fun Project.stringProp(name: String) = property(name) as String
 
@@ -13,8 +15,12 @@ val Project.neoVersion: String get() = stringProp("neo_version")
 val Project.fabricLoaderVersion: String get() = stringProp("fabric_loader_version")
 val Project.fabricApiVersion: String get() = stringProp("fabric_api_version")
 val Project.sodiumVersion: String get() = stringProp("sodium_version")
-val Project.irisSodiumVersion: String get() = stringProp("iris_sodium_version")
+/** Sodium for Iris runs where the Iris pin needs an older one than `sodium_version`. */
+val Project.irisSodiumVersion: String get() = findProperty("iris_sodium_version") as String? ?: sodiumVersion
 val Project.irisVersion: String get() = stringProp("iris_version")
+/** Iris artifact for [loader]; `iris_<loader>_dependency` replaces the Modrinth release where none is published. */
+fun Project.irisDependency(loader: String): String =
+    findProperty("iris_${loader}_dependency") as String? ?: "maven.modrinth:iris:$irisVersion-$loader"
 val Project.mixinVersion: String get() = stringProp("mixin_version")
 val Project.mixinExtrasVersion: String get() = stringProp("mixinextras_version")
 val Project.glslTransformerVersion: String get() = stringProp("glsl_transformer_version")
@@ -32,9 +38,32 @@ val Project.tenonVersion: String get() = stringProp("tenon_version")
 
 fun Project.siblingProjectPath(module: String): String = ":$module:$minecraftVersion"
 
+/** Profiles whose overrides [version] inherits through `source_parent`, nearest first. */
+fun versionParents(rootDir: File, version: String): List<String> {
+    fun parentOf(profile: String) = Properties().apply {
+        rootDir.resolve("versions/$profile/gradle.properties").inputStream().use(::load)
+    }.getProperty("source_parent")
+    return generateSequence(parentOf(version), ::parentOf).toList()
+}
+
+/** This node's version, then the profiles it inherits overrides from, nearest first. */
+val Project.versionChain: List<String> get() = listOf(minecraftVersion) + versionParents(rootDir, minecraftVersion)
+
 fun Project.sharedModuleFile(path: String): File = parent!!.file(path)
 
-fun Project.versionedModuleFile(path: String): File = file(path).takeIf(File::exists) ?: sharedModuleFile(path)
+/** A module path's layers, nearest first: this node's override, inherited overrides, the shared file. */
+fun Project.moduleLayers(path: String): List<File> =
+    versionChain.map { parent!!.file("versions/$it/$path") } + sharedModuleFile(path)
+
+fun Project.sourceLayers(sourceSet: String, kind: String): List<File> = moduleLayers("src/$sourceSet/$kind")
+
+fun Project.versionedModuleFile(path: String): File = moduleLayers(path).firstOrNull(File::exists) ?: sharedModuleFile(path)
+
+/** [versionedModuleFile] of another module. */
+fun Project.versionedRootFile(module: String, path: String): File {
+    val layers = versionChain.map { rootProject.file("$module/versions/$it/$path") } + rootProject.file("$module/$path")
+    return layers.firstOrNull(File::exists) ?: layers.first()
+}
 
 /** Sodium's NeoForge implementation is nested separately from its API. */
 fun Project.neoforgeSodiumImplementation(): FileCollection {
@@ -61,66 +90,88 @@ fun Project.nestedModLibraries(notation: String, vararg names: String): FileColl
 
 private const val MIXIN_CONFIG_SUFFIX = ".mixins.json"
 
-fun SourceDirectorySet.excludeShadowedSharedSources(sharedRoot: File, localRoot: File) {
-    val sharedPath = sharedRoot.toPath().toAbsolutePath().normalize()
-    val localPath = localRoot.toPath().toAbsolutePath().normalize()
-    exclude { entry ->
-        val sourcePath = entry.file.toPath().toAbsolutePath().normalize()
-        when {
-            entry.isDirectory -> false
-            // Merged by mergeMixinConfigs instead of shadowing.
-            entry.name.endsWith(MIXIN_CONFIG_SUFFIX) -> sourcePath.startsWith(localPath)
-                    && sharedPath.resolve(localPath.relativize(sourcePath)).toFile().isFile
+private const val REMOVED_SUFFIX = ".removed"
 
-            else -> sourcePath.startsWith(sharedPath)
-                    && localPath.resolve(sharedPath.relativize(sourcePath)).toFile().isFile
-        }
+/**
+ * [layers] nearest first: a nearer copy shadows farther ones, except a mixin config, whose nearer copies are fragments
+ * merged into the farthest by [mergeMixinConfigs]. An empty `<file>.removed` marker in a nearer layer drops the
+ * inherited file.
+ */
+fun SourceDirectorySet.excludeShadowedSources(layers: List<File>) {
+    val roots = layers.map { it.toPath().toAbsolutePath().normalize() }
+    exclude { entry ->
+        if (entry.isDirectory) return@exclude false
+        if (entry.name.endsWith(REMOVED_SUFFIX)) return@exclude true
+        val source = entry.file.toPath().toAbsolutePath().normalize()
+        val layer = roots.indexOfFirst(source::startsWith)
+        if (layer < 0) return@exclude false
+        val relative = roots[layer].relativize(source)
+        val nearer = roots.take(layer)
+        if (nearer.any { it.resolve("$relative$REMOVED_SUFFIX").toFile().isFile }) return@exclude true
+        val shadows = if (entry.name.endsWith(MIXIN_CONFIG_SUFFIX)) roots.drop(layer + 1) else nearer
+        shadows.any { it.resolve(relative).toFile().isFile }
     }
 }
 
-// <module>/versions/<version>/src/<set>/resources -> <module>/src/<set>/resources
-private fun File.sharedResourceRoot(): File? {
+// <module>/versions/<version>/src/<set>/resources -> its farther layers, nearest first
+private fun File.fartherResourceLayers(): List<File>? {
     val src = parentFile?.parentFile ?: return null
-    val versions = src.parentFile?.parentFile ?: return null
+    val profile = src.parentFile ?: return null
+    val versions = profile.parentFile ?: return null
     if (name != "resources" || src.name != "src" || versions.name != "versions") return null
-    return versions.parentFile.resolve("src/${parentFile.name}/resources")
+    val module = versions.parentFile
+    val path = "src/${parentFile.name}/resources"
+    return versionParents(module.parentFile, profile.name).map { module.resolve("versions/$it/$path") } +
+            module.resolve(path)
 }
 
-// Nested sets included: loader suites consume common's resource sets.
-private fun SourceDirectorySet.mixinConfigFragments(): List<Pair<File, String>> = srcDirs.flatMap { root ->
-    val shared = root.sharedResourceRoot() ?: return@flatMap emptyList()
-    root.walk().filter { it.isFile && it.name.endsWith(MIXIN_CONFIG_SUFFIX) }
-        .map { it to it.relativeTo(root).path }
-        .filter { (_, path) -> shared.resolve(path).isFile }
-        .toList()
-}
+// Farthest first, so nearer fragments merge last. Nested sets included: loader suites consume common's resource sets.
+private fun SourceDirectorySet.mixinConfigFragments(): List<Pair<File, String>> = srcDirs
+    .mapNotNull { root -> root.fartherResourceLayers()?.let { root to it } }
+    .sortedBy { (_, farther) -> farther.size }
+    .flatMap { (root, farther) ->
+        root.walk().filter { it.isFile && it.name.endsWith(MIXIN_CONFIG_SUFFIX) }
+            .map { it to it.relativeTo(root).path }
+            .filter { (_, path) -> farther.any { it.resolve(path).isFile } }
+            .toList()
+    }
 
-/** A version mixin config beside a shared one lists only version entries, merged in sorted position. */
+/**
+ * A version mixin config with a farther copy lists only version entries, merged in sorted position; a `-Name` entry
+ * drops an inherited one.
+ */
 fun ProcessResources.mergeMixinConfigs(resources: SourceDirectorySet) {
     inputs.files(project.provider { resources.mixinConfigFragments().map { it.first } })
         .withPropertyName("mixinConfigFragments")
     doLast {
         for ((fragment, path) in resources.mixinConfigFragments()) {
-            val output = destinationDir.resolve(path)
-
             @Suppress("UNCHECKED_CAST")
-            val config = JsonSlurper().parse(output) as MutableMap<String, Any?>
-            @Suppress("UNCHECKED_CAST")
-            for ((key, entries) in JsonSlurper().parse(fragment) as Map<String, List<String>>) {
-                @Suppress("UNCHECKED_CAST")
-                val shared = config[key] as List<String>? ?: emptyList()
-                check(entries.none(shared::contains)) { "$fragment repeats shared $key entries" }
-                val merged = ArrayList<String>(shared.size + entries.size)
-                var next = 0
-                for (entry in entries.sorted()) {
-                    while (next < shared.size && shared[next] < entry) merged += shared[next++]
-                    merged += entry
-                }
-                config[key] = merged + shared.drop(next)
-            }
-            output.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(config)) + "\n")
+            mergeMixinEntries(destinationDir.resolve(path), JsonSlurper().parse(fragment) as Map<String, List<String>>,
+                    fragment.toString())
         }
     }
+}
+
+private fun mergeMixinEntries(output: File, fragment: Map<String, List<String>>, source: String) {
+    @Suppress("UNCHECKED_CAST")
+    val config = JsonSlurper().parse(output) as MutableMap<String, Any?>
+    for ((key, listed) in fragment) {
+        @Suppress("UNCHECKED_CAST")
+        val inherited = config[key] as List<String>? ?: emptyList()
+        val removed = listed.filter { it.startsWith("-") }.map { it.substring(1) }
+        check(removed.all(inherited::contains)) { "$source removes absent $key entries" }
+        val shared = inherited - removed.toSet()
+        val entries = listed.filter { !it.startsWith("-") }
+        check(entries.none(shared::contains)) { "$source repeats shared $key entries" }
+        val merged = ArrayList<String>(shared.size + entries.size)
+        var next = 0
+        for (entry in entries.sorted()) {
+            while (next < shared.size && shared[next] < entry) merged += shared[next++]
+            merged += entry
+        }
+        config[key] = merged + shared.drop(next)
+    }
+    output.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(config)) + "\n")
 }
 
 fun Project.aliasSourceRoots(sourceSet: String): List<File> {
