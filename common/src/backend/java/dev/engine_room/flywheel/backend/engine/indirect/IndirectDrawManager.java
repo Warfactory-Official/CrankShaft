@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import dev.engine_room.flywheel.compat.backend.GameTexture;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -49,7 +50,6 @@ import dev.engine_room.flywheel.lib.memory.MemoryBlock;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
-import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.client.resources.model.ModelBakery;
 import net.minecraft.core.Vec3i;
@@ -865,7 +865,7 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
                     if (!material.texture().equals(lastTexture) || sampler != lastSampler) {
                         lastTexture = material.texture();
                         lastSampler = sampler;
-                        AbstractTexture atlas = textureManager.getTexture(lastTexture);
+                        GameTexture atlas = textureManager.getTexture(lastTexture);
                         pass.setUniform("Sampler0", atlas.getTextureView(), sampler);
                         needPrime = true;
                     }

@@ -55,6 +55,7 @@ public final class VkNativePipelineCompiler implements AutoCloseable {
 
     public CompiledSources compile(RenderPipeline pipeline, ShaderSource source,
             Map<String, EngineBinding> engineBindings) {
+        NativeIncludes.load();
         EnumMap<ShaderType, SpvModule> modules = new EnumMap<>(ShaderType.class);
         try {
             for (ShaderType stage : ShaderType.values()) {

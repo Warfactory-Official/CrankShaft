@@ -133,8 +133,13 @@ public final class SodiumOptionTables {
         }
 
         @Override
+        #if MC >= 26.4
+        public void extractRenderState(GuiGraphicsExtractor graphics) {
+            super.extractRenderState(graphics);
+        #else
         public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
             super.extractRenderState(graphics, mouseX, mouseY, delta);
+        #endif
             var language = Language.getInstance();
             if (this.language != language) {
                 this.language = language;

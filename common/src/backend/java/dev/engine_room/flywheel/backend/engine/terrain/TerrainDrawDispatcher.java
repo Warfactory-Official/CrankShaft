@@ -24,7 +24,12 @@ import dev.engine_room.flywheel.backend.compile.ProgramAvailability;
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.backend.engine.SodiumTerrainOitReplay;
 import dev.engine_room.flywheel.backend.engine.indirect.DepthPyramid;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+import net.minecraft.client.renderer.oit.OitStage;
+#else
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
+#endif
 import dev.engine_room.flywheel.backend.engine.indirect.OitPipelines;
 import dev.engine_room.flywheel.backend.engine.indirect.StagingBuffer;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
@@ -203,6 +208,18 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
             }
         }
 
+        #if MC >= 26.4
+        @Override
+        public void replayStage(RenderPass pass, OitStage stage, GpuTextureView lightmapView,
+                                GpuSampler clampLinear) {
+            var mode = DepthBinOit.mode(stage);
+            if (translucentGpuDriven) {
+                replayTranslucentOitGpu(pass, mode, lightmapView, clampLinear);
+            } else {
+                replayTranslucentOit(pass, mode, lightmapView, clampLinear);
+            }
+        }
+        #else
         @Override
         public void replay(RenderPass pass, OitMode mode, OitFramebuffer framebuffer,
                            GpuTextureView lightmapView, GpuTextureView blueNoiseView,
@@ -215,6 +232,7 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
                         clampLinear, oitSampler, noiseSampler);
             }
         }
+        #endif
 
         @Override
         public void replayGuest(RenderPipeline producer, int pass, GpuTextureView lightmapView,
@@ -1046,7 +1064,7 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
         if (fadeMs == 0L) {
             return 1.0f;
         }
-        return Mth.clamp((float) (now - firstSeen) / (float) fadeMs, 0.0f, 1.0f);
+        return Math.clamp((float) (now - firstSeen) / (float) fadeMs, 0.0f, 1.0f);
     }
 
     private void pruneTranslucentFade(int regionId) {
@@ -1173,6 +1191,18 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
         return count == 0 ? null : oitReplay;
     }
 
+    #if MC >= 26.4
+    // 26.4: depth-bin producers read the inputs vanilla's Improved Transparency pass already binds.
+    private void replayTranslucentOit(RenderPass pass, OitMode mode, GpuTextureView lightmapView,
+                                      GpuSampler clampLinear) {
+        GpuBuffer sharedIndexGpu = translucentSectionIndex();
+        if (sharedIndexGpu == null) {
+            return;
+        }
+        pass.setRenderPipeline(OitPipelines.chunkSodiumProducer(mode));
+        drawTranslucentSections(pass, sharedIndexGpu, lightmapView, clampLinear);
+    }
+    #else
     private void replayTranslucentOit(RenderPass pass, OitMode mode, OitFramebuffer framebuffer,
                                       GpuTextureView lightmapView, GpuTextureView blueNoiseView,
                                       GpuSampler clampLinear, GpuSampler oitSampler, GpuSampler noiseSampler) {
@@ -1184,6 +1214,7 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
         framebuffer.bindOitReads(pass, mode, blueNoiseView, oitSampler, noiseSampler);
         drawTranslucentSections(pass, sharedIndexGpu, lightmapView, clampLinear);
     }
+    #endif
 
     private void replayTranslucentSectionsInsert(RenderPass pass, OitInsertMode mode, GpuTextureView lightmapView,
                                                  GpuSampler clampLinear) {
@@ -1306,20 +1337,32 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
                 count, phase);
     }
 
+    #if MC >= 26.4
+    private void replayTranslucentOitGpu(RenderPass pass, OitMode mode, GpuTextureView lightmapView,
+                                         GpuSampler clampLinear) {
+    #else
     private void replayTranslucentOitGpu(RenderPass pass, OitMode mode, OitFramebuffer framebuffer,
                                          GpuTextureView lightmapView, GpuTextureView blueNoiseView,
                                          GpuSampler clampLinear, GpuSampler oitSampler, GpuSampler noiseSampler) {
+    #endif
         if (translucentRegionBatch.count == 0 || translucentRegionBatch.maxIndexCount <= 0) {
             return;
         }
         TerrainTranslucentMeshDrawStrategy strategy = translucentMeshDrawStrategy;
         if (translucentMesh) {
+            #if MC >= 26.4
+            strategy.draw(this, pass, mode, false, lightmapView, clampLinear);
+            if (registry.hasActiveFades()) {
+                strategy.draw(this, pass, mode, true, lightmapView, clampLinear);
+            }
+            #else
             strategy.draw(this, pass, mode, framebuffer, false, lightmapView, blueNoiseView,
                     clampLinear, oitSampler, noiseSampler);
             if (registry.hasActiveFades()) {
                 strategy.draw(this, pass, mode, framebuffer, true, lightmapView, blueNoiseView,
                         clampLinear, oitSampler, noiseSampler);
             }
+            #endif
             return;
         }
         sharedIndexBuffer.ensureCapacity(translucentRegionBatch.maxIndexCount);
@@ -1334,23 +1377,40 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
         GpuBufferSlice chunkSectionSlice = translucentChunkSectionUniforms.writeUniform(
                 new ChunkSectionUniform(lastModelView));
 
+        #if MC >= 26.4
+        drawTranslucentStream(pass, mode, lightmapView, clampLinear, atlasView, chunkSectionSlice, sharedIndexGpu,
+                false);
+        if (registry.hasActiveFades()) {
+            drawTranslucentStream(pass, mode, lightmapView, clampLinear, atlasView, chunkSectionSlice,
+                    sharedIndexGpu, true);
+        }
+        #else
         drawTranslucentStream(pass, mode, framebuffer, lightmapView, blueNoiseView, clampLinear, oitSampler,
                 noiseSampler, atlasView, chunkSectionSlice, sharedIndexGpu, false);
         if (registry.hasActiveFades()) {
             drawTranslucentStream(pass, mode, framebuffer, lightmapView, blueNoiseView, clampLinear, oitSampler,
                     noiseSampler, atlasView, chunkSectionSlice, sharedIndexGpu, true);
         }
+        #endif
     }
 
+    #if MC >= 26.4
+    private void drawTranslucentStream(RenderPass pass, OitMode mode, GpuTextureView lightmapView,
+                                       GpuSampler clampLinear, GpuTextureView atlasView,
+                                       GpuBufferSlice chunkSectionSlice, GpuBuffer sharedIndexGpu, boolean fading) {
+    #else
     private void drawTranslucentStream(RenderPass pass, OitMode mode, OitFramebuffer framebuffer,
                                        GpuTextureView lightmapView, GpuTextureView blueNoiseView,
                                        GpuSampler clampLinear, GpuSampler oitSampler, GpuSampler noiseSampler,
                                        GpuTextureView atlasView, GpuBufferSlice chunkSectionSlice,
                                        GpuBuffer sharedIndexGpu, boolean fading) {
+    #endif
         pass.setRenderPipeline(OitPipelines.chunkSodiumProducer(mode, fading));
         pass.setUniform("Sampler0", atlasView, TerrainAtlasFilter.sampler());
         pass.setUniform("Sampler2", lightmapView, clampLinear);
+        #if MC < 26.4
         framebuffer.bindOitReads(pass, mode, blueNoiseView, oitSampler, noiseSampler);
+        #endif
         pass.setUniform("ChunkSection", chunkSectionSlice);
         pass.setIndexBuffer(sharedIndexGpu, IndexType.INT);
 

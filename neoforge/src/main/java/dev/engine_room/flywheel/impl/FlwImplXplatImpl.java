@@ -2,27 +2,29 @@ package dev.engine_room.flywheel.impl;
 
 #if MC >= 26.3
 import com.mojang.renderpearl.api.commands.RenderPass;
+import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
+import net.minecraft.client.renderer.oit.OitStage;
+import net.minecraft.client.renderer.state.level.LevelRenderState;
+import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
+#endif
+#if MC >= 26.3 && MC < 26.4
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.vulkan.VulkanConst;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
+import com.mojang.renderpearl.backend.vulkan.VulkanRenderPass;
 import com.mojang.renderpearl.backend.vulkan.VulkanRenderPipeline;
 import dev.engine_room.flywheel.backend.compile.NativeOitWarmup;
 import dev.engine_room.flywheel.backend.compile.VkNativeFrontendCompiler;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import it.unimi.dsi.fastutil.longs.LongList;
 import net.minecraft.client.CloudStatus;
-import net.minecraft.client.renderer.LevelRenderer;
-import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.oit.OitRenderPassProvider;
-import net.minecraft.client.renderer.oit.OitStage;
-import net.minecraft.client.renderer.state.level.LevelRenderState;
-import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkPipelineDepthStencilStateCreateInfo;
 #endif
-import com.mojang.renderpearl.backend.vulkan.VulkanRenderPass;
 import dev.engine_room.flywheel.api.event.ReloadLevelRendererEvent;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -31,6 +33,8 @@ import net.neoforged.neoforge.common.NeoForge;
 
 #if MC >= 26.3
 import java.util.List;
+#endif
+#if MC >= 26.3 && MC < 26.4
 import java.util.function.Supplier;
 #endif
 
@@ -61,6 +65,7 @@ public class FlwImplXplatImpl implements FlwImplXplat {
     }
 
     #if MC >= 26.3
+    #if MC < 26.4
     static void registerNativeVulkanFactories() {
         NativeOitWarmup.customCloudsSupported(true);
         VkNativeFrontendCompiler.registerBackendFactory(
@@ -96,13 +101,20 @@ public class FlwImplXplatImpl implements FlwImplXplat {
                     }
                 });
     }
+    #endif
 
     @Override
     public boolean renderCustomWeatherOit(LevelRenderState level, OitStage stage, RenderPass pass) {
         return level.customWeatherEffectRenderer != null
+                #if MC >= 26.4
+                && level.customWeatherEffectRenderer.renderSnowAndRain(level, level.weatherRenderState,
+                        level.cameraRenderState.pos, stage, pass);
+                #else
                 && level.customWeatherEffectRenderer.renderSnowAndRainOit(level, level.weatherRenderState,
                         level.cameraRenderState.pos, stage, pass);
+                #endif
     }
+    #if MC < 26.4
 
     @Override
     public boolean renderCustomCloudsOit(LevelRenderState level, CloudStatus status, OitStage stage,
@@ -111,6 +123,7 @@ public class FlwImplXplatImpl implements FlwImplXplat {
                 && level.customCloudsRenderer.renderCloudsOit(level, status,
                         level.cameraRenderState.viewRotationMatrix, stage, mainDepth, parameters);
     }
+    #endif
 
     @Override
     public void dispatchNativeOitStage(LevelRenderer renderer, LevelRenderState level,
@@ -123,6 +136,7 @@ public class FlwImplXplatImpl implements FlwImplXplat {
     @Override
     public void dispatchNativeOitComplete(LevelRenderer _) {
     }
+    #if MC < 26.4
 
     @Override
     public VulkanRenderPass createNativeOitVulkanPass(
@@ -133,6 +147,7 @@ public class FlwImplXplatImpl implements FlwImplXplat {
                 VkContext.device(), encoder, commandBuffer,
                 encoder.checkpointStorage, area, width, height, true, stencil, label);
     }
+    #endif
     #endif
 
 }

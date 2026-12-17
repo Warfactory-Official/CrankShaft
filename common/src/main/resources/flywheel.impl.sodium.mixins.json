@@ -1,5 +1,5 @@
 {
-  "required": false,
+  "required": true,
   "minVersion": "0.8.7",
   "package": "dev.engine_room.flywheel.impl.mixin.sodium",
   "plugin": "dev.engine_room.flywheel.impl.FlwImplMixinPlugin",

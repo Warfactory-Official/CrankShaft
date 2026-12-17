@@ -11,13 +11,19 @@ import com.mojang.renderpearl.frontend.FrontendGpuDevice;
 public final class GlLayerTexture extends GlTexture {
     private GlLayerTexture(int viewId, String label, GpuFormat format, int width, int height) {
         // GpuDevice.backend is access-widened (NeoForge accesstransformer.cfg / Fabric accesswidener).
-        super(USAGE_RENDER_ATTACHMENT | USAGE_TEXTURE_BINDING, label, format, width, height, 1, 1,
+        #if MC >= 26.4
+        GlDevice device = (GlDevice) ((FrontendGpuDevice) RenderSystem.getDevice()).backend;
+        super(device, USAGE_RENDER_ATTACHMENT | USAGE_TEXTURE_BINDING | USAGE_COPY_DST, label, format, width, height,
+                1, 1, viewId, device.frameBufferCache());
+        #else
+        super(USAGE_RENDER_ATTACHMENT | USAGE_TEXTURE_BINDING | USAGE_COPY_DST, label, format, width, height, 1, 1,
                 viewId,
                 #if MC >= 26.3
                 ((GlDevice) ((FrontendGpuDevice) RenderSystem.getDevice()).backend).frameBufferCache());
                 #else
                 ((GlDevice) RenderSystem.getDevice().backend).frameBufferCache());
                 #endif
+        #endif
     }
 
     public static GlTexture wrap(int viewId, String label, GpuFormat format, int width, int height) {

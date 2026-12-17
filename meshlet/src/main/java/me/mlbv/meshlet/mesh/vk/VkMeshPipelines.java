@@ -8,6 +8,8 @@ import dev.engine_room.flywheel.backend.compile.*;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 #if MC >= 26.3
 import dev.engine_room.flywheel.backend.engine.indirect.VkNativeOitPass;
+#endif
+#if MC >= 26.3 && MC < 26.4
 import dev.engine_room.flywheel.backend.vk.VkContext;
 #endif
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
@@ -38,7 +40,9 @@ import java.util.function.Consumer;
  */
 final class VkMeshPipelines implements VkMeshTerrainPrograms {
     static final int QUAD_RECEIVER_BINDING = 19;
+    #if MC < 26.4
     private static final int FMT_RGBA16F = VK10.VK_FORMAT_R16G16B16A16_SFLOAT;
+    #endif
 
     private static final int TASK = EXTMeshShader.VK_SHADER_STAGE_TASK_BIT_EXT;
     private static final int MESH = EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT;
@@ -47,6 +51,9 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     private static final int SSBO = VkDescriptorLayout.TYPE_STORAGE_BUFFER;
     private static final int UBO = VkDescriptorLayout.TYPE_UNIFORM_BUFFER;
     private static final int SAMPLER = VkDescriptorLayout.TYPE_COMBINED_IMAGE_SAMPLER;
+    #if MC >= 26.4
+    private static final int INPUT = VkDescriptorLayout.TYPE_INPUT_ATTACHMENT;
+    #endif
 
     // DRAW (task+mesh+frag): binding numbers mirror MDI's VkShaderTransform ABI exactly -- Sampler0 atlas @10 (frag),
     // Sampler2 lightmap @12 (mesh bakes vertexColor), Projection @16 + Globals @20 + ChunkSection(ModelViewMat) @21
@@ -101,23 +108,41 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     }
 
     @Override
+    #if MC >= 26.4
+    public void warm(int colorFormat, VkGraphicsPipeline.Subpass opaque, List<OitInsertMode> insertModes) {
+        var overlays = TerrainOverlayPipelines.warmVariants();
+        warmShared(overlays, colorFormat, opaque);
+    #else
     public void warm(int colorFormat, List<OitInsertMode> insertModes) {
         var overlays = TerrainOverlayPipelines.warmVariants();
         warmShared(overlays, colorFormat);
+    #endif
         if (!translucent()) return;
         for (OitInsertMode insert : insertModes) {
             ProgramAvailability.run(ProgramAvailability.insert(insert), () -> warmDraws(new Insert(insert), overlays));
         }
         if (!insertModes.isEmpty()) return;
+        #if MC >= 26.4
+        for (OitMode mode : PRODUCER_MODES) warmDraws(new Producer(mode), overlays);
+        #else
         for (OitMode mode : PRODUCER_MODES) warmDraws(new Producer(mode, false), overlays);
         if (programs.localRead()) {
             ProgramAvailability.run(ProgramAvailability.Feature.LOCAL_READ, () -> {
                 for (OitMode mode : PRODUCER_MODES) warmDraws(new Producer(mode, true), overlays);
             });
         }
+        #endif
     }
 
-    #if MC >= 26.3
+    #if MC >= 26.4
+    @Override
+    public void warmInsertBounds(VkGraphicsPipeline.Subpass bounds) {
+        if (!translucent()) return;
+        for (var sources : TerrainOverlayPipelines.warmVariants()) {
+            draws.warm(DrawKey.current(new Producer(OitMode.DEPTH_RANGE), sources)).subpassHandle(bounds);
+        }
+    }
+    #elif MC >= 26.3
     @Override
     public void warmNative(VkNativeOitPass pass, @Nullable OitInsertMode insert) {
         var overlays = TerrainOverlayPipelines.warmVariants();
@@ -144,11 +169,18 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     }
     #endif
 
-    // The opaque draws and the translucent compute.
-    private void warmShared(List<List<Identifier>> overlays, int colorFormat) {
+    // The opaque draws and the translucent compute; 26.4: the opaque draws' variants for the engine terrain pass.
+    private void warmShared(List<List<Identifier>> overlays, int colorFormat
+                            #if MC >= 26.4 , VkGraphicsPipeline.Subpass opaque #endif) {
         if (BackendConfig.INSTANCE.terrainMode().ownsOpaque() && programs.usesGpuTerrain()) {
-            warmDraws(new Opaque(false, colorFormat), overlays);
-            warmDraws(new Opaque(true, colorFormat), overlays);
+            for (boolean cutout : new boolean[]{false, true}) {
+                for (var sources : overlays) {
+                    var draw = draws.warm(DrawKey.current(new Opaque(cutout, colorFormat), sources));
+                    #if MC >= 26.4
+                    draw.subpassHandle(opaque);
+                    #endif
+                }
+            }
         }
         if (!translucent()) return;
         computes.warm(Compute.EMIT);
@@ -168,9 +200,15 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
         return draws.get(DrawKey.current(new Opaque(cutout, colorFormat), sources));
     }
 
+    #if MC >= 26.4
+    VkMeshPipeline producerPipeline(OitMode mode, List<Identifier> sources) {
+        return draws.get(DrawKey.current(new Producer(mode), sources));
+    }
+    #else
     VkMeshPipeline producerPipeline(OitMode mode, boolean localRead, List<Identifier> sources) {
         return draws.get(DrawKey.current(new Producer(mode, localRead), sources));
     }
+    #endif
 
     VkMeshPipeline insertPipeline(OitInsertMode mode, List<Identifier> sources) {
         return draws.get(DrawKey.current(new Insert(mode), sources));
@@ -229,6 +267,26 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
                 config(new int[]{opaque.colorFormat()}, new Blend[]{OPAQUE}, true));
     }
 
+    #if MC >= 26.4
+    // 26.4: built for the producer's vanilla OIT subpass, whose depth bounds and transmittance bins it reads as input
+    // attachments.
+    private VkMeshPipeline buildProducer(Producer producer, DrawKey key) {
+        OitMode mode = producer.mode();
+        Consumer<Compilation> extra = mode == OitMode.DEPTH_RANGE
+                ? VkPrograms.LOCAL_READ.andThen(ctx -> ctx.define("_FLW_DEPTH_RANGE_LITE")) : VkPrograms.LOCAL_READ;
+        var bindings = List.of(
+                new Binding(2, SSBO, MESH), new Binding(3, SSBO, MESH), new Binding(4, SSBO, MESH),
+                new Binding(10, SAMPLER, FRAG), new Binding(14, INPUT, FRAG),
+                new Binding(16, UBO, MESH), new Binding(18, UBO, FRAG), new Binding(20, UBO, FRAG),
+                new Binding(21, UBO, MESH), new Binding(24, INPUT, FRAG), new Binding(25, INPUT, FRAG));
+        return pipeline(pullBindings(bindings, key.sources()), 0, null,
+                pullModule(mode == OitMode.DEPTH_RANGE, key.sources()),
+                fragmentModule("translucent_oit_" + mode.name,
+                        RenderPassShaders.assembleChunkOitFragment(mode, key.linear(), extra, key.sources())),
+                config(VkOitPipelines.foldedFormats(mode), VkOitPipelines.foldedBlends(mode), false),
+                VkNativeOitPass.engineSubpasses(mode, false).getFirst());
+    }
+    #else
     private VkMeshPipeline buildProducer(Producer producer, DrawKey key) {
         OitMode mode = producer.mode();
         boolean localRead = producer.localRead();
@@ -254,6 +312,7 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
                         RenderPassShaders.assembleChunkOitFragment(mode, key.linear(), extra, key.sources())),
                 targets);
     }
+    #endif
 
     private VkMeshPipeline buildInsert(Insert insert, DrawKey key) {
         var bindings = new ArrayList<>(List.of(
@@ -275,6 +334,7 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
         return result;
     }
 
+    #if MC < 26.4
     private static int[] producerFormats(OitMode mode) {
         return switch (mode) {
             case DEPTH_RANGE -> new int[]{VkOitPipelines.FMT_BOUNDS};
@@ -289,6 +349,7 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
         Arrays.fill(blends, mode == OitMode.DEPTH_RANGE ? VkGraphicsPipeline.max() : VkGraphicsPipeline.additive());
         return blends;
     }
+    #endif
 
     private VkGraphicsPipeline.Config config(int[] colorFormats, Blend[] blends, boolean depthWrite) {
         return new VkGraphicsPipeline.Config(colorFormats, blends, true, depthWrite,
@@ -296,9 +357,22 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
                 programs.depthFormat());
     }
 
+    #if MC >= 26.4
+    private static VkMeshPipeline pipeline(List<Binding> bindings, int pushBytes, @Nullable ModuleSource task,
+                                           ModuleSource mesh, ModuleSource fragment, VkGraphicsPipeline.Config config) {
+        return pipeline(bindings, pushBytes, task, mesh, fragment, config, null);
+    }
+
+    // A failed warm-up build rejects its feature and the program set lives on: release what the build created.
+    // base: the subpass a producer reading input attachments draws in; null: dynamic rendering.
+    private static VkMeshPipeline pipeline(List<Binding> bindings, int pushBytes, @Nullable ModuleSource task,
+                                           ModuleSource mesh, ModuleSource fragment, VkGraphicsPipeline.Config config,
+                                           VkGraphicsPipeline.@Nullable Subpass base) {
+    #else
     // A failed warm-up build rejects its feature and the program set lives on: release what the build created.
     private static VkMeshPipeline pipeline(List<Binding> bindings, int pushBytes, @Nullable ModuleSource task,
                                            ModuleSource mesh, ModuleSource fragment, VkGraphicsPipeline.Config config) {
+    #endif
         long taskModule = 0L;
         long meshModule = 0L;
         long fragmentModule = 0L;
@@ -308,6 +382,9 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
             meshModule = mesh.compile();
             fragmentModule = fragment.compile();
             layout = new VkDescriptorLayout(bindings, pushBytes, pushBytes == 0 ? 0 : TASK);
+            #if MC >= 26.4
+            if (base != null) return new VkMeshPipeline(layout, taskModule, meshModule, fragmentModule, config, base);
+            #endif
             return new VkMeshPipeline(layout, taskModule, meshModule, fragmentModule, config);
         } catch (Throwable failure) {
             if (layout != null) layout.delete();
@@ -384,8 +461,13 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     private record Opaque(boolean cutout, int colorFormat) implements Program {
     }
 
+    #if MC >= 26.4
+    private record Producer(OitMode mode) implements Program {
+    }
+    #else
     private record Producer(OitMode mode, boolean localRead) implements Program {
     }
+    #endif
 
     private record Insert(OitInsertMode mode) implements Program {
     }

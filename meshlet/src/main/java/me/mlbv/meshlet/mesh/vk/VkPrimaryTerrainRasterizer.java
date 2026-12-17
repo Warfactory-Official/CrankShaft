@@ -22,6 +22,9 @@ import dev.engine_room.flywheel.backend.engine.terrain.VkTerrainMeshDrawStrategy
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.buffer.VkBuffer;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorWriter;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.vk.shader.VkGraphicsPipeline;
+#endif
 import dev.engine_room.flywheel.backend.vk.shader.VkMeshPipeline;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import net.minecraft.client.Minecraft;
@@ -95,14 +98,24 @@ final class VkPrimaryTerrainRasterizer implements VkTerrainMeshDrawStrategy {
         }
     }
 
+    #if MC >= 26.4
+    // 26.4: Mojang's passes are VkRenderPasses; the pipeline binds as the pass's subpass variant, which
+    // VkMeshTerrainPrograms.warm prepares.
+    @Override
+    public void drawOpaque(VkTerrainDrawManager manager, int pass, VkGraphicsPipeline.Subpass subpass,
+                           VkCommandBuffer cmd) {
+        int colorFormat = VkContext.mainColorFormat();
+    #else
     @Override
     public void drawOpaque(VkTerrainDrawManager manager, int pass, int colorFormat, VkCommandBuffer cmd) {
+    #endif
         int parity = manager.boundParity;
         Minecraft mc = Minecraft.getInstance();
         VkContext.pushLabel(cmd, "flywheel:vk/terrain/mesh/draw/" + (pass == 0 ? "solid" : "cutout"));
         var sources = TerrainOverlayDraw.sources();
         VkMeshPipeline draw = pipelines.opaquePipeline(pass != 0, colorFormat, sources);
-        VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, draw.handle());
+        VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                #if MC >= 26.4 draw.variant(subpass, null) #else draw.handle() #endif);
 
         long atlasView = ((VulkanGpuTextureView) mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS)
                                                    .getTextureView()).vkImageView();

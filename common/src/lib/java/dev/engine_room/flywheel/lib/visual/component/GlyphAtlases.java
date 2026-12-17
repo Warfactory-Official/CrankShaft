@@ -17,7 +17,7 @@ public final class GlyphAtlases {
     }
 
     /**
-     * Called from the {@code GlyphStitcher} mixin as each atlas is registered.
+     * Called from the font atlas mixin as each atlas is registered.
      */
     public static void register(GpuTextureView view, Identifier id) {
         VIEW_TO_ID.put(view, id);

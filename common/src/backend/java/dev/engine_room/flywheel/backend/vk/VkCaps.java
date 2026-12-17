@@ -18,6 +18,11 @@ public final class VkCaps {
     public static boolean SHADER_FLOAT64_NEGOTIATED;
     public static boolean SHADER_CLIP_DISTANCE_SUPPORTED;
     public static boolean SHADER_CLIP_DISTANCE_NEGOTIATED;
+    /**
+     * {@code geometryShader}, which a fragment stage reading {@code gl_PrimitiveID} needs.
+     */
+    public static boolean GEOMETRY_SHADER_SUPPORTED;
+    public static boolean GEOMETRY_SHADER_NEGOTIATED;
     private static final int DESCRIPTOR_SAMPLER = 0;
     private static final int DESCRIPTOR_UNIFORM = 1;
     private static final int DESCRIPTOR_STORAGE = 2;
@@ -34,6 +39,9 @@ public final class VkCaps {
     public static boolean BUFFER_DEVICE_ADDRESS_SUPPORTED;
     public static boolean FRAGMENT_STORES_AND_ATOMICS_SUPPORTED;
     public static boolean INDEPENDENT_BLEND_SUPPORTED;
+    public static boolean DEPTH_CLAMP_SUPPORTED;
+    public static boolean VERTEX_STORES_AND_ATOMICS_SUPPORTED;
+    public static boolean STORAGE_IMAGE_EXTENDED_FORMATS_SUPPORTED;
     public static boolean MESH_SHADER_SUPPORTED;
     public static boolean MESH_F16_VARYINGS_SUPPORTED;
     public static boolean REPRESENTATIVE_FRAGMENT_TEST_SUPPORTED;
@@ -43,6 +51,12 @@ public final class VkCaps {
     public static boolean DYNAMIC_RENDERING_LOCAL_READ_SUPPORTED;
     public static boolean EXTENDED_DYNAMIC_STATE_SUPPORTED;
     /**
+     * {@code VK_KHR_dynamic_rendering} and {@code VK_KHR_push_descriptor}, which the engine's own passes require:
+     * Minecraft's device requires both before 26.4; 26.4 requests them as an optional feature set.
+     */
+    public static boolean DYNAMIC_RENDERING_NEGOTIATED;
+    public static boolean PUSH_DESCRIPTOR_NEGOTIATED;
+    /**
      * {@code VK_EXT_extended_dynamic_state3} color blend enable, equation and write mask, all three.
      */
     public static boolean DYNAMIC_COLOR_BLEND_SUPPORTED;
@@ -51,6 +65,9 @@ public final class VkCaps {
     public static boolean BUFFER_DEVICE_ADDRESS_NEGOTIATED;
     public static boolean FRAGMENT_STORES_AND_ATOMICS_NEGOTIATED;
     public static boolean INDEPENDENT_BLEND_NEGOTIATED;
+    public static boolean DEPTH_CLAMP_NEGOTIATED;
+    public static boolean VERTEX_STORES_AND_ATOMICS_NEGOTIATED;
+    public static boolean STORAGE_IMAGE_EXTENDED_FORMATS_NEGOTIATED;
     public static boolean MESH_SHADER_NEGOTIATED;
     public static boolean MESH_F16_VARYINGS_NEGOTIATED;
     public static boolean REPRESENTATIVE_FRAGMENT_TEST_NEGOTIATED;
@@ -80,7 +97,6 @@ public final class VkCaps {
     public static boolean SUBGROUP_BALLOT;
     public static boolean FRAGMENT_SUBGROUP_BALLOT;
     public static int BINDLESS_TABLE_CAPACITY;
-    public static long MAX_BOUND_DESCRIPTOR_SETS;
     public static int MESH_MAX_WORKGROUP_COUNT_X = 65535;
     public static int MESH_MAX_OUTPUT_VERTICES = 256;
     public static int MESH_MAX_OUTPUT_PRIMITIVES = 256;
@@ -132,7 +148,6 @@ public final class VkCaps {
         MAX_PER_STAGE_DESCRIPTOR_STORAGE_IMAGES = unsigned(limits.maxPerStageDescriptorStorageImages());
         MAX_PER_STAGE_DESCRIPTOR_INPUT_ATTACHMENTS = unsigned(limits.maxPerStageDescriptorInputAttachments());
         MAX_COLOR_ATTACHMENTS = unsigned(limits.maxColorAttachments());
-        MAX_BOUND_DESCRIPTOR_SETS = unsigned(limits.maxBoundDescriptorSets());
         MAX_DRAW_INDIRECT_COUNT = unsigned(limits.maxDrawIndirectCount());
         MAX_UNIFORM_BUFFER_RANGE = unsigned(limits.maxUniformBufferRange());
         MAX_STORAGE_BUFFER_RANGE = unsigned(limits.maxStorageBufferRange());
@@ -297,12 +312,20 @@ public final class VkCaps {
 
     public static void requireDescriptorLayout(List<Binding> bindings, int pushConstantSize, int pushConstantStages,
                                                boolean descriptorBuffer) {
+        requirePipelineLayout(bindings, descriptorBuffer ? 0 : bindings.size(), pushConstantSize, pushConstantStages);
+    }
+
+    /**
+     * {@code bindings}: those of every set, with distinct binding numbers; {@code pushDescriptors} of them are pushed.
+     */
+    public static void requirePipelineLayout(List<Binding> bindings, int pushDescriptors, int pushConstantSize,
+                                             int pushConstantStages) {
         if (pushConstantSize < 0 || (pushConstantSize & 3) != 0
                 || pushConstantSize > 0 && pushConstantStages == 0) {
             throw new IllegalArgumentException("Invalid push constant range: " + pushConstantSize);
         }
         requireLimit("Push constant size", pushConstantSize, maxPushConstantsSize);
-        if (!descriptorBuffer) requireLimit("Push descriptors", bindings.size(), MAX_PUSH_DESCRIPTORS);
+        requireLimit("Push descriptors", pushDescriptors, MAX_PUSH_DESCRIPTORS);
         long[] total = new long[7];
         long[][] perStage = new long[8][7];
         var declared = new HashSet<Integer>();

@@ -44,7 +44,9 @@ out vec3 _flw_farLayerQ;
 flat out uvec3 _flw_farLayerIdentity;
 uniform float _flw_farLayerDensity;
 layout(std430, binding = 11) readonly buffer FarLayerDraws { uvec4 _flw_layerDraws[]; };
+#ifndef _FLW_FAR_NO_VERTEX_STORES
 layout(std430, binding = 14) buffer FarLayerQuadCorners { uvec4 _flw_quadCorners[]; };
+#endif
 #endif
 #ifdef _FLW_FAR_BAKE
 #ifndef _FLW_FAR_LAYER_CAPTURE
@@ -56,7 +58,11 @@ layout(std430, binding = 10) restrict readonly buffer FarBakeJobBuffer {
 layout(std430, binding = 12) restrict readonly buffer FarTileBuffer {
     FarTile _flw_farTiles[];
 };
+#ifdef _FLW_FAR_FRAGMENT_CLIP
+out vec4 _flw_farClipDistances;
+#else
 out float gl_ClipDistance[4];
+#endif
 
 // Orthographic view of rest-pose point pos from face (bake & 7) into its rect of the job's scratch pair; depth 1 at the
 // face, past 1 in front of it (clamped). A negative face mirrors u, keeping the winding. clip: distances into the face
@@ -187,6 +193,8 @@ void main() {
     _flw_farLayerQ = (flw_vertexPos.xyz - _flw_farParts[layerJob.scratch.w].boxMin.xyz) * _flw_farLayerDensity;
     _flw_farLayerIdentity = uvec3(_flw_farBake & 7u, _flw_instanceIndices[_flw_farItem + 2u],
             _flw_baseDraw + _FLW_DRAW_ID);
+    // Without vertex stores no quad is certified continuous: its two triangles stay separate surfaces.
+    #ifndef _FLW_FAR_NO_VERTEX_STORES
     uvec4 layerDraw = _flw_layerDraws[_flw_farLayerIdentity.z];
     if (layerDraw.w != 0u) {
         // QuadIndexSequence alone certifies this addressing. Pooled base vertices and each row/mesh's primitive
@@ -201,6 +209,7 @@ void main() {
         atomicExchange(_flw_quadCorners[corner].z, bits.z);
         atomicExchange(_flw_quadCorners[corner].w, source + 1u);
     }
+    #endif
     #endif
     _flw_farMaterialKey = uvec2((_flw_draw.packedTexIndices & 0xFFFFu) | (_flw_draw.matrixIndex << 16u),
             (_flw_draw.matrixIndex >> 16u) & 15u);
@@ -219,9 +228,17 @@ void main() {
     #ifdef _FLW_FAR_BAKE
     vec4 _flw_farClip;
     gl_Position = _flw_farBakePosition(flw_vertexPos.xyz, _flw_farBake, _flw_farClip);
+    #ifdef _FLW_FAR_VERTEX_DEPTH_CLAMP
+    // No depth clamp: vertices in front of the face rest on it (w = 1).
+    gl_Position.z = min(gl_Position.z, 1.0);
+    #endif
+    #ifdef _FLW_FAR_FRAGMENT_CLIP
+    _flw_farClipDistances = _flw_farClip;
+    #else
     for (int i = 0; i < 4; i++) {
         gl_ClipDistance[i] = _flw_farClip[i];
     }
+    #endif
     #endif
     flw_oitViewZ = viewPos.z;
 

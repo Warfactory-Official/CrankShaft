@@ -55,5 +55,10 @@ public final class MainOitHooks {
          * resolve.
          */
         void draw(RawOitPass pass);
+
+        /**
+         * {@link #draw(RawOitPass)} of a Vulkan chain.
+         */
+        void draw(VkRawOitPass pass);
     }
 }

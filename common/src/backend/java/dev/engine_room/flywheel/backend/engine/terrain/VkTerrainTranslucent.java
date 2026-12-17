@@ -14,7 +14,12 @@ import dev.engine_room.flywheel.backend.compile.OitInsertMode;
 import dev.engine_room.flywheel.backend.compile.OitMode;
 import dev.engine_room.flywheel.backend.compile.VkPrograms;
 import dev.engine_room.flywheel.backend.engine.SodiumTerrainOitReplay;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+import net.minecraft.client.renderer.oit.OitStage;
+#else
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
+#endif
 import dev.engine_room.flywheel.backend.engine.indirect.VkFoldedOitReplay;
 import dev.engine_room.flywheel.backend.engine.indirect.VkMlabBuffers;
 #if MC >= 26.3
@@ -286,6 +291,12 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
         VkContext.submitCommands(cmd);
     }
 
+    #if MC >= 26.4
+    @Override
+    public void replayStage(RenderPass pass, OitStage stage, GpuTextureView lightmapView, GpuSampler clampLinear) {
+        replayOnCmd(VkContext.renderPass(pass).commandBuffer, DepthBinOit.mode(stage), lightmapView, clampLinear);
+    }
+    #else
     @Override
     public void replay(RenderPass pass, OitMode mode, OitFramebuffer framebuffer, GpuTextureView lightmapView,
                        GpuTextureView blueNoiseView, GpuSampler clampLinear, GpuSampler oitSampler,
@@ -300,6 +311,7 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
                              GpuSampler noiseSampler) {
         replayOnCmd(cmd, mode, framebuffer, lightmapView, blueNoiseView, clampLinear, oitSampler, noiseSampler, true);
     }
+    #endif
 
     @Override
     public void replayMlab(VkCommandBuffer cmd, OitInsertMode oitMode, VkMlabBuffers mlab, GpuTextureView lightmapView,
@@ -362,6 +374,20 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
         VkContext.popLabel(cmd);
     }
 
+    #if MC >= 26.4
+    // 26.4: a depth-bin stage inside vanilla's Improved Transparency pass, which owns the stage's inputs.
+    private void replayOnCmd(VkCommandBuffer cmd, OitMode mode, GpuTextureView lightmapView, GpuSampler clampLinear) {
+        VkTerrainTranslucentMeshDrawStrategy strategy = VkTerrainDrawManager.translucentMeshDrawStrategy;
+        if (strategy != null) {
+            VkContext.pushLabel(cmd, "flywheel:vk/terrain/translucent_mesh/" + mode.name);
+            strategy.draw(m, mode, cmd, false, lightmapView, clampLinear);
+            if (m.registry.hasActiveFades()) {
+                strategy.draw(m, mode, cmd, true, lightmapView, clampLinear);
+            }
+            VkContext.popLabel(cmd);
+            return;
+        }
+    #else
     private void replayOnCmd(VkCommandBuffer cmd, OitMode mode, OitFramebuffer framebuffer, GpuTextureView lightmapView,
                              GpuTextureView blueNoiseView, GpuSampler clampLinear, GpuSampler oitSampler,
                              GpuSampler noiseSampler, boolean folded) {
@@ -377,6 +403,7 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
             VkContext.popLabel(cmd);
             return;
         }
+    #endif
         if (batch.count == 0 || !lastModelViewValid || batch.maxIndexCount <= 0) {
             return;
         }
@@ -402,6 +429,7 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
         long atlasSampler = ((VulkanGpuSampler) TerrainAtlasFilter.sampler()).vkSampler();
         long lightmapVk = ((VulkanGpuTextureView) lightmapView).vkImageView();
         long lightmapSampler = ((VulkanGpuSampler) clampLinear).vkSampler();
+        #if MC < 26.4
         boolean nonDepthRange = mode != OitMode.DEPTH_RANGE;
         long depthRangeView = nonDepthRange ? ((VulkanGpuTextureView) framebuffer.depthBoundsView()).vkImageView() : 0L;
         long blueNoiseVk = nonDepthRange ? ((VulkanGpuTextureView) blueNoiseView).vkImageView() : 0L;
@@ -413,10 +441,12 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
                 coeffViews[i] = ((VulkanGpuTextureView) framebuffer.coefficientsView(i)).vkImageView();
             }
         }
+        #endif
 
         PhaseSet b = buffers();
         VkContext.pushLabel(cmd, "flywheel:vk/terrain/translucent_oit/" + mode.name);
-        VkGraphicsPipeline pipeline = programs.terrain().translucentProducerPipeline(mode, folded);
+        VkGraphicsPipeline pipeline = #if MC >= 26.4 programs.terrain().translucentProducerPipeline(mode)
+                #else programs.terrain().translucentProducerPipeline(mode, folded) #endif;
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
                 #if MC >= 26.3 VkNativeOitPass.enginePipeline(pipeline) #else pipeline.handle() #endif);
         VK10.vkCmdBindIndexBuffer(cmd, ((VulkanGpuBuffer) sharedIndexGpu).vkBuffer(), 0L, VK10.VK_INDEX_TYPE_UINT32);
@@ -429,6 +459,9 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
                 .uniform(20, globals)
                 .uniform(21, b.chunkSectionUbo.vkBuffer(), 0L, CS_STRIDE);
         TerrainOverlayDraw.bind(m.writer);
+        #if MC >= 26.4
+        VkNativeOitPass.writeInputs(m.writer, mode);
+        #else
         if (nonDepthRange) {
             if (folded) {
                 m.writer.inputAttachment(14, depthRangeView);
@@ -446,6 +479,7 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
                 }
             }
         }
+        #endif
         m.writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
 
         VK12.vkCmdDrawIndexedIndirectCount(cmd,

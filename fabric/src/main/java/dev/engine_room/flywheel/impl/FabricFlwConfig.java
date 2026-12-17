@@ -13,7 +13,6 @@ import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.IdentifierException;
 import net.minecraft.resources.Identifier;
-import net.minecraft.util.Mth;
 import net.minecraft.util.StringRepresentable;
 
 import java.io.File;
@@ -248,7 +247,7 @@ public final class FabricFlwConfig implements FlwConfig {
 
     private void readWorkerThreads(JsonObject object) {
         var value = readInt(object, "workerThreads", WORKER_THREADS_DEFAULT);
-        workerThreads = Mth.clamp(value, WORKER_THREADS_MIN, WORKER_THREADS_MAX);
+        workerThreads = Math.clamp(value, WORKER_THREADS_MIN, WORKER_THREADS_MAX);
         if (workerThreads != value) {
             FlwImpl.CONFIG_LOGGER.warn("'workerThreads' value of {} is out of range, clamping to {}", value,
                     workerThreads);

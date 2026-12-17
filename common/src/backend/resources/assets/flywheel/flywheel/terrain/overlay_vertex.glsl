@@ -41,6 +41,10 @@ void main() {
     bool stored = uint(gl_VertexIndex) < receivers.words[0];
     uint receiver = receivers.words[stored ? uint(gl_VertexIndex) + 1u : 0u];
     _flw_terrainReceiver = stored ? receiver : 0u;
+    #elif defined(_FLW_TERRAIN_FACE_RECEIVERS)
+    // Vertex-pulled sections: one receiver per face, stored at the face's first texel.
+    int receiverIndex = BufferStartOffsets.x + (gl_VertexIndex >> 2) * PER_FACE_INCREMENT + 1;
+    if (receiverIndex < textureSize(TerrainReceiverIds)) _flw_terrainReceiver = texelFetch(TerrainReceiverIds, receiverIndex).r;
     #else
     if (gl_VertexID + 1 < textureSize(TerrainReceiverIds)) _flw_terrainReceiver = texelFetch(TerrainReceiverIds, gl_VertexID + 1).r;
     #endif

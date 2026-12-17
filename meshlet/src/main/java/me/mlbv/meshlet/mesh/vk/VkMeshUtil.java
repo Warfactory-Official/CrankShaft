@@ -65,19 +65,4 @@ final class VkMeshUtil {
                     VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, b, null, null);
         }
     }
-
-    static void emitBarrier(VkCommandBuffer cmd) {
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            VkMemoryBarrier.Buffer b = VkMemoryBarrier.calloc(1, stack)
-                                                      .sType$Default()
-                                                      .srcAccessMask(VK10.VK_ACCESS_SHADER_WRITE_BIT)
-                                                      .dstAccessMask(
-                                                              VK10.VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK10.VK_ACCESS_SHADER_READ_BIT);
-            VK10.vkCmdPipelineBarrier(cmd, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK10.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
-                            | EXTMeshShader.VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT
-                            | EXTMeshShader.VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT,
-                    0, b, null, null);
-        }
-    }
 }

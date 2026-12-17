@@ -3,7 +3,7 @@ package dev.engine_room.flywheel.backend.engine.instancing;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.backend.opengl.GlBuffer;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import dev.engine_room.flywheel.api.instance.Instance;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.engine.InstancerKey;
@@ -107,7 +107,7 @@ public final class BatchedInstancedInstancer<I extends Instance> extends Instanc
                 storage.history = RenderSystem.getDevice().createBuffer(() -> "flywheel instance history",
                         GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST, bytes);
                 if (storage.historyTexture == 0) {
-                    storage.historyTexture = GlStateManager._genTexture();
+                    storage.historyTexture = GlStateOps._genTexture();
                 }
                 GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, storage.historyTexture);
                 GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_RGBA32UI, ((GlBuffer) storage.history).handle());
@@ -145,7 +145,7 @@ public final class BatchedInstancedInstancer<I extends Instance> extends Instanc
                         GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC,
                         bytes);
                 if (storage.texture == 0) {
-                    storage.texture = GlStateManager._genTexture();
+                    storage.texture = GlStateOps._genTexture();
                 }
                 GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, storage.texture);
                 GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_RGBA32UI, ((GlBuffer) storage.buffer).handle());
@@ -188,7 +188,7 @@ public final class BatchedInstancedInstancer<I extends Instance> extends Instanc
             if (storage.moved == null) {
                 storage.moved = RenderSystem.getDevice().createBuffer(() -> "flywheel moved instances",
                         GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST, batchBytes);
-                storage.movedTexture = GlStateManager._genTexture();
+                storage.movedTexture = GlStateOps._genTexture();
                 GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, storage.movedTexture);
                 GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_R32UI, ((GlBuffer) storage.moved).handle());
             }
@@ -212,7 +212,7 @@ public final class BatchedInstancedInstancer<I extends Instance> extends Instanc
                 batch.buffer.close();
             }
             if (batch.texture != 0) {
-                GlStateManager._deleteTexture(batch.texture);
+                GlStateOps._deleteTexture(batch.texture);
             }
         }
         super.delete();
@@ -241,7 +241,7 @@ public final class BatchedInstancedInstancer<I extends Instance> extends Instanc
                 history = null;
             }
             if (historyTexture != 0) {
-                GlStateManager._deleteTexture(historyTexture);
+                GlStateOps._deleteTexture(historyTexture);
                 historyTexture = 0;
             }
             if (moved != null) {
@@ -249,7 +249,7 @@ public final class BatchedInstancedInstancer<I extends Instance> extends Instanc
                 moved = null;
             }
             if (movedTexture != 0) {
-                GlStateManager._deleteTexture(movedTexture);
+                GlStateOps._deleteTexture(movedTexture);
                 movedTexture = 0;
             }
             anyMoved = false;

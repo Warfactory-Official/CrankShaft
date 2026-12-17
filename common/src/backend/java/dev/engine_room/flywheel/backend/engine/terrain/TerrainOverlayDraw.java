@@ -10,7 +10,7 @@ import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import com.mojang.renderpearl.backend.opengl.GlSampler;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.api.material.TerrainOverlay;
@@ -214,7 +214,7 @@ public final class TerrainOverlayDraw {
             bindGlTexture(program, "TerrainOverlayMetadata" + index, TerrainOverlayPipelines.metadataBinding(index),
                     overlay.metadata(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
         }
-        GlStateManager._activeTexture(GL13.GL_TEXTURE0);
+        GlStateOps._activeTexture(GL13.GL_TEXTURE0);
     }
 
     private static void bindGlBlock(int program, String name, int binding, GpuBufferSlice data) {
@@ -227,7 +227,7 @@ public final class TerrainOverlayDraw {
 
     private static void bindGlTexture(int program, String name, int unit, GpuTextureView view, GpuSampler sampler) {
         GL20.glUniform1i(GL20.glGetUniformLocation(program, name), unit);
-        GlStateManager._activeTexture(GL13.GL_TEXTURE0 + unit);
+        GlStateOps._activeTexture(GL13.GL_TEXTURE0 + unit);
         var texture = (GlTexture) view.texture();
         // Raw engine units lie beyond Mojang's texture cache.
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, texture.glId());

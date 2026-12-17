@@ -28,7 +28,8 @@ import static dev.engine_room.flywheel.backend.vk.VkCmd.bindVertexBuffer;
 abstract class VkOitChain {
     final VkIndirectDrawManager m;
     final OitFramebuffer framebuffer;
-    #if MC >= 26.3
+    #if MC >= 26.4
+    #elif MC >= 26.3
     private final RenderPass.UniformUploader chunkSectionCapture = new RenderPass.UniformUploader() {
         @Override public void setUniform(String _, GpuBufferSlice slice) {
             capturedChunkSection = slice;
@@ -40,7 +41,9 @@ abstract class VkOitChain {
     #else
     private final RenderPass.UniformUploader chunkSectionCapture = (_, slice) -> capturedChunkSection = slice;
     #endif
+    #if MC < 26.4
     private GpuBufferSlice capturedChunkSection;
+    #endif
 
     VkOitChain(VkIndirectDrawManager m, OitFramebuffer framebuffer) {
         this.m = m;
@@ -53,6 +56,7 @@ abstract class VkOitChain {
         bindVertexBuffer(cmd, vertexVk);
     }
 
+    #if MC < 26.4
     static long chunkSharedIndexBuffer(ChunkSectionsToRender chunks) {
         #if MC >= 26.3
         int maxIndices = ChunkReplayData.maxIndices(chunks);
@@ -66,6 +70,9 @@ abstract class VkOitChain {
         return VkContext.buffer(autoIndices.getBuffer(maxIndices));
     }
 
+    #endif
+
+    #if MC < 26.4
     void bindChunkDraw(VkCommandBuffer cmd, VkOitRenderer.OitFrame frame, ChunkSectionsToRender chunks, long atlasView,
                        long sharedIndexBuffer, RenderPass.Draw<GpuBufferSlice[]> draw) {
         bindVertexBuffer(cmd, VkContext.buffer(draw.vertexBuffer()));
@@ -136,6 +143,8 @@ abstract class VkOitChain {
             }
         }
     }
+    #endif
+
     #endif
 
     void bindBerDraw(VkCommandBuffer cmd, VkOitRenderer.OitFrame frame, BerFamily family,

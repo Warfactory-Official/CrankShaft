@@ -35,7 +35,9 @@ abstract class GlCommandEncoderMixin {
     }
     #endif
 
-    #if MC >= 26.3
+    #if MC >= 26.4
+    @Redirect(method = "setupDraw", at = @At(value = "INVOKE", target = "Lorg/lwjgl/opengl/GL33C;glTexParameteri(III)V"))
+    #elif MC >= 26.3
     @Redirect(method = "setupDraw", at = @At(value = "INVOKE",
             target = "Lcom/mojang/renderpearl/backend/opengl/GlStateManager;_texParameter(III)V"))
     #else

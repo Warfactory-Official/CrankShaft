@@ -3,7 +3,6 @@ package dev.engine_room.flywheel.backend.compile;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.pipeline.ShaderSource;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.ShaderDefines;
 import net.minecraft.resources.Identifier;
 import org.lwjgl.opengl.GL20C;
@@ -17,20 +16,14 @@ import org.lwjgl.util.shaderc.Shaderc;
 import org.lwjgl.util.shaderc.ShadercIncludeResolve;
 import org.lwjgl.util.shaderc.ShadercIncludeResultRelease;
 
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.function.Function;
 
 /**
  * Resolves vanilla includes with the stage's defines in effect. Include memory belongs to this compilation;
  * neither shader assembly nor draw submission owns native include pointers. Works on GL and Vulkan hosts.
  */
 public final class NativeShaderPreprocessor {
-    // Resolve the loader call site on the Java caller before entering any native include callback.
-    private static final Function<String, ShaderSource.CachedIncludeSource> INCLUDE_LOADER =
-            NativeShaderPreprocessor::loadInclude;
     private static final Identifier OIT_COMMON = Identifier.fromNamespaceAndPath("minecraft", "oit_common.glsl");
 
     private NativeShaderPreprocessor() {
@@ -59,14 +52,19 @@ public final class NativeShaderPreprocessor {
     }
 
     public static String preprocessKind(String source, String label, int kind, Map<String, String> defines) {
-        Map<String, ShaderSource.CachedIncludeSource> includes = new HashMap<>();
+        // Every include the source may reach, read before shaderc's callbacks look them up.
+        Map<Identifier, ShaderSource.CachedIncludeSource> includes = new HashMap<>();
+        if (source.contains("#include")) NativeIncludes.sources().forEach((id, text) -> includes.put(id,
+                ShaderSource.CachedIncludeSource.create(id, id.equals(OIT_COMMON) ? glOitCommon(text) : text)));
+        var missing = ShaderSource.CachedIncludeSource.createError("not found");
         long compiler = Shaderc.shaderc_compiler_initialize();
         long options = Shaderc.shaderc_compile_options_initialize();
         long result = 0;
         ShadercIncludeResolve resolver =
                 ShadercIncludeResolve.create((_, requested, _, _, _) -> {
-                    String name = MemoryUtil.memUTF8(requested);
-                    return includes.computeIfAbsent(name, INCLUDE_LOADER).includeResultPtr();
+                    var id = Identifier.tryParse(MemoryUtil.memUTF8(requested));
+                    var include = id == null ? null : includes.get(id);
+                    return (include == null ? missing : include).includeResultPtr();
                 });
         ShadercIncludeResultRelease release = ShadercIncludeResultRelease.create((_, _) -> {
         });
@@ -106,23 +104,13 @@ public final class NativeShaderPreprocessor {
             resolver.close();
             release.close();
             includes.values().forEach(ShaderSource.CachedIncludeSource::close);
+            missing.close();
         }
     }
 
-    private static ShaderSource.CachedIncludeSource loadInclude(String name) {
-        try {
-            Identifier id = Identifier.parse(name);
-            try (var stream = Minecraft.getInstance().getResourceManager()
-                                       .getResource(id.withPrefix("shaders/include/")).orElseThrow().open()) {
-                var source = new String(stream.readAllBytes(), StandardCharsets.UTF_8);
-                // Keep vanilla's scalar clamp unambiguous in direct GL compilation.
-                if (id.equals(OIT_COMMON)) source = source.replace("clamp(-log(max(transmittance, 0.0001)), 0, 4.0)",
-                        "clamp(-log(max(transmittance, 0.0001)), 0.0, 4.0)");
-                return ShaderSource.CachedIncludeSource.create(id, source);
-            }
-        } catch (IOException | RuntimeException failure) {
-            return ShaderSource.CachedIncludeSource.createError(new StringBuilder("Could not read include ")
-                    .append(name).append(": ").append(failure.getMessage()).toString());
-        }
+    // Keep vanilla's scalar clamp unambiguous in direct GL compilation.
+    private static String glOitCommon(String source) {
+        return source.replace("clamp(-log(max(transmittance, 0.0001)), 0, 4.0)",
+                "clamp(-log(max(transmittance, 0.0001)), 0.0, 4.0)");
     }
 }

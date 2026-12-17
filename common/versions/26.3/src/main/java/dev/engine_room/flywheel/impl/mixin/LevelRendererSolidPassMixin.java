@@ -49,14 +49,12 @@ abstract class LevelRendererSolidPassMixin {
         }
         flywheel$solidPass = pass;
         try {
-            DistantHorizonsCompat.solidTerrainPhase(true);
             original.call(renderer, chunks, frame, pass);
             if (manager != null) {
                 flywheel$solidPass = LevelRenderPassScope.afterSolid(flywheel$solidPass, manager,
                         RenderContextImpl.captureCurrent(renderer, minecraft.level, RenderSystem.getModelViewStack()));
             }
         } finally {
-            DistantHorizonsCompat.solidTerrainPhase(false);
             callerPass.set(flywheel$solidPass);
             flywheel$solidPass = null;
         }

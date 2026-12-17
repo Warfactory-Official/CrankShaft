@@ -26,11 +26,13 @@ public interface GlMeshTerrainPrograms {
      */
     TerrainTranslucentMeshDrawStrategy translucentStrategy();
 
+    #if MC < 26.3
     /**
-     * A new shader-pack guest draw strategy over these programs, Iris present; its owner deletes it before releasing
-     * the program set. Render thread.
+     * A new shader-pack guest draw strategy over these programs, Iris 1.11 present; its owner deletes it before
+     * releasing the program set. Render thread.
      */
     TerrainMeshDrawStrategy guestStrategy();
+    #endif
 
     /**
      * With the program set. Render thread.

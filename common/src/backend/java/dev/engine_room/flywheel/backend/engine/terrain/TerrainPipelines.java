@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine.terrain;
 
 import com.mojang.renderpearl.api.GpuFormat;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.BlendFactor;
 import com.mojang.renderpearl.api.pipeline.BlendFunction;
@@ -132,7 +133,7 @@ public final class TerrainPipelines {
         if (oit) {
             boolean capture = kind.oitPass() == 3;
             builder.withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, capture, 0.0f, 0.0f))
-                   .withColorTargetState(new ColorTargetState(
+                   .withColorTargetState(PipelineOps.colorTarget(
                            capture ? Optional.empty() : Optional.of(kind.oitPass() == 0 ? MAX_BLEND : ADD_BLEND),
                            GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_ALL));
         } else if (kind.shadow()) {
@@ -146,7 +147,7 @@ public final class TerrainPipelines {
         }
         #if MC >= 26.3
         // 26.3: Renderpearl requires an explicit state for the single color attachment.
-        if (!oit) builder.withColorTargetState(new ColorTargetState(Optional.empty(), GpuFormat.RGBA8_UNORM,
+        if (!oit) builder.withColorTargetState(PipelineOps.colorTarget(Optional.empty(), GpuFormat.RGBA8_UNORM,
                 ColorTargetState.WRITE_ALL));
         #endif
         var pipeline = builder.build();

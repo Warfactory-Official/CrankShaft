@@ -11,7 +11,7 @@ import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import com.mojang.renderpearl.backend.opengl.GlSampler;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.api.backend.Engine;
 import dev.engine_room.flywheel.api.instance.InstanceType;
@@ -87,47 +87,47 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
     private static void applyMaterialState(Material material) {
         Transparency transparency = material.transparency();
         switch (transparency) {
-            case OPAQUE -> GlStateManager._disableBlend(0);
+            case OPAQUE -> GlStateOps._disableBlend(0);
             case ADDITIVE -> {
-                GlStateManager._enableBlend(0);
-                GlStateManager._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
+                GlStateOps._enableBlend(0);
+                GlStateOps._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
             }
             case LIGHTNING, ORDER_INDEPENDENT_ADDITIVE -> {
-                GlStateManager._enableBlend(0);
-                GlStateManager._blendFuncSeparate(GL11C.GL_SRC_ALPHA, GL11C.GL_ONE, GL11C.GL_SRC_ALPHA, GL11C.GL_ONE);
+                GlStateOps._enableBlend(0);
+                GlStateOps._blendFuncSeparate(GL11C.GL_SRC_ALPHA, GL11C.GL_ONE, GL11C.GL_SRC_ALPHA, GL11C.GL_ONE);
             }
             case GLINT -> {
-                GlStateManager._enableBlend(0);
-                GlStateManager._blendFuncSeparate(GL11C.GL_SRC_COLOR, GL11C.GL_ONE, GL11C.GL_ZERO, GL11C.GL_ONE);
+                GlStateOps._enableBlend(0);
+                GlStateOps._blendFuncSeparate(GL11C.GL_SRC_COLOR, GL11C.GL_ONE, GL11C.GL_ZERO, GL11C.GL_ONE);
             }
             case CRUMBLING, TRANSLUCENT, ORDER_INDEPENDENT -> {
-                GlStateManager._enableBlend(0);
-                GlStateManager._blendFuncSeparate(GL11C.GL_SRC_ALPHA, GL11C.GL_ONE_MINUS_SRC_ALPHA,
+                GlStateOps._enableBlend(0);
+                GlStateOps._blendFuncSeparate(GL11C.GL_SRC_ALPHA, GL11C.GL_ONE_MINUS_SRC_ALPHA,
                         GL11C.GL_ONE, GL11C.GL_ONE_MINUS_SRC_ALPHA);
             }
             case TRANSLUCENT_ALPHA_REPLACE -> {
-                GlStateManager._enableBlend(0);
-                GlStateManager._blendFuncSeparate(GL11C.GL_SRC_ALPHA, GL11C.GL_ONE_MINUS_SRC_ALPHA,
+                GlStateOps._enableBlend(0);
+                GlStateOps._blendFuncSeparate(GL11C.GL_SRC_ALPHA, GL11C.GL_ONE_MINUS_SRC_ALPHA,
                         GL11C.GL_ONE, GL11C.GL_ZERO);
             }
         }
         DepthTest depthTest = material.depthTest();
-        GlStateManager._depthFunc(depthFunc(depthTest));
-        GlStateManager._depthMask(material.writeMask()
+        GlStateOps._depthFunc(depthFunc(depthTest));
+        GlStateOps._depthMask(material.writeMask()
                                           .depth());
-        GlStateManager._colorMask(material.writeMask()
+        GlStateOps._colorMask(material.writeMask()
                                           .color() ? ColorTargetState.WRITE_ALL : ColorTargetState.WRITE_NONE);
         if (material.backfaceCulling()) {
-            GlStateManager._enableCull();
+            GlStateOps._enableCull();
         } else {
-            GlStateManager._disableCull();
+            GlStateOps._disableCull();
         }
         if (material.polygonOffset()) {
-            GlStateManager._polygonOffset(MaterialRenderState.polygonOffsetSlope(transparency, depthTest),
+            GlStateOps._polygonOffset(MaterialRenderState.polygonOffsetSlope(transparency, depthTest),
                     MaterialRenderState.POLYGON_OFFSET_UNITS);
-            GlStateManager._enablePolygonOffset();
+            GlStateOps._enablePolygonOffset();
         } else {
-            GlStateManager._disablePolygonOffset();
+            GlStateOps._disablePolygonOffset();
         }
     }
 
@@ -211,6 +211,12 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
 
     private static void oitSetup(int program) {
         bindCommonProgramState(program);
+        #if MC >= 26.4
+        // 26.4: vanilla's depth-bin inputs, bound as plain textures like Mojang's GL input attachments.
+        setSampler(program, DepthBinOit.DEPTH_BOUNDS_SAMPLER, UNIT_OIT_DEPTH_RANGE);
+        setSampler(program, DepthBinOit.BINS0, UNIT_OIT_COEFF0);
+        setSampler(program, DepthBinOit.BINS1, UNIT_OIT_COEFF0 + 1);
+        #else
         setSampler(program, "_flw_depthRange", UNIT_OIT_DEPTH_RANGE);
         setSampler(program, "_flw_blueNoise", UNIT_OIT_BLUE_NOISE);
         if (!OitConfig.coefficientArray()) {
@@ -219,6 +225,7 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
             setSampler(program, "_flw_coefficients2", UNIT_OIT_COEFF0 + 2);
             setSampler(program, "_flw_coefficients3", UNIT_OIT_COEFF0 + 3);
         }
+        #endif
         GlStateTracker.useProgram(0);
     }
 
@@ -326,21 +333,21 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
     }
 
     private static void setupOpaqueState() {
-        GlStateManager._disableBlend(0);
-        GlStateManager._enableDepthTest();
-        GlStateManager._depthFunc(GL11C.GL_GEQUAL);
-        GlStateManager._depthMask(true);
-        GlStateManager._colorMask(ColorTargetState.WRITE_ALL);
-        GlStateManager._enableCull();
-        GlStateManager._disablePolygonOffset();
+        GlStateOps._disableBlend(0);
+        GlStateOps._enableDepthTest();
+        GlStateOps._depthFunc(GL11C.GL_GEQUAL);
+        GlStateOps._depthMask(true);
+        GlStateOps._colorMask(ColorTargetState.WRITE_ALL);
+        GlStateOps._enableCull();
+        GlStateOps._disablePolygonOffset();
     }
 
     private static void bindTextureCoherent(int unit, @Nullable GpuTextureView view) {
         if (view == null || !(view.texture() instanceof GlTexture glTexture)) {
             return;
         }
-        GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + unit);
-        GlStateManager._bindTexture(glTexture.glId());
+        GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + unit);
+        GlStateOps._bindTexture(glTexture.glId());
         GlTextureLevelState.applyMipLevels(glTexture, view.baseMipLevel(), view.baseMipLevel() + view.mipLevels() - 1);
     }
 
@@ -367,17 +374,17 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
     }
 
     private static void applyOitMaterialState(Material material) {
-        GlStateManager._depthFunc(depthFunc(material.depthTest()));
+        GlStateOps._depthFunc(depthFunc(material.depthTest()));
         if (material.backfaceCulling()) {
-            GlStateManager._enableCull();
+            GlStateOps._enableCull();
         } else {
-            GlStateManager._disableCull();
+            GlStateOps._disableCull();
         }
         if (material.polygonOffset()) {
-            GlStateManager._polygonOffset(1.0f, 10.0f);
-            GlStateManager._enablePolygonOffset();
+            GlStateOps._polygonOffset(1.0f, 10.0f);
+            GlStateOps._enablePolygonOffset();
         } else {
-            GlStateManager._disablePolygonOffset();
+            GlStateOps._disablePolygonOffset();
         }
     }
 
@@ -499,7 +506,7 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
                 drawCovered(run, versions.generation(), baseDrawLoc);
             }
             setupOpaqueState();
-            GlStateManager._activeTexture(GL13C.GL_TEXTURE0);
+            GlStateOps._activeTexture(GL13C.GL_TEXTURE0);
             GlStateTracker.useProgram(0);
         }
     }
@@ -530,22 +537,26 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
         GpuBufferSlice dynamicTransforms = RenderSystem.getDynamicUniforms()
                                                        .writeTransform(new Matrix4f(renderModelView));
 
-        GlStateManager._enableDepthTest();
-        GlStateManager._depthMask(false);
+        GlStateOps._enableDepthTest();
+        GlStateOps._depthMask(false);
         // 26.3: GL_BLEND per draw buffer (glEnablei); 26.2 toggles it globally.
-        for (int i = 0; i < (mode == OitMode.GENERATE_COEFFICIENTS ? 4 : 1); i++) {
-            GlStateManager._enableBlend(i);
+        int outputs = mode != OitMode.GENERATE_COEFFICIENTS ? 1 : #if MC >= 26.4 OitFramebuffer.BINS #else 4 #endif;
+        for (int i = 0; i < outputs; i++) {
+            GlStateOps._enableBlend(i);
         }
-        GlStateManager._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
+        GlStateOps._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
         int equation = depthRange ? GL14C.GL_MAX : GL14C.GL_FUNC_ADD;
-        GlStateManager._blendEquationSeparate(equation, equation);
+        GlStateOps._blendEquationSeparate(equation, equation);
 
+        // 26.4: the stage's subpass framebuffer already draws to every attachment of the stage.
+        #if MC < 26.4
         if (mode == OitMode.GENERATE_COEFFICIENTS) {
             GL20C.glDrawBuffers(
                     new int[]{GL30C.GL_COLOR_ATTACHMENT0, GL30C.GL_COLOR_ATTACHMENT1, GL30C.GL_COLOR_ATTACHMENT2, GL30C.GL_COLOR_ATTACHMENT3});
         } else {
             GL20C.glDrawBuffers(GL30C.GL_COLOR_ATTACHMENT0);
         }
+        #endif
 
         bindSharedFrameUbos(projSlice, lightSlice, fogSlice, dynamicTransforms,
                 renderPassUniforms.renderOriginSlice(), vertexId, indexId);
@@ -557,10 +568,21 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
             bindTextureCoherent(UNIT_LIGHTMAP, mc.gameRenderer.lightmap());
             bindTextureCoherent(UNIT_OVERLAY, mc.gameRenderer.overlayTexture()
                                                              .getTextureView());
-            bindTextureCoherent(UNIT_OIT_DEPTH_RANGE, oitChain.framebuffer().depthBoundsView());
-            bindTextureCoherent(UNIT_OIT_BLUE_NOISE, NoiseTextures.BLUE_NOISE.getTextureView());
             GL33C.glBindSampler(UNIT_LIGHTMAP, lightmapSampler);
             GL33C.glBindSampler(UNIT_OVERLAY, 0);
+            #if MC >= 26.4
+            DepthBinOit.Inputs inputs = DepthBinOit.inputs();
+            bindTextureCoherent(UNIT_OIT_DEPTH_RANGE, inputs.depthBounds());
+            GL33C.glBindSampler(UNIT_OIT_DEPTH_RANGE, 0);
+            if (mode == OitMode.EVALUATE) {
+                bindTextureCoherent(UNIT_OIT_COEFF0, inputs.bins0());
+                bindTextureCoherent(UNIT_OIT_COEFF0 + 1, inputs.bins1());
+                GL33C.glBindSampler(UNIT_OIT_COEFF0, 0);
+                GL33C.glBindSampler(UNIT_OIT_COEFF0 + 1, 0);
+            }
+            #else
+            bindTextureCoherent(UNIT_OIT_DEPTH_RANGE, oitChain.framebuffer().depthBoundsView());
+            bindTextureCoherent(UNIT_OIT_BLUE_NOISE, NoiseTextures.BLUE_NOISE.getTextureView());
             GL33C.glBindSampler(UNIT_OIT_DEPTH_RANGE, 0);
             GL33C.glBindSampler(UNIT_OIT_BLUE_NOISE, 0);
             if (mode == OitMode.EVALUATE) {
@@ -573,6 +595,7 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
                     }
                 }
             }
+            #endif
         }
 
         buffers.bindForDraw();
@@ -609,10 +632,10 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
             drawCovered(run, versions.generation(), baseDrawLoc);
         }
 
-        GlStateManager._activeTexture(GL13C.GL_TEXTURE0);
+        GlStateOps._activeTexture(GL13C.GL_TEXTURE0);
         GlStateTracker.useProgram(0);
-        GlStateManager._blendEquationSeparate(GL14C.GL_FUNC_ADD, GL14C.GL_FUNC_ADD);
-        GlStateManager._disablePolygonOffset();
+        GlStateOps._blendEquationSeparate(GL14C.GL_FUNC_ADD, GL14C.GL_FUNC_ADD);
+        GlStateOps._disablePolygonOffset();
     }
 
     @Override
@@ -658,12 +681,12 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
         try (RenderPass _ = encoder.createRenderPass(() -> "flywheel:meshvisual/crumbling",
                 colorView, Optional.empty(), depthView, OptionalDouble.empty())) {
             // Positive offset under reversed-Z: toward the camera, wins the z-fight with the coplanar block.
-            GlStateManager._enableBlend(0);
-            GlStateManager._blendFuncSeparate(GL11C.GL_DST_COLOR, GL11C.GL_SRC_COLOR, GL11C.GL_ONE, GL11C.GL_ZERO);
-            GlStateManager._enableDepthTest();
-            GlStateManager._depthMask(false);
-            GlStateManager._polygonOffset(1.0f, 10.0f);
-            GlStateManager._enablePolygonOffset();
+            GlStateOps._enableBlend(0);
+            GlStateOps._blendFuncSeparate(GL11C.GL_DST_COLOR, GL11C.GL_SRC_COLOR, GL11C.GL_ONE, GL11C.GL_ZERO);
+            GlStateOps._enableDepthTest();
+            GlStateOps._depthMask(false);
+            GlStateOps._polygonOffset(1.0f, 10.0f);
+            GlStateOps._enablePolygonOffset();
 
             bindTextureCoherent(UNIT_LIGHTMAP, lightmapView);
             bindTextureCoherent(UNIT_OVERLAY, overlayView);
@@ -709,11 +732,11 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
                                 continue;
                             }
                             CommonCrumbling.applyCrumblingProperties(crumblingMat, draw.material());
-                            GlStateManager._depthFunc(depthFunc(crumblingMat.depthTest()));
+                            GlStateOps._depthFunc(depthFunc(crumblingMat.depthTest()));
                             if (crumblingMat.backfaceCulling()) {
-                                GlStateManager._enableCull();
+                                GlStateOps._enableCull();
                             } else {
-                                GlStateManager._disableCull();
+                                GlStateOps._disableCull();
                             }
                             GpuTextureView atlasView = tm.getTexture(draw.material()
                                                                          .texture())
@@ -726,11 +749,11 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
                 }
             }
 
-            GlStateManager._activeTexture(GL13C.GL_TEXTURE0);
+            GlStateOps._activeTexture(GL13C.GL_TEXTURE0);
             GlStateTracker.useProgram(0);
-            GlStateManager._disablePolygonOffset();
-            GlStateManager._disableBlend(0);
-            GlStateManager._depthMask(true);
+            GlStateOps._disablePolygonOffset();
+            GlStateOps._disableBlend(0);
+            GlStateOps._depthMask(true);
         }
         GlCompat.popDebugGroup();
     }

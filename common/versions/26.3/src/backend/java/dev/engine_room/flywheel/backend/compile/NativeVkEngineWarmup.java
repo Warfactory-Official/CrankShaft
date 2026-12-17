@@ -59,9 +59,8 @@ public final class NativeVkEngineWarmup {
                     case COEFFICIENT_MAIN, EVALUATE_MAIN -> {
                         if (insert == null) instances(compatibility, phase.mode(), null, false, true);
                     }
-                    case EMISSION_MAIN -> instances(compatibility, OitMode.EVALUATE, null, true, false);
+                    case EMISSION_MAIN -> instances(compatibility, OitMode.EVALUATE, insert, true, false);
                     case INSERT_MAIN -> instances(compatibility, OitMode.EVALUATE, insert, false, false);
-                    case INSERT_EMISSION -> instances(compatibility, OitMode.EVALUATE, insert, true, false);
                     case DEPTH_TERRAIN -> terrain(compatibility, OitMode.DEPTH_RANGE, null);
                     case COEFFICIENT_TERRAIN, EVALUATE_TERRAIN -> {
                         if (insert == null) terrain(compatibility, phase.mode(), null);

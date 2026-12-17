@@ -36,6 +36,7 @@
     "sodium": "${sodium_fabric_range}"
   },
   "breaks": {
+    "distanthorizons": "<3.4.0",
     "entityculling": "<1.12.0",
     "sodium": [
       "<${sodium_minimum}",

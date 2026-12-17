@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 #if MC >= 26.3
 #else
 import com.mojang.blaze3d.shaders.ShaderType;
@@ -28,6 +29,9 @@ import dev.engine_room.flywheel.backend.compile.*;
 import dev.engine_room.flywheel.backend.compile.RenderPipelineCompiler;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.BerFamily;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+#endif
 import dev.engine_room.flywheel.backend.engine.OitTransparency;
 import dev.engine_room.flywheel.backend.engine.instancing.InstancingDrawSelector;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
@@ -203,7 +207,7 @@ public final class OitPipelines {
             (_, pipeline) -> RenderPipelineCompiler.request(pipeline, SHADER_SOURCE, null));
     private static final BlendFunction PREMULT_BLEND = new BlendFunction(BlendFactor.ONE,
             BlendFactor.ONE_MINUS_SRC_ALPHA, BlendFactor.ONE, BlendFactor.ONE_MINUS_SRC_ALPHA);
-    static final ColorTargetState MLAB_NO_COLOR = new ColorTargetState(Optional.empty(), GpuFormat.RGBA8_UNORM,
+    static final ColorTargetState MLAB_NO_COLOR = PipelineOps.colorTarget(Optional.empty(), GpuFormat.RGBA8_UNORM,
             ColorTargetState.WRITE_NONE);
     #if MC < 26.3
     static final List<String> MLAB_LAYER_SAMPLERS = List.of("_flw_layerColor", "_flw_layerDepth", "_flw_layerColor1",
@@ -233,12 +237,14 @@ public final class OitPipelines {
         }
     }
 
+    #if MC < 26.4
     private static RenderPipeline compositePipeline;
     private static RenderPipeline compositeEmissionPipeline;
-    private static RenderPipeline mlabNearestDepthPipeline;
     private static RenderPipeline emissionPipeline;
     private static RenderPipeline depthPipeline;
     private static RenderPipeline boundsMergePipeline;
+    #endif
+    private static RenderPipeline mlabNearestDepthPipeline;
 
     private OitPipelines() {
     }
@@ -376,6 +382,7 @@ public final class OitPipelines {
                 + (debug == DebugMode.OFF ? "" : "__debug_" + debug.getSerializedName()));
     }
 
+    #if MC < 26.4
     /**
      * {@code emission}: frames with {@code ORDER_INDEPENDENT_ADDITIVE} producers; adds {@code _flw_emission} inside the
      * composite write.
@@ -405,6 +412,10 @@ public final class OitPipelines {
         return emissionPipeline;
     }
 
+    #endif
+
+    // 26.4: vanilla's translucent chunks pull their vertices; they replay through vanilla's own OIT pipelines.
+    #if MC < 26.4
     public static RenderPipeline chunkProducer(OitMode mode) {
         return chunk(ChunkVertex.VANILLA, new Wavelet(mode));
     }
@@ -413,6 +424,7 @@ public final class OitPipelines {
     public static RenderPipeline chunkProducer(OitMode mode, boolean multidraw) {
         return chunk(multidraw ? ChunkVertex.VANILLA_MULTIDRAW : ChunkVertex.VANILLA, new Wavelet(mode));
     }
+    #endif
     #endif
 
     public static RenderPipeline chunkSodiumProducer(OitMode mode) {
@@ -423,6 +435,7 @@ public final class OitPipelines {
         return chunk(fading ? ChunkVertex.SODIUM_FADING : ChunkVertex.SODIUM_SETTLED, new Wavelet(mode));
     }
 
+    #if MC < 26.4
     public static RenderPipeline chunkMlab(OitInsertMode mode) {
         return chunk(ChunkVertex.VANILLA, new Insert(mode));
     }
@@ -431,6 +444,7 @@ public final class OitPipelines {
     public static RenderPipeline chunkMlab(OitInsertMode mode, boolean multidraw) {
         return chunk(multidraw ? ChunkVertex.VANILLA_MULTIDRAW : ChunkVertex.VANILLA, new Insert(mode));
     }
+    #endif
     #endif
 
     public static RenderPipeline chunkSodiumMlab(OitInsertMode mode, boolean fading) {
@@ -444,6 +458,7 @@ public final class OitPipelines {
         return chunk(ChunkVertex.SODIUM, new Insert(mode));
     }
 
+    #if MC < 26.4
     /**
      * Warm-up: vanilla's translucent chunk producers of {@code mode}, with their terrain overlay variants.
      */
@@ -453,6 +468,7 @@ public final class OitPipelines {
         warmChunk(ChunkVertex.VANILLA_MULTIDRAW, new Wavelet(mode));
         #endif
     }
+    #endif
 
     /**
      * Warm-up on a GL host: the Sodium-arena producers of {@code mode} (per section and, with GPU terrain, multi-draw
@@ -462,6 +478,7 @@ public final class OitPipelines {
         warmSodiumChunks(new Wavelet(mode));
     }
 
+    #if MC < 26.4
     /**
      * {@link #warmChunkProducers}'s insert twin.
      */
@@ -471,6 +488,8 @@ public final class OitPipelines {
         warmChunk(ChunkVertex.VANILLA_MULTIDRAW, new Insert(mode));
         #endif
     }
+
+    #endif
 
     /**
      * {@link #warmSodiumChunkProducers}'s insert twin.
@@ -599,6 +618,7 @@ public final class OitPipelines {
         #endif
     }
 
+    #if MC < 26.4
     private static BindGroupLayout.Builder withCoefficientSamplers(BindGroupLayout.Builder b) {
         if (OitConfig.coefficientArray()) {
             return b;
@@ -608,17 +628,28 @@ public final class OitPipelines {
                 .withImageSampler("_flw_coefficients2")
                 .withImageSampler("_flw_coefficients3");
     }
+    #endif
 
     static BindGroupLayout.Builder withOitReadSamplers(BindGroupLayout.Builder b, OitMode mode) {
         if (mode == OitMode.DEPTH_RANGE) {
             return b;
         }
+        #if MC >= 26.4
+        // Vanilla's depth-bin inputs, held by its OIT pass.
+        b.withUniform(DepthBinOit.DEPTH_BOUNDS_SAMPLER, UniformType.INPUT_ATTACHMENT);
+        if (mode == OitMode.EVALUATE) {
+            b.withUniform(DepthBinOit.BINS0, UniformType.INPUT_ATTACHMENT)
+             .withUniform(DepthBinOit.BINS1, UniformType.INPUT_ATTACHMENT);
+        }
+        return b;
+        #else
         b = b.withImageSampler("_flw_depthRange")
              .withImageSampler("_flw_blueNoise");
         if (mode == OitMode.EVALUATE) {
             b = withCoefficientSamplers(b);
         }
         return b;
+        #endif
     }
 
     private static BindGroupLayout chunkOitSamplers(OitMode mode) {
@@ -661,15 +692,15 @@ public final class OitPipelines {
                                                               GpuFormat boundsFormat, String producerName) {
         switch (mode) {
             case DEPTH_RANGE -> builder.withColorTargetState(0,
-                    new ColorTargetState(Optional.of(MAX_BLEND), boundsFormat, ColorTargetState.WRITE_ALL));
+                    PipelineOps.colorTarget(Optional.of(MAX_BLEND), boundsFormat, ColorTargetState.WRITE_ALL));
             case GENERATE_COEFFICIENTS -> {
-                for (int i = 0; i < 4; i++) {
-                    builder.withColorTargetState(i, new ColorTargetState(Optional.of(BlendFunction.ADDITIVE),
+                for (int i = 0; i < #if MC >= 26.4 OitFramebuffer.BINS #else 4 #endif; i++) {
+                    builder.withColorTargetState(i, PipelineOps.colorTarget(Optional.of(BlendFunction.ADDITIVE),
                             OitFramebuffer.COEFFICIENTS_FORMAT, ColorTargetState.WRITE_ALL));
                 }
             }
             case EVALUATE -> builder.withColorTargetState(0,
-                    new ColorTargetState(Optional.of(BlendFunction.ADDITIVE), OitFramebuffer.ACCUMULATE_FORMAT,
+                    PipelineOps.colorTarget(Optional.of(BlendFunction.ADDITIVE), OitFramebuffer.ACCUMULATE_FORMAT,
                             ColorTargetState.WRITE_ALL));
             default ->
                     throw new IllegalArgumentException(producerName + " producer requires a non-OFF mode, got " + mode);
@@ -762,6 +793,7 @@ public final class OitPipelines {
         return b.build();
     }
 
+    #if MC < 26.4
     private static RenderPipeline buildComposite(boolean emission) {
         BindGroupLayout.Builder samplers = BindGroupLayout.builder()
                                                           .withImageSampler("_flw_accumulate")
@@ -779,7 +811,7 @@ public final class OitPipelines {
                              .withCull(false)
                              .withBindGroupLayout(withCoefficientSamplers(samplers).build())
                              .withColorTargetState(0,
-                                     new ColorTargetState(Optional.of(emission ? PREMULT_BLEND : COMPOSITE_BLEND),
+                                     PipelineOps.colorTarget(Optional.of(emission ? PREMULT_BLEND : COMPOSITE_BLEND),
                                              GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_ALL))
                              .build();
     }
@@ -797,10 +829,12 @@ public final class OitPipelines {
                                                                  .withImageSampler("_flw_emission")
                                                                  .build())
                              .withColorTargetState(0,
-                                     new ColorTargetState(Optional.of(BlendFunction.ADDITIVE), GpuFormat.RGBA8_UNORM,
+                                     PipelineOps.colorTarget(Optional.of(BlendFunction.ADDITIVE), GpuFormat.RGBA8_UNORM,
                                              ColorTargetState.WRITE_ALL))
                              .build();
     }
+
+    #endif
 
     private static Identifier uberMlabFragmentId(OitInsertMode mode, LightShader light, MaterialShaders m,
                                                  LightSmoothness s, DebugMode debug, boolean emission,
@@ -872,7 +906,7 @@ public final class OitPipelines {
                                                        .withCull(state.cull())
                                                        .withBindGroupLayout(uberMlabBindGroup(key.emission()))
                                                        .withColorTargetState(0, key.emission()
-                                                               ? new ColorTargetState(
+                                                               ? PipelineOps.colorTarget(
                                                                Optional.of(BlendFunction.ADDITIVE),
                                                                OitFramebuffer.ACCUMULATE_FORMAT,
                                                                ColorTargetState.WRITE_ALL)
@@ -947,7 +981,7 @@ public final class OitPipelines {
                                                        .withCull(state.cull())
                                                        .withBindGroupLayout(bindings.build())
                                                        .withColorTargetState(0, fragment.emission()
-                                                               ? new ColorTargetState(
+                                                               ? PipelineOps.colorTarget(
                                                                Optional.of(BlendFunction.ADDITIVE),
                                                                OitFramebuffer.ACCUMULATE_FORMAT,
                                                                ColorTargetState.WRITE_ALL)
@@ -979,6 +1013,7 @@ public final class OitPipelines {
         return pipeline;
     }
 
+    #if MC < 26.4
     public static RenderPipeline boundsMerge() {
         if (boundsMergePipeline == null) {
             boundsMergePipeline = RenderPipeline.builder(RenderPipelines.MATRICES_FOG_LIGHT_DIR_SNIPPET)
@@ -993,7 +1028,7 @@ public final class OitPipelines {
                                                                                     .withImageSampler(
                                                                                             "_flw_instanceBounds")
                                                                                     .build())
-                                                .withColorTargetState(0, new ColorTargetState(Optional.of(MAX_BLEND),
+                                                .withColorTargetState(0, PipelineOps.colorTarget(Optional.of(MAX_BLEND),
                                                         OitFramebuffer.depthBoundsFormat(), ColorTargetState.WRITE_ALL))
                                                 .build();
         }
@@ -1014,13 +1049,15 @@ public final class OitPipelines {
                                                                               .withImageSampler("_flw_accumulate")
                                                                               .withImageSampler("_flw_depthRange")
                                                                               .build())
-                                          .withColorTargetState(0, new ColorTargetState(Optional.empty(),
+                                          .withColorTargetState(0, PipelineOps.colorTarget(Optional.empty(),
                                                   GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_NONE))
                                           .build();
         }
         RenderPipelineCompiler.precompile(depthPipeline, SHADER_SOURCE);
         return depthPipeline;
     }
+
+    #endif
 
     public static RenderPipeline mlabNearestDepth() {
         if (mlabNearestDepthPipeline == null) {
@@ -1035,7 +1072,7 @@ public final class OitPipelines {
                                                              BindGroupLayout.builder()
                                                                             .withImageSampler("_flw_mlabNearest")
                                                                             .build())
-                                                     .withColorTargetState(0, new ColorTargetState(Optional.empty(),
+                                                     .withColorTargetState(0, PipelineOps.colorTarget(Optional.empty(),
                                                              GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_NONE))
                                                      .build();
         }
@@ -1066,13 +1103,13 @@ public final class OitPipelines {
                                                        .withCull(false)
                                                        .withBindGroupLayout(samplers.build())
                                                        .withColorTargetState(0,
-                                                               new ColorTargetState(Optional.of(PREMULT_BLEND),
+                                                               PipelineOps.colorTarget(Optional.of(PREMULT_BLEND),
                                                                        GpuFormat.RGBA8_UNORM,
                                                                        ColorTargetState.WRITE_ALL))
                                                        // 26.2: GL_BLEND toggles globally, cached per index; unblended,
                                                        // a stale index-1 cache disables attachment 0's blend.
                                                        .withColorTargetState(1,
-                                                               new ColorTargetState(Optional.of(PREMULT_BLEND),
+                                                               PipelineOps.colorTarget(Optional.of(PREMULT_BLEND),
                                                                        OitFramebuffer.NEAREST_DEPTH_FORMAT,
                                                                        ColorTargetState.WRITE_ALL));
         return builder.build();

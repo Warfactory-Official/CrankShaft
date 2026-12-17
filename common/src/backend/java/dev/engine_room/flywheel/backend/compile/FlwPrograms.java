@@ -5,6 +5,7 @@ import dev.engine_room.flywheel.backend.BackendRecovery;
 import dev.engine_room.flywheel.backend.NoiseTextures;
 import dev.engine_room.flywheel.backend.engine.indirect.MeshVisualDrawManager;
 import dev.engine_room.flywheel.backend.glsl.ShaderSources;
+import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.VkPipelineCaches;
 import dev.engine_room.flywheel.lib.model.Models;
@@ -43,7 +44,7 @@ public final class FlwPrograms {
         if (VkContext.isVulkanHost()) {
             VkPipelineCaches.initialize();
             // Vulkan host: publish the VK program set. GlCompat MUST NOT be referenced -- no GL context on a Vulkan host.
-            VkPrograms.reload(sources);
+            if (VkCaps.DYNAMIC_RENDERING_NEGOTIATED && VkCaps.PUSH_DESCRIPTOR_NEGOTIATED) VkPrograms.reload(sources);
         } else {
             InstancingPrograms.setInstance(null);
             IndirectPrograms.setInstance(null);

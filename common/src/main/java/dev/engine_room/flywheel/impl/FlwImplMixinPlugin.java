@@ -12,34 +12,18 @@ import java.util.List;
 import java.util.Set;
 
 public final class FlwImplMixinPlugin implements IMixinConfigPlugin {
-    private static final boolean NEOFORGE_PRESENT = classPresent("net.neoforged.fml.loading.FMLLoader");
+    private static final boolean NEOFORGE_PRESENT = MixinMods.classPresent("net.neoforged.fml.loading.FMLLoader");
     #if MC < 26.3
     private static final String MIXIN_CHUNK_SECTIONS_TO_RENDER = "dev.engine_room.flywheel.impl.mixin.MixinChunkSectionsToRender";
-    private static final boolean SODIUM_PRESENT = classPresent(
-            "net.caffeinemc.mods.sodium.client.render.SodiumWorldRenderer");
     #endif
+    // Mixins targeting game classes for a mod's sake.
     private static final String MIXIN_BETTER_BLOCK_ENTITIES = "dev.engine_room.flywheel.impl.mixin.visualmanage.BetterBlockEntitiesMixin";
-    private static final boolean BETTER_BLOCK_ENTITIES_PRESENT = classPresent(
-            "betterblockentities.client.render.immediate.blockentity.extentions.BlockEntityExt");
-    private static final String MIXIN_LAMBDYNLIGHTS = "dev.engine_room.flywheel.impl.mixin.LambDynLightsAccessor";
-    private static final boolean LAMBDYNLIGHTS_PRESENT = classPresent("dev.lambdaurora.lambdynlights.LambDynLights");
-    private static final String MIXIN_POLYTONE = "dev.engine_room.flywheel.impl.mixin.Polytone";
-    private static final boolean POLYTONE_PRESENT = classPresent("net.mehvahdjukaar.polytone.Polytone");
     private static final String MIXIN_EMF = "dev.engine_room.flywheel.impl.mixin.Emf";
-    private static final boolean EMF_PRESENT = classPresent("traben.entity_model_features.EMFManager");
-    // Compat with EMF 3.3.12 and earlier: model substitution moved from EMFManager to EMFModelHandler in 3.3.13.
-    private static final boolean EMF_MODEL_HANDLER = classPresent("traben.entity_model_features.models.EMFModelHandler");
-    private static final String MIXIN_VOXY = "dev.engine_room.flywheel.impl.mixin.Voxy";
-    private static final boolean VOXY_PRESENT = classPresent("me.cortex.voxy.client.core.NormalRenderPipeline");
     private static final String MIXIN_DISTANT_HORIZONS = "dev.engine_room.flywheel.impl.mixin.Dh";
-    private static final boolean DISTANT_HORIZONS_PRESENT = classPresent(
-            "com.seibel.distanthorizons.core.api.internal.ClientApi");
-    // src/dh compiled against DH before and after 3.3.5, whose render definitions renamed RenderParams.
-    private static final String MIXIN_DH_334 = "dev.engine_room.flywheel.impl.mixin.dh334.";
-    private static final String MIXIN_DH_335 = "dev.engine_room.flywheel.impl.mixin.dh335.";
-    private static final boolean DH_RENDER_DEFINITIONS = classPresent(
-            "com.seibel.distanthorizons.core.render.RenderParam");
+    // Compat with EMF 3.3.12 and earlier: model substitution moved from EMFManager to EMFModelHandler in 3.3.13.
+    private static final boolean EMF_MODEL_HANDLER = MixinMods.classPresent("traben.entity_model_features.models.EMFModelHandler");
 
+    #if MC < 26.4
     // Compat with Sodium 0.9.2 (26.2) and 0.9.3-beta.1 to beta.4 (26.3): each Legacy mixin replaces its successor
     // before Sodium's signature change (26.2: both in 0.9.4-beta.1; 26.3: camera uniform in beta.2, compilation
     // parameters in beta.5).
@@ -49,12 +33,8 @@ public final class FlwImplMixinPlugin implements IMixinConfigPlugin {
             "(Lnet/caffeinemc/mods/sodium/client/render/chunk/ChunkRenderMatrices;"
                     + "Lnet/caffeinemc/mods/sodium/client/util/FogParameters;"
                     + "Lnet/caffeinemc/mods/sodium/client/render/viewport/CameraTransform;)V");
-    private static final boolean SODIUM_COMPILATION_PARAMETERS = classPresent(
+    private static final boolean SODIUM_COMPILATION_PARAMETERS = MixinMods.classPresent(
             "net.caffeinemc.mods.sodium.client.render.chunk.ShaderChunkRenderer$ShaderCompilationParameters");
-
-    private static boolean classPresent(String name) {
-        return FlwImplMixinPlugin.class.getClassLoader().getResource(name.replace('.', '/') + ".class") != null;
-    }
 
     private static boolean methodPresent(String owner, String name, String descriptor) {
         try (InputStream in = FlwImplMixinPlugin.class.getClassLoader().getResourceAsStream(owner + ".class")) {
@@ -68,18 +48,24 @@ public final class FlwImplMixinPlugin implements IMixinConfigPlugin {
             throw new UncheckedIOException(e);
         }
     }
+    #endif
 
     @Override
-    public boolean shouldApplyMixin(String _, String mixinClassName) {
+    public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        return MixinMods.targetLoaded(targetClassName) && selects(mixinClassName);
+    }
+
+    private static boolean selects(String mixinClassName) {
         if (mixinClassName.equals("dev.engine_room.flywheel.impl.mixin.SectionCompilerReceiverMixin")) {
             return !NEOFORGE_PRESENT;
         }
         #if MC < 26.3
         if (MIXIN_CHUNK_SECTIONS_TO_RENDER.equals(mixinClassName)) {
-            return !SODIUM_PRESENT;
+            return !MixinMods.loaded("sodium");
         }
         #endif
         switch (mixinClassName) {
+            #if MC < 26.4
             case MIXIN_SODIUM + "UniformBufferManagerMixin":
                 return SODIUM_CAMERA_UNIFORM;
             case MIXIN_SODIUM + "LegacyUniformBufferManagerMixin":
@@ -88,37 +74,20 @@ public final class FlwImplMixinPlugin implements IMixinConfigPlugin {
                 return SODIUM_COMPILATION_PARAMETERS;
             case MIXIN_SODIUM + "LegacyShaderChunkRendererWarmupMixin":
                 return !SODIUM_COMPILATION_PARAMETERS;
+            #endif
             case MIXIN_EMF + "ManagerMixin":
-                return EMF_PRESENT && !EMF_MODEL_HANDLER;
+                return !EMF_MODEL_HANDLER;
             case MIXIN_EMF + "ModelHandlerMixin":
                 return EMF_MODEL_HANDLER;
         }
         if (MIXIN_BETTER_BLOCK_ENTITIES.equals(mixinClassName)) {
-            return BETTER_BLOCK_ENTITIES_PRESENT;
-        }
-        if (MIXIN_LAMBDYNLIGHTS.equals(mixinClassName)) {
-            return LAMBDYNLIGHTS_PRESENT;
-        }
-        if (mixinClassName.startsWith(MIXIN_POLYTONE)) {
-            return POLYTONE_PRESENT;
+            return MixinMods.loaded("betterblockentities");
         }
         if (mixinClassName.startsWith(MIXIN_EMF)) {
-            return EMF_PRESENT;
-        }
-        if (mixinClassName.equals("dev.engine_room.flywheel.impl.mixin.DhLevelRendererMixin")) {
-            return DISTANT_HORIZONS_PRESENT && !NEOFORGE_PRESENT;
+            return MixinMods.loaded("entity_model_features");
         }
         if (mixinClassName.startsWith(MIXIN_DISTANT_HORIZONS)) {
-            return DISTANT_HORIZONS_PRESENT;
-        }
-        if (mixinClassName.startsWith(MIXIN_DH_334)) {
-            return DISTANT_HORIZONS_PRESENT && !DH_RENDER_DEFINITIONS;
-        }
-        if (mixinClassName.startsWith(MIXIN_DH_335)) {
-            return DISTANT_HORIZONS_PRESENT && DH_RENDER_DEFINITIONS;
-        }
-        if (mixinClassName.startsWith(MIXIN_VOXY)) {
-            return VOXY_PRESENT;
+            return MixinMods.loaded("distanthorizons");
         }
         return true;
     }

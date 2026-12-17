@@ -560,9 +560,13 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
             VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
             VkCmd.setViewportScissor(cmd, width, height);
             VkContext.pushLabel(cmd, "flywheel:vk/terrain/mdi");
-            int colorFormat = VkContext.colorFormat(colorView);
-            drawCommandStream(cmd, f, solidBatch, temporal, parity, colorFormat);
-            drawCommandStream(cmd, f, cutoutBatch, temporal, parity, colorFormat);
+            #if MC >= 26.4
+            var target = VkContext.subpass(pass);
+            #else
+            int target = VkContext.colorFormat(colorView);
+            #endif
+            drawCommandStream(cmd, f, solidBatch, temporal, parity, target);
+            drawCommandStream(cmd, f, cutoutBatch, temporal, parity, target);
             VkContext.popLabel(cmd);
         } finally {
             FlwPassBarrier.clear();
@@ -599,14 +603,18 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
             VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
             VkCmd.setViewportScissor(cmd, width, height);
             VkContext.pushLabel(cmd, "flywheel:vk/terrain/mesh");
-            int colorFormat = VkContext.colorFormat(colorView);
+            #if MC >= 26.4
+            var target = VkContext.subpass(pass);
+            #else
+            int target = VkContext.colorFormat(colorView);
+            #endif
             if (solidBatch.count > 0) {
                 boundBatch = solidBatch;
-                strategy.drawOpaque(this, PASS_SOLID, colorFormat, cmd);
+                strategy.drawOpaque(this, PASS_SOLID, target, cmd);
             }
             if (cutoutBatch.count > 0) {
                 boundBatch = cutoutBatch;
-                strategy.drawOpaque(this, PASS_CUTOUT, colorFormat, cmd);
+                strategy.drawOpaque(this, PASS_CUTOUT, target, cmd);
             }
             boundBatch = null;
             VkContext.popLabel(cmd);
@@ -659,8 +667,16 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
         translucent.fillLiveMask(ptr);
     }
 
+    #if MC >= 26.4
+    // 26.4: Mojang's passes are VkRenderPasses; the pipeline binds as the pass's subpass variant, which
+    // VkTerrainPrograms.warm prepares.
+    private void drawCommandStream(VkCommandBuffer cmd, Frame f, VisibleRegionBatch visible, boolean temporal,
+                                   int commandParity, VkGraphicsPipeline.Subpass subpass) {
+        int colorFormat = VkContext.mainColorFormat();
+    #else
     private void drawCommandStream(VkCommandBuffer cmd, Frame f, VisibleRegionBatch visible, boolean temporal,
                                    int commandParity, int colorFormat) {
+    #endif
         int pass = visible.passIndex;
         int n = visible.count;
         if (n == 0) {
@@ -671,7 +687,8 @@ public final class VkTerrainDrawManager implements TerrainDispatcher {
         VkGraphicsPipeline pipeline = overlays.isEmpty() ? f.programs().terrain()
                                                             .drawPipeline(pass == PASS_CUTOUT, colorFormat)
                 : f.programs().terrain().overlayPipeline(pass == PASS_CUTOUT, colorFormat, overlays);
-        VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
+        VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
+                #if MC >= 26.4 pipeline.variant(subpass, null) #else pipeline.handle() #endif);
         VK10.vkCmdBindIndexBuffer(cmd, f.indexVk(), 0L, VK10.VK_INDEX_TYPE_UINT32);
 
         writer.storage(1, registry.translucentVisVkBuffer(), 0L, registry.translucentVisByteSize())

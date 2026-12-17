@@ -21,8 +21,8 @@ public final class NeoForgeFlwConfig implements FlwConfig, BackendConfig {
 
     public final ClientConfig client;
     private final ModConfigSpec clientSpec;
+    private NeoForgeConfigWriter writer;
     private boolean batching;
-    private boolean pendingSave;
 
     private NeoForgeFlwConfig() {
         Pair<ClientConfig, ModConfigSpec> clientPair = new ModConfigSpec.Builder().configure(ClientConfig::new);
@@ -117,60 +117,50 @@ public final class NeoForgeFlwConfig implements FlwConfig, BackendConfig {
 
     @Override
     public void setBackendString(String value) {
-        client.backend.set(value);
-        save();
+        write(() -> client.backend.set(value));
     }
 
     @Override
     public void setLimitUpdates(boolean v) {
-        client.limitUpdates.set(v);
-        save();
+        write(() -> client.limitUpdates.set(v));
     }
 
     @Override
     public void setWorkerThreads(int value) {
-        client.workerThreads.set(value);
-        save();
+        write(() -> client.workerThreads.set(value));
     }
 
     @Override
     public void setUseCommonPool(boolean value) {
-        client.useCommonPool.set(value);
-        save();
+        write(() -> client.useCommonPool.set(value));
     }
 
     @Override
     public void setConcurrentExtraction(boolean value) {
-        client.concurrentExtraction.set(value);
-        save();
+        write(() -> client.concurrentExtraction.set(value));
     }
 
     @Override
     public void setLightSmoothness(LightSmoothness v) {
-        ShaderWarmup.configure(() -> {
-            client.lightSmoothness.set(v);
-            save();
-        });
+        ShaderWarmup.configure(() -> write(() -> client.lightSmoothness.set(v)));
     }
 
     @Override
     public void setTerrainMode(TerrainMode v) {
-        ShaderWarmup.configure(() -> {
-            client.terrainMode.set(v);
-            save();
-        });
+        ShaderWarmup.configure(() -> write(() -> client.terrainMode.set(v)));
     }
 
     public void saveOit() {
-        client.oitPath.set(OitConfig.path());
-        client.shaderpackOit.set(OitConfig.shaderpackMode());
-        client.oitLayersKbuffer.set(OitConfig.rawLayers(OitConfig.Path.KBUFFER));
-        client.oitLayersMlab.set(OitConfig.rawLayers(OitConfig.Path.MLAB));
-        client.oitLayersAbuffer.set(OitConfig.rawLayers(OitConfig.Path.ABUFFER));
-        #if MC < 26.3
-        client.oitExactWeather.set(OitConfig.exactFabulous());
-        #endif
-        save();
+        write(() -> {
+            client.oitPath.set(OitConfig.path());
+            client.shaderpackOit.set(OitConfig.shaderpackMode());
+            client.oitLayersKbuffer.set(OitConfig.rawLayers(OitConfig.Path.KBUFFER));
+            client.oitLayersMlab.set(OitConfig.rawLayers(OitConfig.Path.MLAB));
+            client.oitLayersAbuffer.set(OitConfig.rawLayers(OitConfig.Path.ABUFFER));
+            #if MC < 26.3
+            client.oitExactWeather.set(OitConfig.exactFabulous());
+            #endif
+        });
     }
 
     public void syncOitToRuntime() {
@@ -180,12 +170,12 @@ public final class NeoForgeFlwConfig implements FlwConfig, BackendConfig {
     }
 
     public void registerSpecs(ModContainer context) {
-        context.registerConfig(ModConfig.Type.CLIENT, clientSpec);
+        writer = NeoForgeConfigWriter.register(context, ModConfig.Type.CLIENT, clientSpec);
     }
 
-    private void save() {
-        if (batching) pendingSave = true;
-        else clientSpec.save();
+    private void write(Runnable set) {
+        writer.set(set);
+        if (!batching) writer.save();
     }
 
     @Override
@@ -196,9 +186,7 @@ public final class NeoForgeFlwConfig implements FlwConfig, BackendConfig {
     @Override
     public void endBatch(boolean persist) {
         batching = false;
-        var save = pendingSave && persist;
-        pendingSave = false;
-        if (save) save();
+        if (persist) writer.save();
     }
 
     public static final class ClientConfig {

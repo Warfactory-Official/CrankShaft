@@ -13,9 +13,11 @@ import java.util.Arrays;
 public final class VkDescriptorWriter {
     private static final VkDescriptorLayout[] lastLayout = new VkDescriptorLayout[2];
     private static long lastEpoch = Long.MIN_VALUE;
+    private static long lastCmd;
     private static long lastForeignGen = -1L;
     private static long lastBufferBindGen = -1L;
     private static long pushToken;
+    private static long bindlessToken = -1L;
     private int[] bufBinding = new int[16];
     private int[] bufType = new int[16];
     private long[] bufHandle = new long[16];
@@ -31,11 +33,15 @@ public final class VkDescriptorWriter {
     private boolean[] imgEmit = new boolean[16];
     private int imgCount;
 
-    private static long pushToken(int bindPoint, VkDescriptorLayout layout) {
+    // Push descriptor state is per command buffer; a submit can span several (the encoder ends its transient buffer
+    // at every semaphore or external execution).
+    private static long pushToken(VkCommandBuffer cmd, int bindPoint, VkDescriptorLayout layout) {
         long epoch = VkContext.encoder().currentSubmitIndex;
         long foreignGen = VkDescriptorHeap.foreignGeneration();
         long bufferBindGen = VkDescriptorHeap.bufferBindGeneration();
-        if (epoch != lastEpoch || foreignGen != lastForeignGen || bufferBindGen != lastBufferBindGen) {
+        if (cmd.address() != lastCmd || epoch != lastEpoch || foreignGen != lastForeignGen
+                || bufferBindGen != lastBufferBindGen) {
+            lastCmd = cmd.address();
             lastEpoch = epoch;
             lastForeignGen = foreignGen;
             lastBufferBindGen = bufferBindGen;
@@ -161,7 +167,7 @@ public final class VkDescriptorWriter {
     }
 
     private void push(VkCommandBuffer cmd, int bindPoint, VkDescriptorLayout layout) {
-        long token = pushToken(bindPoint, layout);
+        long token = pushToken(cmd, bindPoint, layout);
         int count = 0;
         for (int b = 0; b < bufCount; b++) {
             bufEmit[b] = layout.pushStale(token, bufBinding[b], bufHandle[b], bufOffset[b], bufRange[b]);
@@ -215,6 +221,12 @@ public final class VkDescriptorWriter {
                 KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, bindPoint, layout.pipelineLayout(), 0, writes);
             }
             VkDescriptorHeap.notifyEnginePush();
+        }
+        // After the push: the table bound first, over a set 0 pushed with an incompatible layout, crashes the
+        // validation layer's push-descriptor tracking (VVL 1.4.350).
+        if (layout.bindlessTextures() && token != bindlessToken) {
+            VkBindlessTable.bind(cmd, layout.pipelineLayout());
+            bindlessToken = token;
         }
         bufCount = 0;
         imgCount = 0;

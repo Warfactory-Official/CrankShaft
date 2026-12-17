@@ -43,11 +43,9 @@ final class NativeVkWarmup {
                 }
             }
         }
-        if (insert == null) {
-            VkNativeOitPass emission = VkNativeOitPass.getEmission(depthFormat);
-            warm(emission, declarations, null, true, NativeOitWarmup.supportsCustomClouds());
-            engine.warm(emission, null);
-        }
+        VkNativeOitPass emission = VkNativeOitPass.getEmission(depthFormat);
+        warm(emission, declarations, insert, true, NativeOitWarmup.supportsCustomClouds());
+        engine.warm(emission, insert);
     }
 
     private static void warm(VkNativeOitPass.Spec spec, List<RenderPipeline> declarations,
@@ -84,7 +82,7 @@ final class NativeVkWarmup {
                         || !category(base, phase, customClouds)) {
                     continue;
                 }
-                if (phase.insert()) {
+                if (phase.insert() || phase.emission() && insert != null) {
                     VkNativeOitPipelines.precompileInsert(base, insert, phase.emission(), compatibility);
                 } else {
                     VkNativeOitPipelines.precompileWavelet(base, phase.mode(), emission, !emission, compatibility);
@@ -132,7 +130,7 @@ final class NativeVkWarmup {
             case DEPTH_CLOUD, COEFFICIENT_CLOUD, EVALUATE_CLOUD, INSERT_CLOUD -> cloud;
             case DEPTH_MAIN -> !terrain && !cloud;
             // Custom cloud callbacks use main depth and may reuse the stock cloud declarations.
-            case COEFFICIENT_MAIN, EVALUATE_MAIN, INSERT_MAIN, INSERT_EMISSION, EMISSION_MAIN ->
+            case COEFFICIENT_MAIN, EVALUATE_MAIN, INSERT_MAIN, EMISSION_MAIN ->
                     !terrain && (!cloud || customClouds);
             case DEPTH_CUSTOM_CLOUD -> true;
             default -> throw new IllegalArgumentException("Utility phase has no native producer category: " + phase);

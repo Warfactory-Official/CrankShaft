@@ -5,7 +5,9 @@ import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.engine_room.flywheel.backend.compile.OitMode;
 import dev.engine_room.flywheel.backend.engine.BerTranslucentCapture.CapturedDraw;
+#if MC < 26.4
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
+#endif
 import dev.engine_room.flywheel.backend.engine.indirect.OitPipelines;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
@@ -16,9 +18,15 @@ public final class BerTranslucentReplay {
     private BerTranslucentReplay() {
     }
 
+    #if MC >= 26.4
+    /** 26.4: inside a depth-bin subpass, whose pass holds the producers' OIT inputs. */
+    public static void replay(RenderPass pass, BerTranslucentCapture capture, OitMode mode,
+                              GpuTextureView lightmapView, GpuTextureView overlayView, GpuSampler loSampler) {
+    #else
     public static void replay(RenderPass pass, BerTranslucentCapture capture, OitMode mode, OitFramebuffer framebuffer,
                               GpuTextureView lightmapView, GpuTextureView overlayView, GpuTextureView blueNoiseView,
                               GpuSampler loSampler, GpuSampler oitSampler, GpuSampler noiseSampler) {
+    #endif
         for (BerFamily family : BerFamily.VALUES) {
             List<CapturedDraw> draws = capture.draws(family);
             if (draws.isEmpty()) {
@@ -35,7 +43,9 @@ public final class BerTranslucentReplay {
             if (family.lightmap) {
                 pass.setUniform("Sampler2", lightmapView, loSampler);
             }
+            #if MC < 26.4
             framebuffer.bindOitReads(pass, mode, blueNoiseView, oitSampler, noiseSampler);
+            #endif
 
             for (int i = 0; i < draws.size(); i++) {
                 CapturedDraw draw = draws.get(i);

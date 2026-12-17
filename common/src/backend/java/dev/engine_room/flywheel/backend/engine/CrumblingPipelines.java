@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine;
 
 import com.mojang.renderpearl.api.GpuFormat;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.BlendFactor;
 import com.mojang.renderpearl.api.pipeline.BlendFunction;
@@ -116,7 +117,7 @@ public final class CrumblingPipelines {
                              .withCull(cull)
                              .withBindGroupLayout(bindGroup(indirect))
                              .withColorTargetState(
-                                     new ColorTargetState(Optional.of(CRUMBLING_BLEND), GpuFormat.RGBA8_UNORM,
+                                     PipelineOps.colorTarget(Optional.of(CRUMBLING_BLEND), GpuFormat.RGBA8_UNORM,
                                              ColorTargetState.WRITE_ALL));
     }
 

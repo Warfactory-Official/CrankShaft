@@ -16,11 +16,24 @@ import net.fabricmc.fabric.api.resource.v1.ResourceLoader;
 import net.fabricmc.fabric.api.resource.v1.reloader.ResourceReloaderKeys;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+#if MC >= 26.4
+import net.minecraft.client.core.registries.BuiltInClientRegistries;
+import net.minecraft.client.core.registries.ClientRegistries;
+import net.minecraft.client.gui.components.debug.DebugGroup;
+import net.minecraft.client.gui.components.debug.DebugScreenEntry;
+#endif
 import net.minecraft.client.gui.components.debug.DebugScreenEntries;
 import net.minecraft.client.gui.components.debug.DebugScreenEntryStatus;
 import net.minecraft.client.gui.components.debug.DebugScreenProfile;
+#if MC < 26.4
 import net.minecraft.commands.synchronization.ArgumentTypeInfos;
+#else
+import net.minecraft.core.Registry;
+#endif
 import net.minecraft.resources.Identifier;
+#if MC >= 26.4
+import net.minecraft.resources.ResourceKey;
+#endif
 import net.minecraft.server.packs.PackType;
 import net.minecraft.world.level.Level;
 
@@ -31,6 +44,18 @@ import java.util.Map;
 
 public final class FlywheelFabric implements ClientModInitializer {
     private static void registerF3DebugEntry() {
+        #if MC >= 26.4
+        ResourceKey<DebugScreenEntry> debugId = ResourceKey.create(ClientRegistries.DEBUG_SCREEN_ENTRY,
+                Identifier.fromNamespaceAndPath(Flywheel.ID, "debug_info"));
+        DebugGroup group = DebugGroup.Builder.titleless().build();
+        DebugScreenEntry entry = (displayer, _, _, _) -> {
+            List<String> lines = new ArrayList<>();
+            FlwDebugInfo.addDebugInfo(Minecraft.getInstance(), lines);
+            displayer.addToGroup(group, lines);
+        };
+        Registry.register(BuiltInClientRegistries.DEBUG_SCREEN_ENTRY, debugId, entry);
+        Map<DebugScreenProfile, Map<ResourceKey<DebugScreenEntry>, DebugScreenEntryStatus>> rebuilt = new HashMap<>();
+        #else
         Identifier debugId = Identifier.fromNamespaceAndPath(Flywheel.ID, "debug_info");
         DebugScreenEntries.register(debugId, (displayer, _, _, _) -> {
             List<String> lines = new ArrayList<>();
@@ -38,6 +63,7 @@ public final class FlywheelFabric implements ClientModInitializer {
             displayer.addToGroup(debugId, lines);
         });
         Map<DebugScreenProfile, Map<Identifier, DebugScreenEntryStatus>> rebuilt = new HashMap<>();
+        #endif
         DebugScreenEntries.PROFILES.forEach((profile, statuses) -> rebuilt.put(profile, new HashMap<>(statuses)));
         rebuilt.computeIfAbsent(DebugScreenProfile.DEFAULT, _ -> new HashMap<>())
                .put(debugId, DebugScreenEntryStatus.IN_OVERLAY);
@@ -48,9 +74,12 @@ public final class FlywheelFabric implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) ->
                 FlwCommands.registerClientCommands(dispatcher, buildContext));
 
+        // 26.4: client-only argument types have no registry entry.
+        #if MC < 26.4
         ArgumentTypeInfos.BY_CLASS.put(BackendArgument.class, BackendArgument.INFO);
         ArgumentTypeInfos.BY_CLASS.put(DebugModeArgument.class, DebugModeArgument.INFO);
         ArgumentTypeInfos.BY_CLASS.put(LightSmoothnessArgument.class, LightSmoothnessArgument.INFO);
+        #endif
 
         if (FabricLoader.getInstance().isDevelopmentEnvironment()) {
             SimpleBlockEntityVisualizer.builder(OitDemoContent.OIT_DEMO_BE)
@@ -91,7 +120,7 @@ public final class FlywheelFabric implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
-        #if MC >= 26.3
+        #if MC >= 26.3 && MC < 26.4
         FlwImplXplatImpl.registerNativeVulkanFactories();
         #endif
         FlwImpl.init();

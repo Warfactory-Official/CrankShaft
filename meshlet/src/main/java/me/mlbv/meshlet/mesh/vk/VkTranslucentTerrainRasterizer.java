@@ -19,7 +19,9 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import dev.engine_room.flywheel.backend.compile.OitInsertMode;
 import dev.engine_room.flywheel.backend.compile.OitMode;
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
+#if MC < 26.4
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
+#endif
 import dev.engine_room.flywheel.backend.engine.indirect.VkMlabBuffers;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
 #if MC >= 26.3
@@ -30,6 +32,7 @@ import dev.engine_room.flywheel.backend.engine.terrain.TerrainDrawDispatcher.Vis
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainRegionInput;
 import dev.engine_room.flywheel.backend.engine.terrain.VkTerrainDrawManager;
 import dev.engine_room.flywheel.backend.engine.terrain.VkTerrainTranslucentMeshDrawStrategy;
+import dev.engine_room.flywheel.backend.vk.VkCmd;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.buffer.VkBuffer;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorWriter;
@@ -176,22 +179,29 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
         writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, gather.layout());
         VK10.vkCmdDispatch(cmd, count, 1, 1);
 
-        VkMeshUtil.emitBarrier(cmd);
+        VkCmd.publish(cmd, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_ACCESS_SHADER_WRITE_BIT);
         VkContext.popLabel(cmd);
         VkContext.submitCommands(cmd);
     }
 
+    #if MC >= 26.4
+    @Override
+    public void draw(VkTerrainDrawManager _, OitMode mode, VkCommandBuffer cmd, boolean fading, GpuTextureView _,
+                     GpuSampler _) {
+    #else
     @Override
     public void draw(VkTerrainDrawManager _, OitMode mode, VkCommandBuffer cmd, OitFramebuffer framebuffer,
                      boolean fading, GpuTextureView _, GpuTextureView blueNoiseView, GpuSampler _,
                      GpuSampler oitSampler, GpuSampler noiseSampler, boolean localRead) {
+    #endif
         if (fading || count == 0 || cacheMaxQuads == 0) {
             return; // single stream: all translucent rides the settled (fading=false) call
         }
         Minecraft mc = Minecraft.getInstance();
         VkContext.pushLabel(cmd, "flywheel:vk/terrain/mesh/translucent_oit/" + mode.name);
         var sources = TerrainOverlayDraw.sources();
-        VkMeshPipeline pipeline = pipelines.producerPipeline(mode, localRead, sources);
+        VkMeshPipeline pipeline = #if MC >= 26.4 pipelines.producerPipeline(mode, sources)
+                #else pipelines.producerPipeline(mode, localRead, sources) #endif;
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
                 #if MC >= 26.3 VkNativeOitPass.enginePipeline(pipeline) #else pipeline.handle() #endif);
 
@@ -211,6 +221,9 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
         writer.uniform(18, ((VulkanGpuBuffer) fog.buffer()).vkBuffer(), fog.offset(), fog.length());
         writer.uniform(20, ((VulkanGpuBuffer) globals).vkBuffer(), 0L, globals.size());
         writer.uniform(21, modelViewUbo[phase].vkBuffer(), 0L, modelViewUbo[phase].sizeBytes());
+        #if MC >= 26.4
+        VkNativeOitPass.writeInputs(writer, mode);
+        #else
         if (mode != OitMode.DEPTH_RANGE) {
             long depthRangeView = ((VulkanGpuTextureView) framebuffer.depthBoundsView()).vkImageView();
             if (localRead) {
@@ -232,6 +245,7 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
                 }
             }
         }
+        #endif
         bindOverlay(sources);
         writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
 

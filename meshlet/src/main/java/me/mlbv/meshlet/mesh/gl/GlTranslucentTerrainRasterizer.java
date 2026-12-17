@@ -12,8 +12,14 @@ import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.GlSampler;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
+#if MC < 26.4
 import dev.engine_room.flywheel.backend.OitConfig;
+#endif
 import dev.engine_room.flywheel.backend.compile.OitMode;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+#endif
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDrawDispatcher;
@@ -54,14 +60,19 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
 
     private static final int UNIT_ATLAS = 0;
     private static final int UNIT_LIGHTMAP = 2;
-    private static final int UNIT_DEPTH_RANGE = 3;
+    static final int UNIT_DEPTH_RANGE = 3;
+    #if MC < 26.4
     private static final int UNIT_BLUE_NOISE = 4;
-    private static final int UNIT_COEFF0 = 5;
+    #endif
+    static final int UNIT_COEFF0 = 5;
+    private static final int COEFFICIENT_UNITS = #if MC >= 26.4 OitFramebuffer.BINS #else 4 #endif;
 
+    #if MC < 26.4
     private static final int[] DRAW_BUFFERS_ONE = {GL30C.GL_COLOR_ATTACHMENT0};
     private static final int[] DRAW_BUFFERS_FOUR = {
             GL30C.GL_COLOR_ATTACHMENT0, GL30C.GL_COLOR_ATTACHMENT0 + 1,
             GL30C.GL_COLOR_ATTACHMENT0 + 2, GL30C.GL_COLOR_ATTACHMENT0 + 3};
+    #endif
 
     private final GlMeshPipelines pipelines;
 
@@ -89,32 +100,37 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
 
     private int lightmapSamplerObj = 0;
     private int oitReadSamplerObj = 0;
+    #if MC < 26.4
     private int noiseSamplerObj = 0;
+    #endif
 
     GlTranslucentTerrainRasterizer(GlMeshPipelines pipelines) {
         this.pipelines = pipelines;
     }
 
     private static void setupOitState(OitMode mode) {
-        GlStateManager._enableDepthTest();
-        GlStateManager._depthFunc(GL11C.GL_GEQUAL);
-        GlStateManager._depthMask(false);
-        GlStateManager._enableCull();
-        GlStateManager._colorMask(ColorTargetState.WRITE_ALL);
+        GlStateOps._enableDepthTest();
+        GlStateOps._depthFunc(GL11C.GL_GEQUAL);
+        GlStateOps._depthMask(false);
+        GlStateOps._enableCull();
+        GlStateOps._colorMask(ColorTargetState.WRITE_ALL);
 
         // 26.3: GL_BLEND per draw buffer (glEnablei); 26.2 toggles it globally.
-        for (int i = 0; i < (mode == OitMode.GENERATE_COEFFICIENTS ? 4 : 1); i++) {
-            GlStateManager._enableBlend(i);
+        for (int i = 0; i < (mode == OitMode.GENERATE_COEFFICIENTS ? COEFFICIENT_UNITS : 1); i++) {
+            GlStateOps._enableBlend(i);
         }
-        GlStateManager._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
+        GlStateOps._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
         int eq = (mode == OitMode.DEPTH_RANGE) ? GL14C.GL_MAX : GL14C.GL_FUNC_ADD;
-        GlStateManager._blendEquationSeparate(eq, eq);
+        GlStateOps._blendEquationSeparate(eq, eq);
 
+        // 26.4: the stage's subpass framebuffer already draws to every attachment of the stage.
+        #if MC < 26.4
         if (mode == OitMode.GENERATE_COEFFICIENTS) {
             GL20C.glDrawBuffers(DRAW_BUFFERS_FOUR);
         } else {
             GL20C.glDrawBuffers(DRAW_BUFFERS_ONE);
         }
+        #endif
     }
 
     @Override
@@ -139,10 +155,16 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
                 | GL_SHADER_GLOBAL_ACCESS_BARRIER_BIT_NV);
     }
 
+    #if MC >= 26.4
+    @Override
+    public void draw(TerrainDrawDispatcher d, RenderPass _, OitMode mode, boolean fading, GpuTextureView lightmapView,
+                     GpuSampler _) {
+    #else
     @Override
     public void draw(TerrainDrawDispatcher d, RenderPass _, OitMode mode, OitFramebuffer framebuffer,
                      boolean fading, GpuTextureView lightmapView, GpuTextureView blueNoiseView,
                      GpuSampler _, GpuSampler _, GpuSampler _) {
+    #endif
         if (fading) {
             return;
         }
@@ -162,6 +184,17 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
         int atlasSamplerObj = ((GlSampler) TerrainAtlasFilter.sampler()).getId();
         GlMeshUtil.bindTexture(UNIT_ATLAS, atlasView, atlasSamplerObj);
         GlMeshUtil.bindTexture(UNIT_LIGHTMAP, lightmapView, lightmapSamplerObj);
+        #if MC >= 26.4
+        // 26.4: vanilla's depth-bin inputs, bound as plain textures like Mojang's GL input attachments.
+        if (mode != OitMode.DEPTH_RANGE) {
+            DepthBinOit.Inputs inputs = DepthBinOit.inputs();
+            GlMeshUtil.bindTexture(UNIT_DEPTH_RANGE, inputs.depthBounds(), oitReadSamplerObj);
+            if (mode == OitMode.EVALUATE) {
+                GlMeshUtil.bindTexture(UNIT_COEFF0, inputs.bins0(), oitReadSamplerObj);
+                GlMeshUtil.bindTexture(UNIT_COEFF0 + 1, inputs.bins1(), oitReadSamplerObj);
+            }
+        }
+        #else
         if (mode != OitMode.DEPTH_RANGE) {
             GlMeshUtil.bindTexture(UNIT_DEPTH_RANGE, framebuffer.depthBoundsView(), oitReadSamplerObj);
             GlMeshUtil.bindTexture(UNIT_BLUE_NOISE, blueNoiseView, noiseSamplerObj);
@@ -175,6 +208,7 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
                 }
             }
         }
+        #endif
 
         // Re-bound defensively: engine binds can be clobbered between OIT modes/streams.
         GL30C.glBindBufferBase(GL31C.GL_UNIFORM_BUFFER, BINDING_HIZ_UBO, d.translucentHizUniformBuffer.handle());
@@ -288,8 +322,10 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
         GL33C.glBindSampler(UNIT_ATLAS, 0);
         GL33C.glBindSampler(UNIT_LIGHTMAP, 0);
         GL33C.glBindSampler(UNIT_DEPTH_RANGE, 0);
+        #if MC < 26.4
         GL33C.glBindSampler(UNIT_BLUE_NOISE, 0);
-        for (int i = 0; i < 4; i++) {
+        #endif
+        for (int i = 0; i < COEFFICIENT_UNITS; i++) {
             GL33C.glBindSampler(UNIT_COEFF0 + i, 0);
         }
     }
@@ -309,6 +345,7 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
             GL33C.glSamplerParameteri(oitReadSamplerObj, GL11C.GL_TEXTURE_WRAP_S, GL12C.GL_CLAMP_TO_EDGE);
             GL33C.glSamplerParameteri(oitReadSamplerObj, GL11C.GL_TEXTURE_WRAP_T, GL12C.GL_CLAMP_TO_EDGE);
         }
+        #if MC < 26.4
         if (noiseSamplerObj == 0) {
             noiseSamplerObj = GL33C.glGenSamplers();
             GL33C.glSamplerParameteri(noiseSamplerObj, GL11C.GL_TEXTURE_MIN_FILTER, GL11C.GL_LINEAR);
@@ -316,6 +353,7 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
             GL33C.glSamplerParameteri(noiseSamplerObj, GL11C.GL_TEXTURE_WRAP_S, GL11C.GL_REPEAT);
             GL33C.glSamplerParameteri(noiseSamplerObj, GL11C.GL_TEXTURE_WRAP_T, GL11C.GL_REPEAT);
         }
+        #endif
     }
 
     private void uploadAndBindSceneUbo(TerrainDrawDispatcher d, int regionCount) {
@@ -408,10 +446,12 @@ public final class GlTranslucentTerrainRasterizer implements TerrainTranslucentM
             GL33C.glDeleteSamplers(oitReadSamplerObj);
             oitReadSamplerObj = 0;
         }
+        #if MC < 26.4
         if (noiseSamplerObj != 0) {
             GL33C.glDeleteSamplers(noiseSamplerObj);
             noiseSamplerObj = 0;
         }
+        #endif
     }
 
 }

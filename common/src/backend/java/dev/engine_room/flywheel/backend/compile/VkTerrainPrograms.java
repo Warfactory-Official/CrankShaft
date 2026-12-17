@@ -6,6 +6,9 @@ import dev.engine_room.flywheel.backend.engine.terrain.TerrainFog;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
 
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainPipelines;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.indirect.VkNativeOitPass;
+#endif
 import dev.engine_room.flywheel.backend.glsl.ShaderSources;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout;
@@ -99,6 +102,14 @@ public final class VkTerrainPrograms {
 
     private static List<Binding> translucentProducerBindings(OitMode mode, boolean folded) {
         List<Binding> b = translucentBaseBindings();
+        #if MC >= 26.4
+        // 26.4: depth-bin producers read vanilla's depth bounds and transmittance bins as subpass inputs.
+        if (mode != OitMode.DEPTH_RANGE) b.add(new Binding(14, TYPE_INPUT_ATTACHMENT, STAGE_FRAGMENT));
+        if (mode == OitMode.EVALUATE) {
+            b.add(new Binding(24, TYPE_INPUT_ATTACHMENT, STAGE_FRAGMENT));
+            b.add(new Binding(25, TYPE_INPUT_ATTACHMENT, STAGE_FRAGMENT));
+        }
+        #else
         int oitRead = folded ? TYPE_INPUT_ATTACHMENT : TYPE_COMBINED_IMAGE_SAMPLER;
         if (mode != OitMode.DEPTH_RANGE) {
             b.add(new Binding(14, oitRead, STAGE_FRAGMENT));
@@ -109,6 +120,7 @@ public final class VkTerrainPrograms {
                 b.add(new Binding(i, oitRead, STAGE_FRAGMENT));
             }
         }
+        #endif
         return b;
     }
 
@@ -151,9 +163,11 @@ public final class VkTerrainPrograms {
     /**
      * Loading/configuration warm-up job of {@code programs}, this set's owner: every variant its terrain draws request
      * under the current pixel filter, fog shape and overlay registrations. A warm-up worker while the render thread
-     * waits.
+     * waits. 26.4: {@code opaque} names the engine terrain pass the opaque draws bind their variant for, resolved on the
+     * render thread.
      */
-    void warm(VkPrograms programs, int colorFormat, List<OitInsertMode> insertModes) {
+    void warm(VkPrograms programs, int colorFormat, #if MC >= 26.4 VkGraphicsPipeline.Subpass opaque, #endif
+              List<OitInsertMode> insertModes) {
         var variants = TerrainOverlayPipelines.warmVariants();
         boolean receiverData = variants.size() > 1;
         boolean linear = TerrainAtlasFilter.linear();
@@ -162,8 +176,10 @@ public final class VkTerrainPrograms {
             ProgramAvailability.run(ProgramAvailability.Feature.OPAQUE_TERRAIN, () -> {
                 warmCulls(false, receiverData);
                 for (var sources : variants) {
-                    draws.warm(new DrawKey(false, linear, spherical, colorFormat, sources));
-                    draws.warm(new DrawKey(true, linear, spherical, colorFormat, sources));
+                    for (boolean cutout : new boolean[]{false, true}) {
+                        draws.warm(new DrawKey(cutout, linear, spherical, colorFormat, sources))
+                                #if MC >= 26.4 .variant(opaque, null) #endif;
+                    }
                 }
             });
         }
@@ -185,6 +201,19 @@ public final class VkTerrainPrograms {
 
     private void warmProducers(boolean classic, boolean localRead, List<OitInsertMode> insertModes, boolean linear,
                                boolean spherical, List<List<Identifier>> variants) {
+        #if MC >= 26.4
+        // 26.4: depth-bin producers draw in vanilla's Improved Transparency subpasses, which provide their inputs.
+        if (insertModes.isEmpty()) {
+            for (OitMode mode : OitMode.values()) {
+                if (mode == OitMode.OFF) continue;
+                for (var sources : variants) {
+                    var pipeline = translucents.warm(new TranslucentKey(classic, mode, null, true, linear, spherical,
+                            sources));
+                    for (var subpass : VkNativeOitPass.engineSubpasses(mode, false)) pipeline.variant(subpass, null);
+                }
+            }
+        }
+        #else
         Runnable wavelet = () -> {
             for (OitMode mode : OitMode.values()) {
                 if (mode == OitMode.OFF) continue;
@@ -197,6 +226,7 @@ public final class VkTerrainPrograms {
             if (localRead) ProgramAvailability.run(ProgramAvailability.Feature.LOCAL_READ, wavelet);
             else wavelet.run();
         }
+        #endif
         for (OitInsertMode insert : insertModes) {
             ProgramAvailability.run(ProgramAvailability.insert(insert), () -> {
                 for (var sources : variants) {
@@ -294,6 +324,15 @@ public final class VkTerrainPrograms {
         }
     }
 
+    #if MC >= 26.4
+    public VkGraphicsPipeline translucentProducerPipeline(OitMode mode) {
+        return translucent(false, mode, null, true);
+    }
+
+    public VkGraphicsPipeline classicTranslucentProducerPipeline(OitMode mode) {
+        return translucent(true, mode, null, true);
+    }
+    #else
     public VkGraphicsPipeline translucentProducerPipeline(OitMode mode, boolean folded) {
         return translucent(false, mode, null, folded);
     }
@@ -301,6 +340,7 @@ public final class VkTerrainPrograms {
     public VkGraphicsPipeline classicTranslucentProducerPipeline(OitMode mode, boolean folded) {
         return translucent(true, mode, null, folded);
     }
+    #endif
 
     public VkGraphicsPipeline translucentMlabPipeline(OitInsertMode oitMode) {
         return translucent(false, OitMode.OFF, oitMode, false);
@@ -340,9 +380,12 @@ public final class VkTerrainPrograms {
         var available = compile;
         if (key.insert() != null) {
             available = () -> VkPrograms.optional(ProgramAvailability.insert(key.insert()), compile);
-        } else if (key.folded()) {
+        }
+        #if MC < 26.4
+        else if (key.folded()) {
             available = () -> VkPrograms.optional(ProgramAvailability.Feature.LOCAL_READ, compile);
         }
+        #endif
         return key.classic() ? available.get() : VkPrograms.optional(ProgramAvailability.Feature.TERRAIN_OIT,
                 available);
     }
@@ -371,6 +414,13 @@ public final class VkTerrainPrograms {
             List<Binding> bindings = translucentProducerBindings(mode, folded);
             addOverlayBindings(bindings, overlays, classic);
             layout = new VkDescriptorLayout(classic ? classicBindings(bindings) : bindings, 0, 0);
+            #if MC >= 26.4
+            // 26.4: built for the producer's vanilla OIT subpass, whose input attachments it reads.
+            if (folded) {
+                return new VkGraphicsPipeline(layout, vs, fs, config,
+                        VkNativeOitPass.engineSubpasses(mode, false).getFirst());
+            }
+            #endif
             return new VkGraphicsPipeline(layout, vs, fs, config);
         } catch (Throwable t) {
             if (layout != null) {

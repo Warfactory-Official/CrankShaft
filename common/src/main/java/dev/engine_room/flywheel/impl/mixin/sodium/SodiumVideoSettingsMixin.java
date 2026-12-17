@@ -1,5 +1,9 @@
 package dev.engine_room.flywheel.impl.mixin.sodium;
 
+#if MC >= 26.4
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+#endif
 import dev.engine_room.flywheel.impl.config.SodiumDropdownMenu;
 import dev.engine_room.flywheel.impl.config.SodiumDropdownView;
 import dev.engine_room.flywheel.impl.config.SodiumOptionVisibility;
@@ -56,8 +60,14 @@ abstract class SodiumVideoSettingsMixin implements SodiumDropdownView {
     }
 
     @Inject(method = "extractRenderState", at = @At("HEAD"))
+    #if MC >= 26.4
+    private void flywheel$popupHover(GuiGraphicsExtractor graphics, CallbackInfo _) {
+        int mouseX = graphics.mouseX();
+        int mouseY = graphics.mouseY();
+    #else
     private void flywheel$popupHover(GuiGraphicsExtractor _, int mouseX, int mouseY, float _,
                                      CallbackInfo _) {
+    #endif
         var state = SodiumOptionVisibility.capture();
         if (!state.equals(flywheel$visibility)) {
             int scroll = optionList.getScrollAmount();
@@ -82,8 +92,12 @@ abstract class SodiumVideoSettingsMixin implements SodiumDropdownView {
     }
 
     @Inject(method = "extractRenderState", at = @At("TAIL"))
+    #if MC >= 26.4
+    private void flywheel$popupDraw(GuiGraphicsExtractor graphics, CallbackInfo _) {
+    #else
     private void flywheel$popupDraw(GuiGraphicsExtractor graphics, int _, int _, float _,
                                     CallbackInfo _) {
+    #endif
         if (flywheel$overlay != null && prompt == null) flywheel$overlay.draw(graphics);
     }
 
@@ -96,6 +110,19 @@ abstract class SodiumVideoSettingsMixin implements SodiumDropdownView {
         }
     }
 
+    #if MC >= 26.4
+    // The super call's receiver is this screen: MixinExtras types it as the target class.
+    @WrapOperation(method = "extractRenderState", at = @At(value = "INVOKE", target =
+            "Lnet/minecraft/client/gui/screens/Screen;extractRenderState(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V"))
+    private void flywheel$obscureBackgroundControls(VideoSettingsScreen screen, GuiGraphicsExtractor graphics,
+                                                    Operation<Void> original) {
+        if (flywheel$overlay != null && flywheel$overlay.isOpen()) {
+            graphics.extractWithoutMouse(() -> original.call(screen, graphics));
+        } else {
+            original.call(screen, graphics);
+        }
+    }
+    #else
     @ModifyArgs(method = "extractRenderState", at = @At(value = "INVOKE", target =
             "Lnet/minecraft/client/gui/screens/Screen;extractRenderState(Lnet/minecraft/client/gui/GuiGraphicsExtractor;IIF)V"))
     private void flywheel$obscureBackgroundControls(Args args) {
@@ -104,6 +131,7 @@ abstract class SodiumVideoSettingsMixin implements SodiumDropdownView {
             args.set(2, -1);
         }
     }
+    #endif
 
     @Inject(method = "keyPressed", at = @At("HEAD"), cancellable = true)
     private void flywheel$popupKey(KeyEvent event, CallbackInfoReturnable<Boolean> cir) {

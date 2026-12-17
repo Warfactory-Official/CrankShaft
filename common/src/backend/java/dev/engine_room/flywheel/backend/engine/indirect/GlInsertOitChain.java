@@ -1,5 +1,6 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
@@ -14,7 +15,6 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 #if MC < 26.3
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.backend.opengl.GlSampler;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.GlTextureView;
 #endif
 import dev.engine_room.flywheel.backend.OitConfig;
@@ -23,6 +23,10 @@ import dev.engine_room.flywheel.backend.engine.*;
 import dev.engine_room.flywheel.backend.engine.far.FarGlState;
 #if MC >= 26.3
 import dev.engine_room.flywheel.backend.engine.ChunkReplayData;
+#endif
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.compile.NativeOitScope;
+import net.minecraft.client.renderer.oit.OitStage;
 #endif
 import dev.engine_room.flywheel.backend.engine.NativeOitReplay;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
@@ -41,7 +45,6 @@ import org.lwjgl.opengl.*;
 import org.lwjgl.system.MemoryStack;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.OptionalDouble;
 
 import static org.lwjgl.opengl.GL45.*;
@@ -51,6 +54,7 @@ public final class GlInsertOitChain {
     private static final int COUNT_OR_HEAD_BINDING = 24;
     private static final int DATA_BINDING = 25;
     private static final int COUNTER_BINDING = 27;
+    private static final Vector4fc NEAREST_CLEAR = new Vector4f(-1.0f);
     private static final List<String> CHUNK_SECTION_UNIFORM = List.of("ChunkSection");
     private final OitFramebuffer framebuffer = new OitFramebuffer();
     private final RawOitChain mainProducers = RawOitChain.borrowed(framebuffer, this);
@@ -129,6 +133,10 @@ public final class GlInsertOitChain {
         if (prePass != null) {
             prePass.run();
         }
+        #if MC >= 26.4
+        // 26.4: the native replay leaves engine terrain to the insert passes.
+        if (nativeReplay != null) terrain = nativeReplay.terrain();
+        #endif
         if (terrain != null) {
             terrain.prepareCull(depthView, width, height, true);
         }
@@ -140,7 +148,7 @@ public final class GlInsertOitChain {
         OitFrame frame = OitFrame.capture(renderModelView, hasInstanceOit ? vertexBuffer : null,
                 hasInstanceOit ? indexBuffer : null, null);
         CommandEncoder encoder = frame.encoder();
-        if (nativeReplay != null) nativeReplay.prepareInsert(framebuffer, frame, false);
+        if (nativeReplay != null) nativeReplay.prepareInsert(framebuffer, frame #if MC < 26.4 , false #endif);
         #if MC < 26.3
         if (fabulous != null) {
             LayerOitReplay.prepass(encoder, fabulous, framebuffer);
@@ -266,10 +274,12 @@ public final class GlInsertOitChain {
     private void resolve(OitFrame frame, #if MC < 26.3 @Nullable FabulousCaptures fabulous, #endif
                          GpuTextureView colorView, GpuTextureView depthView, RenderPass.RenderArea area,
                          OitInsertMode mode, boolean emission) {
+        // Blaze3D's GL backend before 26.4 clears a pass's colour attachment 1 only once its cached framebuffer draws to
+        // it.
+        frame.encoder().clearColorTexture(framebuffer.nearestDepthView().texture(), NEAREST_CLEAR);
         RenderPassDescriptor resolveDesc = RenderPassOps.builder(() -> "flywheel:oit/mlab/resolve")
                                                         .withColorAttachment(colorView)
-                                                        .withColorAttachment(framebuffer.nearestDepthView(),
-                                                                Optional.of(new Vector4f(-1.0f)))
+                                                        .withColorAttachment(framebuffer.nearestDepthView())
                                                         .withDepthAttachment(depthView, OptionalDouble.empty())
                                                         .withRenderArea(area)
                                                         .build();
@@ -325,7 +335,7 @@ public final class GlInsertOitChain {
         int sampler = ((GlSampler) RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST)).getId();
         for (int i = 0; i < layers.length; i++) {
             if (layers[i] == null) continue;
-            GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + RawOitShaders.LAYER_UNIT + i);
+            GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + RawOitShaders.LAYER_UNIT + i);
             GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, ((GlTextureView) layers[i]).glId());
             GL33C.glBindSampler(RawOitShaders.LAYER_UNIT + i, sampler);
         }
@@ -333,7 +343,11 @@ public final class GlInsertOitChain {
     #endif
 
     private void replayChunks(RenderPass pass, ChunkSectionsToRender sections, OitInsertMode mode, OitFrame frame) {
-        #if MC >= 26.3
+        #if MC >= 26.4
+        // 26.4: vanilla's accumulate producers, adapted to insert; vertex pulling leaves no engine chunk producer.
+        bindStorage(mode);
+        NativeOitScope.runInsert(mode, false, null, () -> ChunkReplayData.replay(pass, sections, OitStage.ACCUMULATE));
+        #elif MC >= 26.3
         var separate = OitPipelines.chunkMlab(mode, false);
         var indirect = OitPipelines.chunkMlab(mode, true);
         pass.setUniform("Sampler0", ChunkReplayData.textureView(), TerrainAtlasFilter.sampler());

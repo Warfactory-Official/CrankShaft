@@ -2,7 +2,15 @@ package dev.engine_room.flywheel.backend.engine;
 
 import dev.engine_room.flywheel.backend.BackendDebugFlags;
 import dev.engine_room.flywheel.backend.NoiseTextures;
+#if MC >= 26.4
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import net.minecraft.client.renderer.pipeline.RenderPipelines;
+import net.minecraft.client.renderer.pipeline.variant.BlockRenderPipelineVariant;
+import net.minecraft.client.renderer.pipeline.variant.EntityRenderPipelineVariant;
+import net.minecraft.client.renderer.pipeline.variant.ItemRenderPipelineVariant;
+#else
 import net.minecraft.client.renderer.RenderPipelines;
+#endif
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
 import org.jspecify.annotations.Nullable;
@@ -63,6 +71,24 @@ public final class BerTranslucentCapture {
      */
     @Nullable
     public static BerFamily familyOf(PreparedRenderType renderType) {
+        #if MC >= 26.4
+        var pipeline = renderType.pipelineProvider().apply(null);
+        if (pipeline == Translucent.ENTITY) {
+            return BerFamily.ENTITY;
+        }
+        if (pipeline == Translucent.ITEM || pipeline == Translucent.ENTITY_CULL) {
+            return BerFamily.ITEM;
+        }
+        if (pipeline == Translucent.ENTITY_EMISSIVE) {
+            return BerFamily.ENTITY_EMISSIVE;
+        }
+        if (pipeline == Translucent.BLOCK) {
+            return BerFamily.MOVING_BLOCK;
+        }
+        if (pipeline == Translucent.BEACON_BEAM) {
+            return BerFamily.BEAM;
+        }
+        #else
         var pipeline = renderType.pipeline();
         if (pipeline == RenderPipelines.ENTITY_TRANSLUCENT) {
             return BerFamily.ENTITY;
@@ -81,6 +107,7 @@ public final class BerTranslucentCapture {
         if (pipeline == RenderPipelines.BEACON_BEAM_TRANSLUCENT) {
             return BerFamily.BEAM;
         }
+        #endif
         return null;
     }
 
@@ -143,4 +170,22 @@ public final class BerTranslucentCapture {
 
     public record CapturedDraw(PreparedRenderType renderType, StagedVertexBuffer.ExecuteInfo info) {
     }
+    #if MC >= 26.4
+
+    // 26.4: the non-OIT pipelines of the 26.3 constants; vanilla caches dynamic pipelines for the process.
+    private static final class Translucent {
+        static final RenderPipeline ENTITY = RenderPipelines.entity(
+                new RenderPipelines.EntityParameters(EntityRenderPipelineVariant.TRANSLUCENT, null));
+        static final RenderPipeline ENTITY_CULL = RenderPipelines.entity(
+                new RenderPipelines.EntityParameters(EntityRenderPipelineVariant.TRANSLUCENT_CULL, null));
+        static final RenderPipeline ENTITY_EMISSIVE = RenderPipelines.entity(
+                new RenderPipelines.EntityParameters(EntityRenderPipelineVariant.TRANSLUCENT_EMISSIVE, null));
+        static final RenderPipeline ITEM = RenderPipelines.item(
+                new RenderPipelines.ItemParameters(ItemRenderPipelineVariant.TRANSLUCENT, null));
+        static final RenderPipeline BLOCK = RenderPipelines.block(
+                new RenderPipelines.BlockParameters(BlockRenderPipelineVariant.TRANSLUCENT, null));
+        static final RenderPipeline BEACON_BEAM = RenderPipelines.beaconBeam(
+                new RenderPipelines.BeaconBeamParameters(true, null));
+    }
+    #endif
 }

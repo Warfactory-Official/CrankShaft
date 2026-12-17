@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import dev.engine_room.flywheel.compat.backend.GameTexture;
 #if MC < 26.3
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -8,7 +9,6 @@ import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import dev.engine_room.flywheel.backend.OitConfig;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureManager;
 #endif
 import com.mojang.renderpearl.api.commands.CommandEncoder;
@@ -46,21 +46,33 @@ final class VkWaveletOitChain extends VkOitChain {
     }
 
     static void writeOitReads(VkDescriptorWriter writer, VkOitRenderer.OitFrame f, OitMode mode, boolean folded) {
-        boolean bindless = VkPrograms.bindlessTexturesEnabled();
+        writeOitReads(writer, f, mode, folded, VkPrograms.bindlessTexturesEnabled());
+    }
+
+    // {@code slots}: the reserved bindless slots hold the reads.
+    private static void writeOitReads(VkDescriptorWriter writer, VkOitRenderer.OitFrame f, OitMode mode,
+                                      boolean folded, boolean slots) {
         if (folded) {
             writer.inputAttachment(14, f.depthRangeView());
-        } else if (!bindless) {
+        } else if (!slots) {
             writer.sampler(14, f.depthRangeView(), f.oitSampler());
         }
         if (mode == OitMode.EVALUATE) {
             for (int i = 0; i < 4; i++) {
                 if (folded) {
                     writer.inputAttachment(24 + i, f.coefficientViews()[i]);
-                } else if (!bindless) {
+                } else if (!slots) {
                     writer.sampler(24 + i, f.coefficientViews()[i], f.oitSampler());
                 }
             }
         }
+    }
+
+    // A raw producer window's reads, bound with it: the reserved slots hold only the main chain's.
+    private static void rawReads(VkDescriptorWriter writer, VkOitRenderer.OitFrame f, OitMode mode, boolean folded) {
+        if (mode == OitMode.DEPTH_RANGE) return;
+        writer.sampler(15, f.blueNoiseView(), f.blueNoiseSampler());
+        writeOitReads(writer, f, mode, folded, false);
     }
 
     private static void setFoldedLocations(VkCommandBuffer cmd, OitMode mode) {
@@ -148,6 +160,11 @@ final class VkWaveletOitChain extends VkOitChain {
                             bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
                             m.drawOitProducerGeometry(owner.commandBuffer(), OitMode.EVALUATE, frame, false, true);
                         }
+                        if (owner.phase() == VkNativeOitPass.Phase.EMISSION_MAIN) {
+                            in.producers().draw(owner.commandBuffer(), OitMode.EVALUATE, null, true,
+                                    VkRawOitPass.Route.EMISSION,
+                                    writer -> rawReads(writer, frame, OitMode.EVALUATE, false), null);
+                        }
                         nativeReplay.replayVulkanCategory(owner, null, null, framebuffer, in.nativeFrame());
                     });
             return;
@@ -162,6 +179,8 @@ final class VkWaveletOitChain extends VkOitChain {
                 bindInstances(cmd, in.vertexVk(), in.indexVk());
                 m.drawOitProducerGeometry(cmd, OitMode.EVALUATE, frame, false, true);
             }
+            in.producers().draw(cmd, OitMode.EVALUATE, null, true, VkRawOitPass.Route.EMISSION,
+                    writer -> rawReads(writer, frame, OitMode.EVALUATE, false), null);
             VkContext.popLabel(cmd);
         } finally {
             FlwPassBarrier.clear();
@@ -205,6 +224,8 @@ final class VkWaveletOitChain extends VkOitChain {
                     bindInstances(cmd, in.vertexVk(), in.indexVk());
                     m.drawOitProducerGeometry(cmd, mode, frame, false, false);
                 }
+                in.producers().draw(cmd, mode, null, false, VkRawOitPass.Route.SEPARATE,
+                        writer -> rawReads(writer, frame, mode, false), null);
 
                 boolean hasBer = replay.ber() != null && !replay.ber().isEmpty();
                 boolean replays = replay.chunks() != null || replay.terrain() != null || hasBer;
@@ -379,11 +400,9 @@ final class VkWaveletOitChain extends VkOitChain {
         } finally {
             KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
         }
-        memoryBarrier(cmd,
-                VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK10.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK10.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
-                VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                VK10.VK_ACCESS_SHADER_READ_BIT | VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        publish(cmd, VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                        | VK10.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         VkContext.popLabel(cmd);
         VkContext.submitCommands(cmd);
     }
@@ -422,9 +441,9 @@ final class VkWaveletOitChain extends VkOitChain {
         } finally {
             KHRDynamicRendering.vkCmdEndRenderingKHR(cmd);
         }
-        memoryBarrier(cmd, VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK10.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK10.VK_ACCESS_SHADER_READ_BIT);
+        publish(cmd, VK10.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                        | VK10.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         VkContext.popLabel(cmd);
         VkContext.submitCommands(cmd);
     }
@@ -450,6 +469,11 @@ final class VkWaveletOitChain extends VkOitChain {
                     } else if (in.hasInstanceOit() && phase.main()) {
                         bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
                         m.drawOitProducerGeometry(owner.commandBuffer(), phase.mode(), frame[0], true, false);
+                    }
+                    if (phase.main()) {
+                        var current = frame[0];
+                        in.producers().draw(owner.commandBuffer(), phase.mode(), null, false, VkRawOitPass.Route.FOLDED,
+                                writer -> rawReads(writer, current, phase.mode(), true), null);
                     }
                     replay.replayVulkanCategory(owner, null, null, framebuffer, in.nativeFrame());
                     if (phase == VkNativeOitPass.Phase.CULL_BOUNDS) frame[0] = withCulledBounds(frame[0]);
@@ -478,6 +502,8 @@ final class VkWaveletOitChain extends VkOitChain {
             bindInstances(cmd, in.vertexVk(), in.indexVk());
             m.drawOitProducerGeometry(cmd, mode, frame, true, false);
         }
+        in.producers().draw(cmd, mode, null, false, VkRawOitPass.Route.FOLDED, writer -> rawReads(writer, frame, mode, true),
+                null);
         if (replay.terrain() instanceof VkFoldedOitReplay terrain) {
             terrain.replayFolded(cmd, mode, framebuffer, replay.lightmapView(), replay.blueNoiseView(),
                     replay.loSampler(), replay.oitSampler(), replay.noiseSampler());
@@ -647,7 +673,7 @@ final class VkWaveletOitChain extends VkOitChain {
 
     private void drawFoldedWeatherRange(VkCommandBuffer cmd, OitMode mode, VkOitRenderer.OitFrame frame,
                                         FabulousCaptures fab,
-                                        VkGraphicsPipeline pipeline, AbstractTexture texture, int startColumn,
+                                        VkGraphicsPipeline pipeline, GameTexture texture, int startColumn,
                                         int columnCount, boolean nonDepthRange) {
         if (columnCount == 0) {
             return;

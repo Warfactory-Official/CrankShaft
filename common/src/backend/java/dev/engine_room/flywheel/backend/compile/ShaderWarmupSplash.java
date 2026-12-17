@@ -5,8 +5,13 @@ import dev.engine_room.flywheel.backend.vk.VkContext;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+#if MC >= 26.4
+import net.minecraft.client.gui.GuiPipeline;
+#endif
 import net.minecraft.client.gui.screens.LoadingOverlay;
+#if MC < 26.4
 import net.minecraft.client.renderer.RenderPipelines;
+#endif
 import net.minecraft.util.ARGB;
 import net.minecraft.util.Mth;
 
@@ -67,10 +72,11 @@ public final class ShaderWarmupSplash {
         int logoHeightHalf = (int) (logoHeight * 0.5);
         int logoWidthHalf = (int) (logoHeight * 2.0);
         int logoY = height / 2 - logoHeightHalf;
-        graphics.blit(RenderPipelines.MOJANG_LOGO, LoadingOverlay.MOJANG_STUDIOS_LOGO_LOCATION, centerX - logoWidthHalf,
-                logoY, -0.0625F, 0.0F, logoWidthHalf, (int) logoHeight, 120, 60, 120, 120, WHITE);
-        graphics.blit(RenderPipelines.MOJANG_LOGO, LoadingOverlay.MOJANG_STUDIOS_LOGO_LOCATION, centerX, logoY,
-                0.0625F, 60.0F, logoWidthHalf, (int) logoHeight, 120, 60, 120, 120, WHITE);
+        var logo = #if MC >= 26.4 GuiPipeline.MOJANG_LOGO #else RenderPipelines.MOJANG_LOGO #endif;
+        graphics.blit(logo, LoadingOverlay.MOJANG_STUDIOS_LOGO_LOCATION, centerX - logoWidthHalf, logoY, -0.0625F, 0.0F,
+                logoWidthHalf, (int) logoHeight, 120, 60, 120, 120, WHITE);
+        graphics.blit(logo, LoadingOverlay.MOJANG_STUDIOS_LOGO_LOCATION, centerX, logoY, 0.0625F, 60.0F, logoWidthHalf,
+                (int) logoHeight, 120, 60, 120, 120, WHITE);
 
         int x0 = centerX - logoWidthHalf;
         int x1 = centerX + logoWidthHalf;
@@ -84,8 +90,8 @@ public final class ShaderWarmupSplash {
             bar(graphics, x0, y0, x1, y1, 0);
             int center = (int) ((System.nanoTime() - start) / INTERVAL % 120) - 10;
             int span = x1 - x0 - 4;
-            graphics.fill(x0 + 2 + (int) (span * Mth.clamp((center - 10) / 100F, 0, 1)), y0 + 2,
-                    x0 + 2 + (int) (span * Mth.clamp((center + 10) / 100F, 0, 1)), y1 - 2, WHITE);
+            graphics.fill(x0 + 2 + (int) (span * Math.clamp((center - 10) / 100F, 0, 1)), y0 + 2,
+                    x0 + 2 + (int) (span * Math.clamp((center + 10) / 100F, 0, 1)), y1 - 2, WHITE);
         }
         Font font = minecraft.font;
         String prefix = VkContext.isVulkanHost() ? "CrankShaft compilation " : "CrankShaft programs ";

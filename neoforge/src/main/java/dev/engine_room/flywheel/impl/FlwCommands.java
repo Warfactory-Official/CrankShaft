@@ -2,8 +2,6 @@ package dev.engine_room.flywheel.impl;
 
 import com.mojang.brigadier.Command;
 
-import com.mojang.brigadier.arguments.BoolArgumentType;
-import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import dev.engine_room.flywheel.api.backend.Backend;
 import dev.engine_room.flywheel.api.backend.BackendManager;
@@ -15,6 +13,8 @@ import dev.engine_room.flywheel.backend.compile.LightSmoothness;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDebug;
 import dev.engine_room.flywheel.backend.engine.uniform.DebugMode;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
+import dev.engine_room.flywheel.compat.lib.BooleanArgument;
+import dev.engine_room.flywheel.compat.lib.IntegerArgument;
 import dev.engine_room.flywheel.impl.compat.SodiumCompat;
 import net.minecraft.client.Minecraft;
 import net.minecraft.commands.CommandSourceStack;
@@ -61,7 +61,7 @@ public final class FlwCommands {
                                                                actualIdStr));
                                                return Command.SINGLE_SUCCESS;
                                            }))
-                             .then(Commands.argument("id", BackendArgument.INSTANCE)
+                             .then(Commands.argument("id", BackendArgument.ARGUMENT)
                                            .executes(context -> {
                                                Backend requestedBackend = context.getArgument("id", Backend.class);
                                                String requestedIdStr = Backend.REGISTRY.getIdOrThrow(requestedBackend)
@@ -114,7 +114,7 @@ public final class FlwCommands {
                                            })));
 
         command.then(Commands.literal("lightSmoothness")
-                             .then(Commands.argument("mode", LightSmoothnessArgument.INSTANCE)
+                             .then(Commands.argument("mode", LightSmoothnessArgument.ARGUMENT)
                                            .executes(context -> {
                                                LightSmoothness oldValue = NeoForgeFlwConfig.INSTANCE.lightSmoothness();
                                                LightSmoothness newValue = context.getArgument("mode",
@@ -195,9 +195,9 @@ public final class FlwCommands {
         }
         oit.then(modeCmd);
         oit.then(Commands.literal("layers")
-                         .then(Commands.argument("n", IntegerArgumentType.integer(0, OitConfig.MAX_LAYERS))
+                         .then(Commands.argument("n", IntegerArgument.integer(0, OitConfig.MAX_LAYERS))
                                        .executes(context -> {
-                                           int n = IntegerArgumentType.getInteger(context, "n");
+                                           int n = IntegerArgument.getInteger(context, "n");
                                            var mode = OitConfig.setLayersForEffective(n);
                                            if (mode == null) {
                                                sendFailure(context.getSource(),
@@ -215,9 +215,9 @@ public final class FlwCommands {
                          }));
         #if MC < 26.3
         oit.then(Commands.literal("exactweather")
-                         .then(Commands.argument("value", BoolArgumentType.bool())
+                         .then(Commands.argument("value", BooleanArgument.bool())
                                        .executes(context -> {
-                                           OitConfig.setExactFabulous(BoolArgumentType.getBool(context, "value"));
+                                           OitConfig.setExactFabulous(BooleanArgument.getBool(context, "value"));
                                            sendMessage(context.getSource(), OitConfig.statusComponent());
                                            return Command.SINGLE_SUCCESS;
                                        })));
@@ -230,7 +230,7 @@ public final class FlwCommands {
 
         debug.then(Commands.literal("crumbling")
                            .then(Commands.argument("pos", BlockPosArgument.blockPos())
-                                         .then(Commands.argument("stage", IntegerArgumentType.integer(0, 9))
+                                         .then(Commands.argument("stage", IntegerArgument.integer(0, 9))
                                                        .executes(context -> {
                                                            Entity executor = context.getSource()
                                                                                     .getEntity();
@@ -240,7 +240,7 @@ public final class FlwCommands {
                                                            }
 
                                                            BlockPos pos = BlockPosArgument.getBlockPos(context, "pos");
-                                                           int value = IntegerArgumentType.getInteger(context, "stage");
+                                                           int value = IntegerArgument.getInteger(context, "stage");
 
                                                            executor.level()
                                                                    .destroyBlockProgress(executor.getId(), pos, value);
@@ -249,7 +249,7 @@ public final class FlwCommands {
                                                        }))));
 
         debug.then(Commands.literal("shader")
-                           .then(Commands.argument("mode", DebugModeArgument.INSTANCE)
+                           .then(Commands.argument("mode", DebugModeArgument.ARGUMENT)
                                          .executes(context -> {
                                              DebugMode mode = context.getArgument("mode", DebugMode.class);
                                              FrameUniforms.debugMode(mode);

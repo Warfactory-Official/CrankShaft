@@ -17,6 +17,9 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuSampler;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import com.mojang.renderpearl.backend.vulkan.VulkanRenderPass;
 import com.mojang.renderpearl.backend.vulkan.checkpoints.CheckpointExtension;
+#if MC >= 26.4
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+#endif
 #if MC >= 26.3
 import com.mojang.renderpearl.frontend.FrontendGpuDevice;
 import com.mojang.renderpearl.frontend.FrontendRenderPass;
@@ -29,15 +32,25 @@ import dev.engine_room.flywheel.backend.compile.VkCompilationTasks;
 import dev.engine_room.flywheel.backend.compile.VkPrograms;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkBindlessTable;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorHeap;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.vk.shader.VkGraphicsPipeline;
+#endif
 import dev.engine_room.flywheel.backend.vk.shader.VkShaderCompiler;
 import net.minecraft.client.Minecraft;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
+#if MC >= 26.4
+import java.util.HashMap;
+import java.util.Map;
+#endif
 import java.util.Objects;
 
 public final class VkContext {
+    #if MC >= 26.4
+    private static final Map<RenderPassLayout.Subpass, VkGraphicsPipeline.Subpass> SUBPASSES = new HashMap<>();
+    #endif
     private static boolean labelsUnavailable;
 
     private VkContext() {
@@ -125,6 +138,44 @@ public final class VkContext {
         #endif
     }
 
+    #if MC >= 26.4
+    /**
+     * The device-lifetime render pass Minecraft begins for {@code layout}'s passes, compatible with every load/store
+     * permutation of it.
+     */
+    public static long vkRenderPass(RenderPassLayout layout) {
+        return device().renderpassCache().getRenderPass(layout);
+    }
+
+    /**
+     * Render thread: {@link #subpass(RenderPassLayout.Subpass)} of the open pass's active subpass.
+     */
+    public static VkGraphicsPipeline.Subpass subpass(RenderPass pass) {
+        return subpass(pass.activeSubpass());
+    }
+
+    /**
+     * Render thread: the raw-pipeline compatibility of {@code subpass}, one instance per compatible subpass. A raw
+     * pipeline's blend {@code i} writes color attachment {@code i}; attachments past its blends are not written.
+     */
+    public static VkGraphicsPipeline.Subpass subpass(RenderPassLayout.Subpass subpass) {
+        return SUBPASSES.computeIfAbsent(subpass, key -> {
+            var formats = key.renderPassLayout().attachmentFormats();
+            int[] colorFormats = new int[key.colorAttachments().size()];
+            int[] sources = new int[colorFormats.length];
+            for (int i = 0; i < colorFormats.length; i++) {
+                int attachment = key.colorAttachments().getByte(i);
+                colorFormats[i] = attachment < 0 ? VK12.VK_FORMAT_UNDEFINED : VulkanConst.toVk(formats.get(attachment));
+                sources[i] = i;
+            }
+            int depthFormat = key.depthStencilAttachment() < 0 ? VK12.VK_FORMAT_UNDEFINED
+                    : VulkanConst.toVk(formats.get(key.depthStencilAttachment()));
+            return new VkGraphicsPipeline.Subpass(vkRenderPass(key.renderPassLayout()), key.index(), depthFormat,
+                    colorFormats, sources);
+        });
+    }
+    #endif
+
     public static void deferDestroy(Destroyable destroyable) {
         if (VkCompilationTasks.deferCleanup(destroyable)) return;
         encoder().queueForDestroy(destroyable);
@@ -138,6 +189,9 @@ public final class VkContext {
         VK12.vkDeviceWaitIdle(vkDevice());
         #if MC >= 26.3
         RenderPipelineCompiler.reset();
+        #endif
+        #if MC >= 26.4
+        SUBPASSES.clear();
         #endif
         VkPrograms.kill();
         VkShaderCompiler.shutdown();

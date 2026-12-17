@@ -12,7 +12,7 @@ import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.GlSampler;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDrawDispatcher;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainMeshDrawStrategy;
@@ -67,12 +67,12 @@ public final class GlPrimaryTerrainRasterizer implements TerrainMeshDrawStrategy
 
     // An earlier pass may leave a partial color mask.
     private static void setupOpaqueState() {
-        GlStateManager._colorMask(ColorTargetState.WRITE_ALL);
-        GlStateManager._disableBlend(0);
-        GlStateManager._enableDepthTest();
-        GlStateManager._depthFunc(GL11C.GL_GEQUAL);
-        GlStateManager._depthMask(true);
-        GlStateManager._enableCull();
+        GlStateOps._colorMask(ColorTargetState.WRITE_ALL);
+        GlStateOps._disableBlend(0);
+        GlStateOps._enableDepthTest();
+        GlStateOps._depthFunc(GL11C.GL_GEQUAL);
+        GlStateOps._depthMask(true);
+        GlStateOps._enableCull();
     }
 
     // Read everything synchronously off the dispatcher's public fields -- do not cache the instance (its fields mutate per pass).
@@ -114,7 +114,7 @@ public final class GlPrimaryTerrainRasterizer implements TerrainMeshDrawStrategy
             TerrainOverlayDraw.unbindGl();
             GL33C.glBindSampler(UNIT_ATLAS, 0);
             GL33C.glBindSampler(UNIT_LIGHTMAP, 0);
-            GlStateManager._activeTexture(GL13C.GL_TEXTURE0);
+            GlStateOps._activeTexture(GL13C.GL_TEXTURE0);
         }
     }
 

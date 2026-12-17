@@ -127,7 +127,7 @@ public class ExperienceOrbVisual extends AbstractEntityVisual<ExperienceOrb> imp
     private int orbLight(float partialTick) {
         BlockPos pos = BlockPos.containing(entity.getLightProbePosition(partialTick));
         int blockLight = entity.isOnFire() ? 15 : level.getBrightness(LightLayer.BLOCK, pos);
-        blockLight = Mth.clamp(blockLight + 7, 0, 15);
+        blockLight = Math.clamp(blockLight + 7, 0, 15);
         int skyLight = level.getBrightness(LightLayer.SKY, pos);
         return LightCoordsUtil.pack(blockLight, skyLight);
     }

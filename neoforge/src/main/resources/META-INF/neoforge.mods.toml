@@ -52,6 +52,12 @@ versionRange = "${sodium_neoforge_range}"
 side = "CLIENT"
 
 [[dependencies.crankshaft]]
+modId = "distanthorizons"
+type = "optional"
+versionRange = "[3.4.0,)"
+side = "CLIENT"
+
+[[dependencies.crankshaft]]
 modId = "entityculling"
 type = "optional"
 versionRange = "[1.12.0,)"

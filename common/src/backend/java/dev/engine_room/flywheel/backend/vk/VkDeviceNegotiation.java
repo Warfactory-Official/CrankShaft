@@ -107,11 +107,15 @@ public final class VkDeviceNegotiation {
             VkPhysicalDeviceFeatures features10 = features2.features();
             VkCaps.SHADER_FLOAT64_SUPPORTED = features10.shaderFloat64();
             VkCaps.SHADER_CLIP_DISTANCE_SUPPORTED = features10.shaderClipDistance();
+            VkCaps.GEOMETRY_SHADER_SUPPORTED = features10.geometryShader();
             VkCaps.DRAW_INDIRECT_FIRST_INSTANCE_SUPPORTED = features10.drawIndirectFirstInstance();
             VkCaps.DRAW_INDIRECT_COUNT_SUPPORTED = features12.drawIndirectCount();
             VkCaps.BUFFER_DEVICE_ADDRESS_SUPPORTED = features12.bufferDeviceAddress();
             VkCaps.FRAGMENT_STORES_AND_ATOMICS_SUPPORTED = features10.fragmentStoresAndAtomics();
             VkCaps.INDEPENDENT_BLEND_SUPPORTED = features10.independentBlend();
+            VkCaps.DEPTH_CLAMP_SUPPORTED = features10.depthClamp();
+            VkCaps.VERTEX_STORES_AND_ATOMICS_SUPPORTED = features10.vertexPipelineStoresAndAtomics();
+            VkCaps.STORAGE_IMAGE_EXTENDED_FORMATS_SUPPORTED = features10.shaderStorageImageExtendedFormats();
             shaderInt64 = features10.shaderInt64();
             shaderInt16 = features10.shaderInt16();
             storageBuffer16BitAccess = features11.storageBuffer16BitAccess();
@@ -235,12 +239,20 @@ public final class VkDeviceNegotiation {
                 "drawIndirectFirstInstance", VkPhysicalDeviceFeatures.DRAWINDIRECTFIRSTINSTANCE);
         request(vulkanFeatures, VkCaps.SHADER_FLOAT64_SUPPORTED, VK10_FEATURES_STRUCT,
                 "shaderFloat64", VkPhysicalDeviceFeatures.SHADERFLOAT64);
+        request(vulkanFeatures, VkCaps.GEOMETRY_SHADER_SUPPORTED, VK10_FEATURES_STRUCT,
+                "geometryShader", VkPhysicalDeviceFeatures.GEOMETRYSHADER);
         request(vulkanFeatures, VkCaps.SHADER_CLIP_DISTANCE_SUPPORTED, VK10_FEATURES_STRUCT,
                 "shaderClipDistance", VkPhysicalDeviceFeatures.SHADERCLIPDISTANCE);
         request(vulkanFeatures, VkCaps.FRAGMENT_STORES_AND_ATOMICS_SUPPORTED, VK10_FEATURES_STRUCT,
                 "fragmentStoresAndAtomics", VkPhysicalDeviceFeatures.FRAGMENTSTORESANDATOMICS);
         request(vulkanFeatures, VkCaps.INDEPENDENT_BLEND_SUPPORTED, VK10_FEATURES_STRUCT,
                 "independentBlend", VkPhysicalDeviceFeatures.INDEPENDENTBLEND);
+        request(vulkanFeatures, VkCaps.DEPTH_CLAMP_SUPPORTED, VK10_FEATURES_STRUCT,
+                "depthClamp", VkPhysicalDeviceFeatures.DEPTHCLAMP);
+        request(vulkanFeatures, VkCaps.VERTEX_STORES_AND_ATOMICS_SUPPORTED, VK10_FEATURES_STRUCT,
+                "vertexPipelineStoresAndAtomics", VkPhysicalDeviceFeatures.VERTEXPIPELINESTORESANDATOMICS);
+        request(vulkanFeatures, VkCaps.STORAGE_IMAGE_EXTENDED_FORMATS_SUPPORTED, VK10_FEATURES_STRUCT,
+                "shaderStorageImageExtendedFormats", VkPhysicalDeviceFeatures.SHADERSTORAGEIMAGEEXTENDEDFORMATS);
         request(vulkanFeatures, VkCaps.DRAW_INDIRECT_COUNT_SUPPORTED, VK12_FEATURES_STRUCT,
                 "drawIndirectCount", VkPhysicalDeviceVulkan12Features.DRAWINDIRECTCOUNT);
         request(vulkanFeatures, VkCaps.BUFFER_DEVICE_ADDRESS_SUPPORTED, VK12_FEATURES_STRUCT,
@@ -387,11 +399,18 @@ public final class VkDeviceNegotiation {
         VkCaps.SHADER_FLOAT64_NEGOTIATED = success && VkCaps.SHADER_FLOAT64_SUPPORTED && features10.shaderFloat64();
         VkCaps.SHADER_CLIP_DISTANCE_NEGOTIATED = success && VkCaps.SHADER_CLIP_DISTANCE_SUPPORTED
                 && features10.shaderClipDistance();
+        VkCaps.GEOMETRY_SHADER_NEGOTIATED = success && VkCaps.GEOMETRY_SHADER_SUPPORTED
+                && features10.geometryShader();
         VkCaps.DRAW_INDIRECT_FIRST_INSTANCE_NEGOTIATED = success && VkCaps.DRAW_INDIRECT_FIRST_INSTANCE_SUPPORTED
                 && features10.drawIndirectFirstInstance();
         VkCaps.FRAGMENT_STORES_AND_ATOMICS_NEGOTIATED = success && VkCaps.FRAGMENT_STORES_AND_ATOMICS_SUPPORTED
                 && features10.fragmentStoresAndAtomics();
         VkCaps.INDEPENDENT_BLEND_NEGOTIATED = success && VkCaps.INDEPENDENT_BLEND_SUPPORTED && features10.independentBlend();
+        VkCaps.DEPTH_CLAMP_NEGOTIATED = success && VkCaps.DEPTH_CLAMP_SUPPORTED && features10.depthClamp();
+        VkCaps.VERTEX_STORES_AND_ATOMICS_NEGOTIATED = success && VkCaps.VERTEX_STORES_AND_ATOMICS_SUPPORTED
+                && features10.vertexPipelineStoresAndAtomics();
+        VkCaps.STORAGE_IMAGE_EXTENDED_FORMATS_NEGOTIATED = success && VkCaps.STORAGE_IMAGE_EXTENDED_FORMATS_SUPPORTED
+                && features10.shaderStorageImageExtendedFormats();
         VkCaps.DRAW_INDIRECT_COUNT_NEGOTIATED = success && VkCaps.DRAW_INDIRECT_COUNT_SUPPORTED
                 && enabled(createInfo, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                 VkPhysicalDeviceVulkan12Features.DRAWINDIRECTCOUNT);
@@ -431,6 +450,16 @@ public final class VkDeviceNegotiation {
                 && enabled(createInfo,
                 KHRDynamicRenderingLocalRead.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
                 VkPhysicalDeviceDynamicRenderingLocalReadFeatures.DYNAMICRENDERINGLOCALREAD);
+        VkCaps.DYNAMIC_RENDERING_NEGOTIATED = success
+                && nameChainContainsExtension(createInfo, KHRDynamicRendering.VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)
+                && enabled(createInfo, KHRDynamicRendering.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR,
+                VkPhysicalDeviceDynamicRenderingFeatures.DYNAMICRENDERING);
+        VkCaps.PUSH_DESCRIPTOR_NEGOTIATED = success
+                && nameChainContainsExtension(createInfo, KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+        if (success && !(VkCaps.DYNAMIC_RENDERING_NEGOTIATED && VkCaps.PUSH_DESCRIPTOR_NEGOTIATED)) {
+            FlwBackend.LOGGER.warn("Vulkan engine backends unavailable: device lacks VK_KHR_dynamic_rendering or "
+                    + "VK_KHR_push_descriptor");
+        }
         VkCaps.FRAGMENT_SHADER_INTERLOCK_NEGOTIATED = success && VkCaps.FRAGMENT_SHADER_INTERLOCK_SUPPORTED
                 && VkCaps.FRAGMENT_STORES_AND_ATOMICS_NEGOTIATED
                 && enabled(createInfo,

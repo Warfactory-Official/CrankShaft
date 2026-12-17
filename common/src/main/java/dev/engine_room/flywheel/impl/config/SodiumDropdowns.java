@@ -266,8 +266,13 @@ public final class SodiumDropdowns {
         }
 
         @Override
+        #if MC >= 26.4
+        public void extractRenderState(GuiGraphicsExtractor graphics) {
+            super.extractRenderState(graphics);
+        #else
         public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
             super.extractRenderState(graphics, mouseX, mouseY, delta);
+        #endif
             if (getOption().shouldHideControl() || isResetOverlayActive()) return;
             var enabled = getOption().isEnabled();
             var selected = choices.selected();

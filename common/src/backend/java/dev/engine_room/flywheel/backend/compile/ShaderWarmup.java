@@ -21,6 +21,12 @@ import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
 import dev.engine_room.flywheel.backend.engine.indirect.MeshVisualDrawManager;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 import dev.engine_room.flywheel.backend.engine.indirect.OitPipelines;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.ChunkReplayData;
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+import dev.engine_room.flywheel.backend.engine.indirect.VkNativeOitPass;
+import dev.engine_room.flywheel.backend.vk.shader.VkGraphicsPipeline;
+#endif
 #if MC < 26.3
 import dev.engine_room.flywheel.backend.engine.indirect.FabulousOitPipelines;
 #endif
@@ -398,7 +404,9 @@ public final class ShaderWarmup {
         List<OitInsertMode> insertModes = insertModes();
         if (portableCoverage) {
             if (insertModes.isEmpty()) {
+                #if MC < 26.4
                 warmWaveletFullscreen();
+                #endif
                 warmWaveletReplays(SodiumClassLoadCheck.PRESENT);
             } else {
                 warmInsertReplays(insertModes, SodiumClassLoadCheck.PRESENT);
@@ -444,6 +452,8 @@ public final class ShaderWarmup {
         return out;
     }
 
+    // 26.4: vanilla composites depth bins; it precompiles its cull and composite pipelines for its OIT subpasses.
+    #if MC < 26.4
     private static void warmWaveletFullscreen() {
         OitPipelines.composite(false);
         OitPipelines.composite(true);
@@ -451,11 +461,19 @@ public final class ShaderWarmup {
         OitPipelines.oitDepth();
         if (OitFramebuffer.SPLIT_INSTANCE_BOUNDS) OitPipelines.boundsMerge();
     }
+    #endif
 
     private static void warmWaveletReplays(boolean sodium) {
+        #if MC >= 26.4
+        // 26.4: vanilla's translucent chunks replay through vanilla's own OIT pipelines.
+        ChunkReplayData.warmDepthBins();
+        DepthBinOit.precompileComposite();
+        #endif
         for (OitMode mode : OitMode.values()) {
             if (mode == OitMode.OFF) continue;
+            #if MC < 26.4
             OitPipelines.warmChunkProducers(mode);
+            #endif
             for (BerFamily family : BerFamily.VALUES) OitPipelines.berProducer(family, mode);
             #if MC < 26.3
             FabulousOitPipelines.layerProducer(mode);
@@ -476,7 +494,11 @@ public final class ShaderWarmup {
                 OitPipelines.mlabNearestDepth();
                 OitPipelines.mlabResolve(mode, false);
                 OitPipelines.mlabResolve(mode, true);
+                #if MC >= 26.4
+                ChunkReplayData.warmInsert(mode);
+                #else
                 OitPipelines.warmChunkMlab(mode);
+                #endif
                 for (BerFamily family : BerFamily.VALUES) OitPipelines.berMlab(family, mode);
                 #if MC < 26.3
                 FabulousOitPipelines.weatherMlab(mode);
@@ -498,7 +520,9 @@ public final class ShaderWarmup {
         boolean sodium = SodiumClassLoadCheck.PRESENT;
         List<OitInsertMode> insertModes = insertModes();
         if (insertModes.isEmpty()) {
+            #if MC < 26.4
             warmWaveletFullscreen();
+            #endif
             warmWaveletReplays(sodium);
         } else {
             warmInsertReplays(insertModes, sodium);
@@ -587,8 +611,24 @@ public final class ShaderWarmup {
         RenderPipelineCompiler.warm(() -> {
             warmNativeResources();
             TerrainOverlayPipelines.warmNative();
+            #if MC >= 26.4
+            // 26.4: vanilla's translucent chunks replay through vanilla's OIT pipelines, adapted for insert.
+            if (insertModes.isEmpty()) {
+                ChunkReplayData.warmDepthBins();
+                DepthBinOit.precompileComposite();
+            }
+            for (OitInsertMode mode : insertModes) ChunkReplayData.warmInsert(mode);
+            #else
             if (insertModes.isEmpty() && !localRead) warmVkReplays();
+            #endif
         });
+        #if MC >= 26.4
+        VkNativeOitPass.prepareSubpasses();
+        // The engine's main color + depth passes (opaque terrain, insert nearest depth) and insert's resolve pass are
+        // renderpearl passes.
+        VkGraphicsPipeline.Subpass colorDepth = VkContext.subpass(NativeOitWarmup.insertSubpass(true));
+        VkGraphicsPipeline.Subpass insertResolve = VkContext.subpass(NativeOitWarmup.resolveSubpass());
+        #endif
         #else
         TerrainOverlayPipelines.warmNative();
         if (insertModes.isEmpty() && !localRead) {
@@ -596,6 +636,7 @@ public final class ShaderWarmup {
         }
         #endif
         jobs.add(() -> {
+            #if MC < 26.4
             if (insertModes.isEmpty()) {
                 oit.compositePipeline(false).handle(colorFormat);
                 oit.compositePipeline(true).handle(colorFormat);
@@ -606,10 +647,20 @@ public final class ShaderWarmup {
                     if (localRead) oit.boundsMergePipeline(true);
                 }
             }
+            #endif
             for (OitInsertMode mode : insertModes) {
                 VkPrograms.optional(ProgramAvailability.insert(mode),
-                        () -> oit.mlabNearestDepthPipeline(mode).handle(colorFormat));
+                        () -> oit.mlabNearestDepthPipeline(mode)
+                                 #if MC >= 26.4 .variant(colorDepth, null) #else .handle(colorFormat) #endif);
             }
+            #if MC >= 26.4
+            if (insertModes.isEmpty()) {
+                for (OitMode mode : OitMode.values()) {
+                    if (mode == OitMode.OFF) continue;
+                    for (BerFamily family : BerFamily.VALUES) oit.berFoldedPipeline(family, mode);
+                }
+            }
+            #else
             if (insertModes.isEmpty() && localRead) {
                 ProgramAvailability.run(ProgramAvailability.Feature.LOCAL_READ, () -> {
                     for (OitMode mode : OitMode.values()) {
@@ -626,13 +677,19 @@ public final class ShaderWarmup {
                     }
                 });
             }
+            #endif
             for (OitInsertMode mode : insertModes) {
                 ProgramAvailability.run(ProgramAvailability.insert(mode), () -> {
+                    #if MC >= 26.4
+                    oit.mlabResolvePipeline(mode, false).variant(insertResolve, null);
+                    oit.mlabResolvePipeline(mode, true).variant(insertResolve, null);
+                    #else
                     oit.mlabResolvePipeline(mode, false).handle(colorFormat);
                     oit.mlabResolvePipeline(mode, true).handle(colorFormat);
                     oit.chunkMlabPipeline(mode);
                     #if MC >= 26.3
                     oit.chunkMlabPipeline(mode, true);
+                    #endif
                     #endif
                     for (BerFamily family : BerFamily.VALUES) oit.berMlabPipeline(family, mode);
                     #if MC < 26.3
@@ -641,13 +698,17 @@ public final class ShaderWarmup {
                 });
             }
         });
-        if (SodiumClassLoadCheck.PRESENT) jobs.add(() -> programs.terrain().warm(programs, colorFormat, insertModes));
+        if (SodiumClassLoadCheck.PRESENT) jobs.add(() -> programs.terrain().warm(programs, colorFormat,
+                #if MC >= 26.4 colorDepth, #endif insertModes));
         jobs.add(() -> {
             for (Material material : materials) {
                 if (OitTransparency.orderIndependent(material)) continue;
                 for (boolean embedded : embeddings.get(material)) {
-                    uber.drawPipeline(material, embedded, smoothness, colorFormat,
+                    var selection = uber.drawPipeline(material, embedded, smoothness, colorFormat,
                             programs.depthFormat());
+                    #if MC >= 26.4
+                    if (selection != null) selection.pipeline().subpassHandle(colorDepth);
+                    #endif
                 }
             }
         });
@@ -655,12 +716,17 @@ public final class ShaderWarmup {
             for (Material material : materials) {
                 if (!OitTransparency.orderIndependent(material)) continue;
                 for (boolean embedded : embeddings.get(material)) {
+                    // 26.4: every producer draws inside vanilla's OIT subpass of its mode.
                     if (OitTransparency.additive(material)) {
-                        uber.oitProducerPipeline(material, embedded, smoothness, OitMode.EVALUATE, false);
+                        uber.oitProducerPipeline(material, embedded, smoothness, OitMode.EVALUATE,
+                                #if MC >= 26.4 true #else false #endif);
                         continue;
                     }
                     for (OitMode mode : OitMode.values()) {
                         if (mode == OitMode.OFF) continue;
+                        #if MC >= 26.4
+                        uber.oitProducerPipeline(material, embedded, smoothness, mode, true);
+                        #else
                         if (localRead) {
                             // Split instance bounds precede the folded passes in a separate floating-point target.
                             if (mode == OitMode.DEPTH_RANGE && OitFramebuffer.SPLIT_INSTANCE_BOUNDS) {
@@ -669,6 +735,7 @@ public final class ShaderWarmup {
                             ProgramAvailability.run(ProgramAvailability.Feature.LOCAL_READ,
                                     () -> uber.oitProducerPipeline(material, embedded, smoothness, mode, true));
                         } else uber.oitProducerPipeline(material, embedded, smoothness, mode, false);
+                        #endif
                     }
                 }
             }
@@ -686,7 +753,10 @@ public final class ShaderWarmup {
         });
         jobs.add(() -> {
             for (InstanceType<?> type : types) {
-                uber.crumblingPipeline(type, smoothness, colorFormat, programs.depthFormat());
+                var crumbling = uber.crumblingPipeline(type, smoothness, colorFormat, programs.depthFormat());
+                #if MC >= 26.4
+                if (crumbling != null) crumbling.subpassHandle(colorDepth);
+                #endif
             }
         });
         boolean meshBackend = VkCaps.MESH_SHADER_NEGOTIATED
@@ -694,26 +764,35 @@ public final class ShaderWarmup {
                 && Backends.VK_MESH_SHADER_ID.equals(Backend.REGISTRY.getIdOrThrow(BackendManager.currentBackend()));
         VkMeshTerrainPrograms meshTerrain = programs.meshTerrain();
         if (meshBackend) jobs.add(() -> ProgramAvailability.run(ProgramAvailability.Feature.MESH,
-                () -> meshTerrain.warm(colorFormat, insertModes)));
+                () -> meshTerrain.warm(colorFormat, #if MC >= 26.4 colorDepth, #endif insertModes)));
         if (meshBackend) jobs.add(() -> ProgramAvailability.run(
                 ProgramAvailability.Feature.MESH, () -> {
                     VkMeshVisualPipelines mesh = programs.meshVisual();
                     mesh.builderPipeline();
                     for (InstanceType<?> type : types) {
-                        mesh.crumblingPipeline(type, colorFormat, programs.depthFormat());
+                        var crumbling = mesh.crumblingPipeline(type, colorFormat, programs.depthFormat());
+                        #if MC >= 26.4
+                        if (crumbling != null) crumbling.subpassHandle(colorDepth);
+                        #endif
                     }
                     for (InstanceType<?> type : types) {
                         for (Material material : materials) {
                             if (!OitTransparency.orderIndependent(material)) {
-                                mesh.solidPipeline(type, material, false, colorFormat,
+                                var solid = mesh.solidPipeline(type, material, false, colorFormat,
                                         programs.depthFormat());
+                                #if MC >= 26.4
+                                if (solid != null) solid.pipeline().subpassHandle(colorDepth);
+                                #endif
                             } else {
                                 if (insertModes.isEmpty() && OitTransparency.additive(material)) {
                                     mesh.oitPipeline(type, material, false, OitMode.EVALUATE, programs.depthFormat(),
-                                            false);
+                                            #if MC >= 26.4 true #else false #endif);
                                 } else if (insertModes.isEmpty()) {
                                     for (OitMode mode : OitMode.values()) {
                                         if (mode == OitMode.OFF) continue;
+                                        #if MC >= 26.4
+                                        mesh.oitPipeline(type, material, false, mode, programs.depthFormat(), true);
+                                        #else
                                         if (localRead) {
                                             if (mode == OitMode.DEPTH_RANGE && OitFramebuffer.SPLIT_INSTANCE_BOUNDS) {
                                                 mesh.oitPipeline(type, material, false, mode, programs.depthFormat(),
@@ -724,6 +803,7 @@ public final class ShaderWarmup {
                                                             programs.depthFormat(), true));
                                         } else mesh.oitPipeline(type, material, false, mode, programs.depthFormat(),
                                                 false);
+                                        #endif
                                     }
                                 }
                                 for (OitInsertMode mode : insertModes) {
@@ -741,6 +821,7 @@ public final class ShaderWarmup {
         #endif
     }
 
+    #if MC < 26.4
     private static void warmVkReplays() {
         for (OitMode mode : OitMode.values()) {
             if (mode == OitMode.OFF) continue;
@@ -752,6 +833,7 @@ public final class ShaderWarmup {
             #endif
         }
     }
+    #endif
 
     public static void retry(ProgramAvailability.Feature feature) {
         RenderSystem.assertOnRenderThread();

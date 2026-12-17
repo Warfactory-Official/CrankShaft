@@ -33,11 +33,13 @@ public final class VkAsyncBuilds {
     }
 
     /**
-     * Render thread; builds inside {@code action}, including its loading workers, complete before it returns.
+     * Render thread; pending background builds publish first, so the warm-up's selections find them, and builds
+     * inside {@code action}, including its loading workers, complete before it returns.
      */
     public static void warm(Runnable action) {
         RenderSystem.assertOnRenderThread();
         boolean outer = !warming;
+        if (outer) publish(true);
         warming = true;
         try {
             action.run();
@@ -75,11 +77,15 @@ public final class VkAsyncBuilds {
      */
     public static void poll() {
         RenderSystem.assertOnRenderThread();
+        publish(false);
+    }
+
+    private static void publish(boolean wait) {
         for (Destroyable resource; (resource = CLEANUP.poll()) != null; ) VkContext.deferDestroy(resource);
         RuntimeException failure = null;
         for (int i = 0; i < PENDING.size(); ) {
             Build<?> build = PENDING.get(i);
-            if (!build.future.isDone()) {
+            if (!wait && !build.future.isDone()) {
                 i++;
                 continue;
             }

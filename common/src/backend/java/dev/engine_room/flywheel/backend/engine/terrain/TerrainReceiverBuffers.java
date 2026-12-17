@@ -25,6 +25,9 @@ import java.util.function.BiConsumer;
  * Receiver IDs follow vertex allocations, including arena moves; geometry and index bytes are unchanged.
  */
 public final class TerrainReceiverBuffers {
+    // 26.4: vanilla section geometry is a pulled texel buffer; Sodium keeps vertex buffers.
+    private static final int GEOMETRY_USAGE = GpuBuffer.USAGE_VERTEX
+            #if MC >= 26.4 | GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER #endif;
     private static final Map<GpuBuffer, Storage> BUFFERS = new IdentityHashMap<>();
     private static GpuBuffer zero;
     private static long zeroView;
@@ -36,7 +39,7 @@ public final class TerrainReceiverBuffers {
         if (zero != null) return;
         var bytes = MemoryUtil.memCalloc(4);
         try {
-            zero = RenderSystem.getDevice().createBuffer(() -> "Empty terrain receivers",
+            zero = RenderSystem.getDevice().createBuffer(() -> "flywheel empty terrain receivers",
                     GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST, bytes);
         } finally {
             MemoryUtil.memFree(bytes);
@@ -106,7 +109,8 @@ public final class TerrainReceiverBuffers {
         var from = BUFFERS.get(source.buffer());
         var into = BUFFERS.get(target.buffer());
         if (from == null && into == null) return;
-        if (from == null && (source.buffer().usage() & GpuBuffer.USAGE_VERTEX) == 0) return;
+        // Uploads copy from staging buffers; only geometry-to-geometry copies move receivers.
+        if (from == null && (source.buffer().usage() & GEOMETRY_USAGE) == 0) return;
         int stride = from == null ? into.stride : from.stride;
         if (source.offset() % stride != 0 || target.offset() % stride != 0 || source.length() % stride != 0)
             throw new IllegalStateException("A terrain arena move split a vertex");
@@ -166,7 +170,7 @@ public final class TerrainReceiverBuffers {
             int capacity = Math.max(required, Math.max(256, ids.length * 2));
             ids = Arrays.copyOf(ids, capacity);
             if (buffer != null) retire(buffer, view);
-            buffer = RenderSystem.getDevice().createBuffer(() -> "Terrain receivers",
+            buffer = RenderSystem.getDevice().createBuffer(() -> "flywheel terrain receivers",
                     GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC,
                     capacity * 4L + 4);
             view = texelView(buffer);

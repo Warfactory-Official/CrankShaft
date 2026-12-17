@@ -11,7 +11,11 @@ import net.caffeinemc.mods.sodium.client.gui.options.control.ControlElement;
 import net.caffeinemc.mods.sodium.client.gui.widgets.ScrollableTooltip;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+#if MC >= 26.4
+import net.minecraft.client.gui.GuiPipeline;
+#else
 import net.minecraft.client.renderer.RenderPipelines;
+#endif
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.FormattedText;
 import net.minecraft.resources.Identifier;
@@ -93,9 +97,9 @@ abstract class SodiumTooltipPreviewMixin {
                                       int x, int y, int color, Operation<Void> original) {
         if (flywheel$previewPending) {
             flywheel$previewPending = false;
-            graphics.blit(RenderPipelines.GUI_TEXTURED, flywheel$previewTexture, x, y, 0, 0,
-                    flywheel$previewWidth, flywheel$previewHeight, SodiumOptionTooltips.SCENE_WIDTH,
-                    SodiumOptionTooltips.SCENE_HEIGHT, SodiumOptionTooltips.SCENE_WIDTH,
+            graphics.blit(#if MC >= 26.4 GuiPipeline.TEXTURED #else RenderPipelines.GUI_TEXTURED #endif,
+                    flywheel$previewTexture, x, y, 0, 0, flywheel$previewWidth, flywheel$previewHeight,
+                    SodiumOptionTooltips.SCENE_WIDTH, SodiumOptionTooltips.SCENE_HEIGHT, SodiumOptionTooltips.SCENE_WIDTH,
                     SodiumOptionTooltips.TEXTURE_HEIGHT);
         }
         original.call(graphics, font, text, x, y, color);

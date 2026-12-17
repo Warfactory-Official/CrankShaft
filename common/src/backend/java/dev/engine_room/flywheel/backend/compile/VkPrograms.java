@@ -87,6 +87,8 @@ public class VkPrograms extends AtomicReferenceCounted {
     private final VkOitPipelines oit;
     private final VkMeshVisualPipelines meshVisual = new VkMeshVisualPipelines();
     private final VkTerrainPrograms terrain;
+    private final VkFarPrograms far;
+    private final VkFarPipelines farPipelines = new VkFarPipelines();
     private final ProgramVersions<VkAsyncBuilds.Build<?>[]> cull = new ProgramVersions<>(VkAsyncBuilds.GROUP);
     private final Map<GpuProgramKey, VkComputePipeline> gpuComputePipelines = new HashMap<>();
     private final @Nullable VkMeshTerrainPrograms meshTerrain;
@@ -111,6 +113,7 @@ public class VkPrograms extends AtomicReferenceCounted {
         uber = new VkUberPipelines(depthFormat);
         oit = new VkOitPipelines(depthFormat, VkContext.mainColorFormat());
         terrain = new VkTerrainPrograms(sources, depthFormat);
+        far = new VkFarPrograms(sources);
         hiZRoute = VkCaps.MULTI_MIP_HIZ && ProgramAvailability.allows(ProgramAvailability.Feature.HIZ_MULTI)
                 ? HiZRoute.MULTI_MIP
                 : VkCaps.SINGLE_MIP_HIZ && ProgramAvailability.allows(ProgramAvailability.Feature.HIZ_SINGLE)
@@ -384,6 +387,14 @@ public class VkPrograms extends AtomicReferenceCounted {
         return terrain;
     }
 
+    public VkFarPrograms far() {
+        return far;
+    }
+
+    public VkFarPipelines farPipelines() {
+        return farPipelines;
+    }
+
     /**
      * The newest instance type snapshot's cull pipelines (pass 1 and pass 2) once both are built, null before the
      * first; builds the current snapshot's. Instances of later types get arbitrary visibility.
@@ -600,6 +611,8 @@ public class VkPrograms extends AtomicReferenceCounted {
             downsampleSecondSmallPipeline.delete();
             downsampleSecondSmallPipeline = null;
         }
+        far.delete();
+        farPipelines.delete();
         uber.delete();
         oit.delete();
         meshVisual.delete();

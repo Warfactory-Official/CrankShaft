@@ -46,9 +46,13 @@ public class MixinSodiumWorldRenderer {
                                                RenderPass _,
                                                #endif
                                                ChunkSectionLayerGroup group, ChunkRenderMatrices matrices,
-                                               double x, double y, double z, GpuSampler terrainSampler,
-                                               #if MC >= 26.3
-                                               @Nullable OitStage _,
+                                               double x, double y, double z,
+                                               #if MC >= 26.4
+                                               @Nullable OitStage _, boolean _,
+                                               #elif MC >= 26.3
+                                               GpuSampler _, @Nullable OitStage _,
+                                               #else
+                                               GpuSampler terrainSampler,
                                                #endif
                                                CallbackInfo ci) {
         if (!SodiumCompat.ACTIVE) {

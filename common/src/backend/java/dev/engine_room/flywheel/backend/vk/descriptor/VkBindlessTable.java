@@ -78,6 +78,32 @@ public final class VkBindlessTable {
         }
     }
 
+    /**
+     * The table index of a material slot's companion map {@code channel} (1, 2: a shaderpack's normal and specular
+     * maps), allotted from the top of the table down while material slots grow up from the bottom.
+     */
+    public static int companionSlot(int slot, int channel) {
+        return VkCaps.BINDLESS_TABLE_CAPACITY - slot * 2 - channel;
+    }
+
+    /**
+     * Point material slot {@code slot}'s companion map {@code channel} at {@code view} + {@code sampler}. MUST run
+     * outside any render pass.
+     */
+    public static void setCompanion(int slot, int channel, long view, long sampler) {
+        ensureInit();
+        parity = currentParity();
+        int index = companionSlot(slot, channel);
+        if (index < BindlessSlots.count() + BindlessSlots.FIRST_MATERIAL_SLOT) {
+            throw new IllegalStateException(
+                    "Bindless texture table exhausted (" + VkCaps.BINDLESS_TABLE_CAPACITY + " slots)");
+        }
+        if (writtenView[parity][index] == view && writtenSampler[parity][index] == sampler) {
+            return;
+        }
+        writeSlot(parity, index, view, sampler);
+    }
+
     private static int currentParity() {
         return (int) (VkContext.encoder().currentSubmitIndex & 1L);
     }

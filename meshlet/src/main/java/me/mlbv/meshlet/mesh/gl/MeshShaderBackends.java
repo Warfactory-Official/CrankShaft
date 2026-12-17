@@ -12,7 +12,9 @@ import dev.engine_room.flywheel.backend.engine.terrain.TerrainDrawDispatcher;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainMeshDrawStrategy;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainTranslucentMeshDrawStrategy;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
+#if MC < 26.3
 import dev.engine_room.flywheel.impl.compat.CompatMod;
+#endif
 import dev.engine_room.flywheel.impl.compat.SodiumCompat;
 import dev.engine_room.flywheel.lib.backend.SimpleBackend;
 import dev.engine_room.flywheel.lib.util.ShadersModHelper;
@@ -30,9 +32,12 @@ public final class MeshShaderBackends {
     }
 
     private static Backend register() {
+        #if MC < 26.3
+        // Iris 1.12 (26.3) has no mesh guest.
         if (CompatMod.IRIS.isLoaded) {
             IrisMeshBackends.init();
         }
+        #endif
         IndirectPrograms.registerMeshTerrain(_ -> new GlMeshPipelines());
         return SimpleBackend.builder()
                             .engineFactory(MeshEngine::new)

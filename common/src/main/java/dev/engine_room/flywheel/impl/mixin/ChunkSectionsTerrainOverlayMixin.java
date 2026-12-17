@@ -15,6 +15,9 @@ import org.spongepowered.asm.mixin.injection.At;
 #if MC >= 26.3
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
+#if MC >= 26.4
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+#endif
 
 @Mixin({ChunkSectionsToRender.DrawSeparate.class,ChunkSectionsToRender.DrawIndirect.class})
 #else
@@ -30,7 +33,19 @@ import java.util.List;
 @Mixin(ChunkSectionsToRender.class)
 #endif
 abstract class ChunkSectionsTerrainOverlayMixin {
-    #if MC >= 26.3
+    #if MC >= 26.4
+    @WrapOperation(method = "render", at = @At(value = "INVOKE",
+            target = "Lcom/mojang/blaze3d/systems/RenderSystem;getCompiledPipeline(Lcom/mojang/blaze3d/pipeline/RenderPipeline;Lcom/mojang/renderpearl/api/pipeline/RenderPassLayout$Subpass;)Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline;"))
+    private CompiledRenderPipeline flywheel$fusedTerrain(RenderPipeline base, RenderPassLayout.Subpass subpass,
+                                                          Operation<CompiledRenderPipeline> original,
+                                                          @Local(argsOnly = true) ChunkSectionLayer layer,
+                                                          @Local(argsOnly = true) RenderPass pass,
+                                                          @Local(argsOnly = true, ordinal = 2) boolean wireframe) {
+        // Debug wireframe takes no overlays; warm-ups build none for it.
+        if (TerrainOverlayDraw.isEmpty() || wireframe) return original.call(base, subpass);
+        return TerrainOverlayPipelines.nativeCompiled(base, layer.translucent(), pass);
+    }
+    #elif MC >= 26.3
     @WrapOperation(method="render",at=@At(value="INVOKE",
             target="Lcom/mojang/blaze3d/systems/RenderSystem;getCompiledPipeline(Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;)Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline;"))
     private CompiledRenderPipeline flywheel$fusedTerrain(RenderPipeline base,Operation<CompiledRenderPipeline> original,

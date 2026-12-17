@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.GlSampler;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.renderpearl.backend.opengl.GlTextureView;
 import dev.engine_room.flywheel.backend.NoiseTextures;
 import dev.engine_room.flywheel.backend.compile.AsyncGlProgram;
@@ -16,6 +17,9 @@ import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
 import dev.engine_room.flywheel.backend.glsl.ShaderSources;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.far.FarGlState;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+#endif
 import dev.engine_room.flywheel.backend.gl.shader.GlProgram;
 import dev.engine_room.flywheel.backend.glsl.GlslVersion;
 import dev.engine_room.flywheel.lib.memory.FlwMemoryTracker;
@@ -27,9 +31,9 @@ import java.util.EnumMap;
 import java.util.function.Consumer;
 
 /**
- * The existing wavelet/insert algorithms over borrowed GL host targets. A host preflights its producers and
- * {@link #ready} before replacing a draw. Each callback replays all layers for that pass. No frontend pass opens.
- * Own one chain per independently resolved view; close it on resource teardown. Render thread.
+ * The engine's non-insert (26.4: depth-bin, else wavelet) and insert algorithms over borrowed GL host targets. A host
+ * preflights its producers and {@link #ready} before replacing a draw. Each callback replays all layers for that pass.
+ * No frontend pass opens. Own one chain per independently resolved view; close it on resource teardown. Render thread.
  */
 public final class RawOitChain implements AutoCloseable {
     private final @Nullable GlInsertOitChain insert;
@@ -63,6 +67,10 @@ public final class RawOitChain implements AutoCloseable {
     // Emission over the pixels the wavelet composite discards: no occluding layer.
     private @Nullable AsyncGlProgram emissionComposite;
     private @Nullable AsyncGlProgram depthWrite;
+    #if MC >= 26.4
+    // Vanilla's depth-bounds cull of a standalone depth-bin view.
+    private @Nullable AsyncGlProgram cull;
+    #endif
     private @Nullable ShaderSources sources;
     private int framebufferId;
     private int vertexArray;
@@ -83,6 +91,12 @@ public final class RawOitChain implements AutoCloseable {
         if (depthWrite == null) depthWrite = depthProgram();
         boolean ready = snapshotReady() && depthWrite.get() != null;
         if (mode == null) {
+            #if MC >= 26.4
+            // Emission joins the accumulation; no program of its own.
+            if (cull == null) cull = cullProgram();
+            if (composite == null) composite = depthBinCompositeProgram();
+            return ready && cull.get() != null && composite.get() != null;
+            #else
             if (composite == null) composite = compositeProgram("composite", false, "internal/oit_composite.frag");
             ready &= composite.get() != null && NoiseTextures.BLUE_NOISE != null;
             if (!emission) return ready;
@@ -91,6 +105,7 @@ public final class RawOitChain implements AutoCloseable {
                 emissionComposite = compositeProgram("emission", false, "internal/oit_emission.frag");
             }
             return ready && compositeEmission.get() != null && emissionComposite.get() != null;
+            #endif
         }
         var resolve = (emission ? emissionResolves : resolves).computeIfAbsent(mode, selected -> {
             var fragment = stage();
@@ -123,16 +138,7 @@ public final class RawOitChain implements AutoCloseable {
     private boolean snapshotReady() {
         if (snapshotBuild == null) {
             var copy = stage();
-            copy.appendComponent(new RawSource("raw OIT opaque snapshot", """
-                    layout(local_size_x=8,local_size_y=8) in;
-                    layout(binding=16) uniform sampler2D sourceDepth;
-                    layout(binding=0,r32f) writeonly uniform image2D snapshotDepth;
-                    void main() {
-                        ivec2 at=ivec2(gl_GlobalInvocationID.xy);
-                        if(any(greaterThanEqual(at,imageSize(snapshotDepth)))) return;
-                        imageStore(snapshotDepth,at,vec4(texelFetch(sourceDepth,at,0).r));
-                    }
-                    """));
+            RawOitShaders.append(copy, "internal/far/opaque_snapshot.glsl");
             snapshotBuild = AsyncGlProgram.compute("raw_oit/snapshot", copy, _ -> {
             });
         }
@@ -178,6 +184,10 @@ public final class RawOitChain implements AutoCloseable {
             prepare(target.width(), target.height(), mode);
             captureOpaque(target);
             if (mode == null) {
+                #if MC >= 26.4
+                depthBins(target, emission, producer);
+                return true;
+                #else
                 for (OitMode pass : WAVELET) {
                     attachWavelet(target, pass);
                     if (pass == OitMode.DEPTH_RANGE)
@@ -190,6 +200,7 @@ public final class RawOitChain implements AutoCloseable {
                     producer.accept(window);
                     GL42C.glMemoryBarrier(GL42C.GL_FRAMEBUFFER_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
                 }
+                #endif
             } else {
                 insert.beginStorage(mode, target.width(), target.height(), 0);
                 var window = new RawOitPass(target, null, mode, false, opaqueDepth,
@@ -243,10 +254,155 @@ public final class RawOitChain implements AutoCloseable {
         });
     }
 
+    #if MC >= 26.4
+    /**
+     * A depth-bin stage's window into the open renderpearl subpass, whose framebuffer takes its outputs; reads the
+     * stage's inputs ({@link DepthBinOit#inputs}). {@code emission}: the stage's additive producers, accumulated.
+     */
+    public RawOitPass depthBinPass(RawOitTarget target, OitMode stage, boolean emission) {
+        int subpass = GL11C.glGetInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING);
+        DepthBinOit.Inputs inputs = stage == OitMode.DEPTH_RANGE ? null : DepthBinOit.inputs();
+        return new RawOitPass(target, stage, null, emission, opaqueDepth, () -> {
+            GlStateOps.writeFbo(-1);
+            GlStateOps._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, subpass);
+            bindDepthBin(target, stage, inputs);
+        });
+    }
+
+    // Vanilla's executeOit over this view's targets: bounds, opacity cull, bins, accumulation, composite.
+    private void depthBins(RawOitTarget target, boolean emission, Consumer<RawOitPass> producer) {
+        GpuTextureView bounds = framebuffer.depthBoundsView();
+        GpuTextureView culled = framebuffer.culledBoundsView();
+        int bins0 = id(framebuffer.coefficientsView(0));
+        int bins1 = id(framebuffer.coefficientsView(1));
+        int accumulate = id(framebuffer.accumulateView());
+        attach(target, id(bounds));
+        clear(0, -Float.MAX_VALUE, 0, 0, 0);
+        depthBinStage(target, OitMode.DEPTH_RANGE, false, null, () -> attach(target, id(bounds)), producer);
+
+        // Vanilla's BLIT_DEPTH_BOUNDS: the pixels the cull's depth test rejects keep their bounds.
+        GL43C.glCopyImageSubData(id(bounds), GL11C.GL_TEXTURE_2D, 0, 0, 0, 0, id(culled), GL11C.GL_TEXTURE_2D, 0, 0, 0,
+                0, target.width(), target.height(), 1);
+        attach(target, id(culled));
+        fullscreen(target);
+        GlStateOps._enableDepthTest();
+        GlStateOps._depthMask(true);
+        GlStateOps._depthFunc(target.reverseZ() ? GL11C.GL_GEQUAL : GL11C.GL_LEQUAL);
+        GlStateOps._disableBlend(0);
+        texture(RawOitShaders.DEPTH_RANGE_UNIT, bounds);
+        draw(cull.get(), target);
+
+        var inputs = new DepthBinOit.Inputs(culled, framebuffer.coefficientsView(0),
+                framebuffer.coefficientsView(1));
+        attach(target, bins0, bins1);
+        clear(0, 0, 0, 0, 0);
+        clear(1, 0, 0, 0, 0);
+        depthBinStage(target, OitMode.GENERATE_COEFFICIENTS, false, inputs, () -> attach(target, bins0, bins1),
+                producer);
+        attach(target, accumulate);
+        clear(0, 0, 0, 0, 0);
+        depthBinStage(target, OitMode.EVALUATE, false, inputs, () -> attach(target, accumulate), producer);
+        if (emission) depthBinStage(target, OitMode.EVALUATE, true, inputs, () -> attach(target, accumulate), producer);
+
+        attach(target, id(target.color()));
+        fullscreen(target);
+        // Vanilla's composite writes the nearest bound's depth unconditionally.
+        GlStateOps._enableDepthTest();
+        GlStateOps._depthMask(true);
+        GlStateOps._depthFunc(GL11C.GL_ALWAYS);
+        GlStateOps._enableBlend(0);
+        GlStateOps._blendEquationSeparate(GL14C.GL_FUNC_ADD, GL14C.GL_FUNC_ADD);
+        GlStateOps._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE_MINUS_SRC_ALPHA, GL11C.GL_ONE,
+                GL11C.GL_ONE_MINUS_SRC_ALPHA);
+        bindDepthBinReads(OitMode.EVALUATE, inputs);
+        texture(RawOitShaders.ACCUMULATE_UNIT, framebuffer.accumulateView());
+        draw(composite.get(), target);
+    }
+
+    private void depthBinStage(RawOitTarget target, OitMode stage, boolean emission,
+                               DepthBinOit.@Nullable Inputs inputs, Runnable attachments,
+                               Consumer<RawOitPass> producer) {
+        var window = new RawOitPass(target, stage, null, emission, opaqueDepth, () -> {
+            attachments.run();
+            bindDepthBin(target, stage, inputs);
+        });
+        window.bind();
+        producer.accept(window);
+        GL42C.glMemoryBarrier(GL42C.GL_FRAMEBUFFER_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+    }
+
+    private void bindDepthBin(RawOitTarget target, OitMode stage, DepthBinOit.@Nullable Inputs inputs) {
+        producerState(target, stage, true, false);
+        if (inputs != null) bindDepthBinReads(stage, inputs);
+    }
+
+    private static void bindDepthBinReads(OitMode stage, DepthBinOit.Inputs inputs) {
+        texture(RawOitShaders.DEPTH_RANGE_UNIT, inputs.depthBounds());
+        if (stage != OitMode.EVALUATE) return;
+        texture(RawOitShaders.COEFFICIENT_UNIT, inputs.bins0());
+        texture(RawOitShaders.COEFFICIENT_UNIT + 1, inputs.bins1());
+    }
+
+    private void fullscreen(RawOitTarget target) {
+        GlStateManager._glBindVertexArray(vertexArray);
+        GlStateManager._viewport(0, 0, target.width(), target.height());
+        GlStateOps._disableCull();
+        GlStateOps._disableScissorTest();
+        stencil(target);
+        GlStateOps._colorMask(0, 15);
+    }
+
+    private static void draw(GlProgram program, RawOitTarget target) {
+        program.bind();
+        RawOitShaders.bind(program, target);
+        GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
+        GL42C.glMemoryBarrier(GL42C.GL_FRAMEBUFFER_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
+    }
+
+    private static AsyncGlProgram cullProgram() {
+        var fragment = stage();
+        RawOitShaders.appendView(fragment);
+        fragment.appendComponent(new RawSource("raw OIT depth-bounds cull", """
+                uniform sampler2D DepthBoundsSampler;
+                layout(location=0) out vec4 bounds;
+                void main() {
+                    bounds = texelFetch(DepthBoundsSampler, ivec2(gl_FragCoord.xy), 0);
+                    float opaque = _flw_rawDeviceDepth(bounds.a);
+                    bounds.g = min(bounds.g, _flw_rawLinearDepth(opaque));
+                    gl_FragDepth = opaque;
+                }
+                """));
+        return program("depth_bounds_cull", fragment);
+    }
+
+    private static AsyncGlProgram depthBinCompositeProgram() {
+        var fragment = stage();
+        fragment.define("_FLW_EVALUATE");
+        fragment.define("_FLW_OIT_OUTPUTS_EXTERNAL");
+        fragment.appendComponent(new RawSource("raw OIT composite outputs", "vec4 _flw_accumulate;"));
+        RawOitShaders.append(fragment, "internal/oit_producer.glsl");
+        RawOitShaders.appendView(fragment);
+        fragment.appendComponent(new RawSource("raw OIT depth-bin composite", """
+                uniform sampler2D AccumulateSampler;
+                layout(location=0) out vec4 color;
+                void main() {
+                    vec4 accumulated = texelFetch(AccumulateSampler, ivec2(gl_FragCoord.xy), 0);
+                    float transmittance = _flw_oitSampleTransmittance(100000.0, 1.0);
+                    float coverage = 1.0 - (transmittance < 0.02 ? 0.0 : transmittance);
+                    if (coverage < 0.00001 && dot(accumulated.rgb, vec3(1.0)) < 0.00001) discard;
+                    float normalization = accumulated.a > 0.00001 ? coverage / accumulated.a : 1.0;
+                    color = vec4(accumulated.rgb * normalization, coverage);
+                    gl_FragDepth = _flw_rawDeviceDepth(_FLW_DEPTH_BOUNDS_FETCH().b);
+                }
+                """));
+        return program("depth_bin_composite", fragment);
+    }
+    #endif
+
     private void captureOpaque(RawOitTarget target) {
         snapshotBuild.get().bind();
-        GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + 16);
-        GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, target.depth());
+        GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + 16);
+        GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, id(target.depth()));
         GL33C.glBindSampler(16, ((GlSampler) RenderSystem.getSamplerCache()
                                                          .getClampToEdge(FilterMode.NEAREST)).getId());
         GL42C.glBindImageTexture(0, opaqueDepth, 0, false, 0, GL15C.GL_WRITE_ONLY, GL30C.GL_R32F);
@@ -258,8 +414,23 @@ public final class RawOitChain implements AutoCloseable {
     private void bindProducer(RawOitTarget target, @Nullable OitMode wavelet, @Nullable OitInsertMode mode,
                               boolean emission) {
         if (emission) attach(target, id(framebuffer.emissionView()));
+        #if MC < 26.4
         else if (mode == null) attachWavelet(target, wavelet);
-        else attach(target, target.color());
+        #endif
+        else attach(target, id(target.color()));
+        // Inserts write storage only; wavelet and emission targets add.
+        producerState(target, wavelet, mode == null || emission, emission);
+        #if MC >= 26.4
+        // 26.4: non-insert windows are depthBinPass's.
+        insert.bindStorage(mode);
+        #else
+        if (mode != null) insert.bindStorage(mode);
+        else bindWaveletReads(wavelet);
+        #endif
+    }
+
+    private static void producerState(RawOitTarget target, @Nullable OitMode wavelet, boolean color,
+                                      boolean emission) {
         GlStateManager._viewport(0, 0, target.width(), target.height());
         // Host setup uses raw setters; reinstall the producer contract through tracked entry points.
         GlStateManager.SCISSOR.mode.enabled = true;
@@ -267,25 +438,24 @@ public final class RawOitChain implements AutoCloseable {
         GlStateManager.DEPTH.func = -1;
         GlStateManager.DEPTH.mask = true;
         GlStateManager.CULL.enable.enabled = true;
-        GlStateManager._disableScissorTest();
-        GlStateManager._enableDepthTest();
-        GlStateManager._depthFunc(target.reverseZ() ? GL11C.GL_GEQUAL : GL11C.GL_LEQUAL);
-        GlStateManager._depthMask(false);
-        GlStateManager._disableCull();
+        GlStateOps._disableScissorTest();
+        GlStateOps._enableDepthTest();
+        GlStateOps._depthFunc(target.reverseZ() ? GL11C.GL_GEQUAL : GL11C.GL_LEQUAL);
+        GlStateOps._depthMask(false);
+        GlStateOps._disableCull();
         stencil(target);
-        // Inserts write storage only; wavelet and emission targets add.
-        boolean color = mode == null || emission;
-        int outputs = wavelet == OitMode.GENERATE_COEFFICIENTS && !emission ? 4 : 1;
+        int outputs = wavelet != OitMode.GENERATE_COEFFICIENTS || emission ? 1
+                : #if MC >= 26.4 OitFramebuffer.BINS #else 4 #endif;
         for (int i = 0; i < outputs; i++) {
-            GlStateManager.COLOR_MASK[i] = -1;
+            GlStateOps.colorMask()[i] = -1;
             #if MC >= 26.3
             GlStateManager.BLEND_ENABLE[i] = !color;
             #else
             if (i == 0) GlStateManager.BLEND[0].mode.enabled = !color;
             #endif
-            GlStateManager._colorMask(i, color ? 15 : 0);
-            if (color) GlStateManager._enableBlend(i);
-            else GlStateManager._disableBlend(i);
+            GlStateOps._colorMask(i, color ? 15 : 0);
+            if (color) GlStateOps._enableBlend(i);
+            else GlStateOps._disableBlend(i);
         }
         #if MC >= 26.3
         var blend = GlStateManager.BLEND;
@@ -294,55 +464,63 @@ public final class RawOitChain implements AutoCloseable {
         #endif
         blend.srcRgb = -1;
         blend.modeRgb = -1;
-        GlStateManager._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
+        GlStateOps._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
         int operation = wavelet == OitMode.DEPTH_RANGE ? GL14C.GL_MAX : GL14C.GL_FUNC_ADD;
-        GlStateManager._blendEquationSeparate(operation, operation);
-        if (mode != null) insert.bindStorage(mode);
-        else bindWaveletReads(wavelet);
+        GlStateOps._blendEquationSeparate(operation, operation);
     }
 
+    #if MC < 26.4
     private void bindWaveletReads(@Nullable OitMode mode) {
         if (mode == OitMode.DEPTH_RANGE) return;
         texture(RawOitShaders.DEPTH_RANGE_UNIT, framebuffer.depthBoundsView());
-        texture(RawOitShaders.NOISE_UNIT, NoiseTextures.BLUE_NOISE.getTextureView());
+        texture(RawOitShaders.NOISE_UNIT,
+                NoiseTextures.BLUE_NOISE. #if MC >= 26.4 textureView() #else getTextureView() #endif);
         GL33C.glBindSampler(RawOitShaders.NOISE_UNIT, ((GlSampler) RenderSystem.getSamplerCache()
                                                                                .getRepeat(FilterMode.LINEAR)).getId());
         if (mode == OitMode.EVALUATE || mode == null)
             for (int i = 0; i < 4; i++) texture(RawOitShaders.COEFFICIENT_UNIT + i, framebuffer.coefficientsView(i));
     }
+    #endif
 
     private void resolve(RawOitTarget target, @Nullable OitInsertMode mode, boolean emission) {
+        #if MC >= 26.4
+        // 26.4: only inserts resolve here; depth bins composite in depthBins.
+        attach(target, id(target.color()), id(framebuffer.nearestDepthView()));
+        clear(1, -1, 0, 0, 0);
+        insert.bindStorage(mode);
+        #else
         if (mode == null) {
-            attach(target, target.color());
+            attach(target, id(target.color()));
             bindWaveletReads(null);
             texture(RawOitShaders.ACCUMULATE_UNIT, framebuffer.accumulateView());
         } else {
-            attach(target, target.color(), id(framebuffer.nearestDepthView()));
+            attach(target, id(target.color()), id(framebuffer.nearestDepthView()));
             clear(1, -1, 0, 0, 0);
             insert.bindStorage(mode);
         }
+        #endif
         if (emission) texture(RawOitShaders.EMISSION_UNIT, framebuffer.emissionView());
         GlStateManager._glBindVertexArray(vertexArray);
         GlStateManager._viewport(0, 0, target.width(), target.height());
-        GlStateManager._disableDepthTest();
-        GlStateManager._depthMask(false);
-        GlStateManager._disableCull();
-        GlStateManager._disableScissorTest();
+        GlStateOps._disableDepthTest();
+        GlStateOps._depthMask(false);
+        GlStateOps._disableCull();
+        GlStateOps._disableScissorTest();
         stencil(target);
-        GlStateManager._enableBlend(0);
-        GlStateManager._colorMask(0, 15);
+        GlStateOps._enableBlend(0);
+        GlStateOps._colorMask(0, 15);
         if (mode != null) {
             #if MC >= 26.3
-            GlStateManager._disableBlend(1);
+            GlStateOps._disableBlend(1);
             #else
             // 26.2: _disableBlend(index) disables every draw buffer; this MRT must leave color blending enabled.
             GL30C.glDisablei(GL11C.GL_BLEND, 1);
             #endif
-            GlStateManager._colorMask(1, 15);
+            GlStateOps._colorMask(1, 15);
         }
-        GlStateManager._blendEquationSeparate(GL14C.GL_FUNC_ADD, GL14C.GL_FUNC_ADD);
+        GlStateOps._blendEquationSeparate(GL14C.GL_FUNC_ADD, GL14C.GL_FUNC_ADD);
         // The wavelet composite writes straight colour; its emission variant and every resolve, premultiplied.
-        GlStateManager._blendFuncSeparate(mode == null && !emission ? GL11C.GL_SRC_ALPHA : GL11C.GL_ONE,
+        GlStateOps._blendFuncSeparate(mode == null && !emission ? GL11C.GL_SRC_ALPHA : GL11C.GL_ONE,
                 GL11C.GL_ONE_MINUS_SRC_ALPHA, GL11C.GL_ONE, GL11C.GL_ONE_MINUS_SRC_ALPHA);
         GlProgram program = mode == null ? (emission ? compositeEmission : composite).get()
                 : (emission ? emissionResolves : resolves).get(mode).get();
@@ -350,7 +528,7 @@ public final class RawOitChain implements AutoCloseable {
         RawOitShaders.samplers(program);
         GL11C.glDrawArrays(GL11C.GL_TRIANGLES, 0, 3);
         if (mode == null && emission) {
-            GlStateManager._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
+            GlStateOps._blendFuncSeparate(GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE, GL11C.GL_ONE);
             program = emissionComposite.get();
             program.bind();
             RawOitShaders.samplers(program);
@@ -358,12 +536,12 @@ public final class RawOitChain implements AutoCloseable {
         }
 
         GL42C.glMemoryBarrier(GL42C.GL_FRAMEBUFFER_BARRIER_BIT | GL42C.GL_TEXTURE_FETCH_BARRIER_BIT);
-        attach(target, target.color());
-        GlStateManager._disableBlend(0);
-        GlStateManager._colorMask(0, 0);
-        GlStateManager._enableDepthTest();
-        GlStateManager._depthMask(true);
-        GlStateManager._depthFunc(target.reverseZ() ? GL11C.GL_GEQUAL : GL11C.GL_LEQUAL);
+        attach(target, id(target.color()));
+        GlStateOps._disableBlend(0);
+        GlStateOps._colorMask(0, 0);
+        GlStateOps._enableDepthTest();
+        GlStateOps._depthMask(true);
+        GlStateOps._depthFunc(target.reverseZ() ? GL11C.GL_GEQUAL : GL11C.GL_LEQUAL);
         program = depthWrite.get();
         program.bind();
         RawOitShaders.bind(program, target);
@@ -387,6 +565,7 @@ public final class RawOitChain implements AutoCloseable {
         }
     }
 
+    #if MC < 26.4
     private void attachWavelet(RawOitTarget target, OitMode mode) {
         switch (mode) {
             case DEPTH_RANGE -> attach(target, id(framebuffer.depthBoundsView()));
@@ -397,11 +576,14 @@ public final class RawOitChain implements AutoCloseable {
             default -> throw new IllegalArgumentException("Not a producer pass: " + mode);
         }
     }
+    #endif
 
     private void attach(RawOitTarget target, int... colors) {
         GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_DEPTH_ATTACHMENT, 0, 0);
         GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_STENCIL_ATTACHMENT, 0, 0);
-        GL45C.glNamedFramebufferTexture(framebufferId, target.depthAttachment(), target.depth(), 0);
+        GL45C.glNamedFramebufferTexture(framebufferId,
+                target.stencil() < 0 ? GL30C.GL_DEPTH_ATTACHMENT : GL30C.GL_DEPTH_STENCIL_ATTACHMENT,
+                id(target.depth()), 0);
         for (int i = 0; i < 4; i++)
             GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_COLOR_ATTACHMENT0 + i,
                     i < colors.length ? colors[i] : 0, 0);
@@ -409,13 +591,13 @@ public final class RawOitChain implements AutoCloseable {
         for (int i = 0; i < buffers.length; i++) buffers[i] = GL30C.GL_COLOR_ATTACHMENT0 + i;
         GL45C.glNamedFramebufferDrawBuffers(framebufferId, buffers);
         // Native host setup binds raw GL framebuffers between producer callbacks.
-        GlStateManager.writeFbo = -1;
-        GlStateManager._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, framebufferId);
+        GlStateOps.writeFbo(-1);
+        GlStateOps._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, framebufferId);
     }
 
     private void clear(int attachment, float r, float g, float b, float a) {
-        GlStateManager._disableScissorTest();
-        GlStateManager._colorMask(attachment, 15);
+        GlStateOps._disableScissorTest();
+        GlStateOps._colorMask(attachment, 15);
         GL45C.glClearNamedFramebufferfv(framebufferId, GL11C.GL_COLOR, attachment, new float[]{r, g, b, a});
     }
 
@@ -424,7 +606,7 @@ public final class RawOitChain implements AutoCloseable {
     }
 
     private static void texture(int unit, GpuTextureView texture) {
-        GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + unit);
+        GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + unit);
         GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, id(texture));
         GL33C.glBindSampler(unit, ((GlSampler) RenderSystem.getSamplerCache()
                                                            .getClampToEdge(FilterMode.NEAREST)).getId());
@@ -481,6 +663,10 @@ public final class RawOitChain implements AutoCloseable {
             emissionComposite.close();
         }
         if (depthWrite != null) depthWrite.close();
+        #if MC >= 26.4
+        if (cull != null) cull.close();
+        cull = null;
+        #endif
         if (snapshotBuild != null) snapshotBuild.close();
         snapshotBuild = null;
         resolves.values().forEach(AsyncGlProgram::close);

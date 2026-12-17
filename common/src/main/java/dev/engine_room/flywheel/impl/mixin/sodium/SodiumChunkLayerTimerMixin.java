@@ -30,9 +30,13 @@ abstract class SodiumChunkLayerTimerMixin {
                                     RenderPass renderPass,
                                     #endif
                                     ChunkSectionLayerGroup group, ChunkRenderMatrices matrices,
-                                    double x, double y, double z, GpuSampler terrainSampler,
-                                    #if MC >= 26.3
-                                    @Nullable OitStage stage,
+                                    double x, double y, double z,
+                                    #if MC >= 26.4
+                                    @Nullable OitStage stage, boolean waterMask,
+                                    #elif MC >= 26.3
+                                    GpuSampler terrainSampler, @Nullable OitStage stage,
+                                    #else
+                                    GpuSampler terrainSampler,
                                     #endif
                                     Operation<Void> original) {
         boolean timed = GlGpuTimer.isEnabled();
@@ -41,8 +45,12 @@ abstract class SodiumChunkLayerTimerMixin {
                     + group.name().toLowerCase(Locale.ROOT));
         }
         try {
+            #if MC >= 26.4
+            original.call(renderPass, group, matrices, x, y, z, stage, waterMask);
+            #else
             original.call(#if MC >= 26.3 renderPass, #endif group, matrices, x, y, z, terrainSampler
                     #if MC >= 26.3 , stage #endif);
+            #endif
         } finally {
             if (timed) GlCompat.popDebugGroup();
         }

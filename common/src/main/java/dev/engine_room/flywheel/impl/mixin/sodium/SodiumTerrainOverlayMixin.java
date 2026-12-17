@@ -15,9 +15,24 @@ import org.spongepowered.asm.mixin.injection.At;
 #if MC >= 26.3
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 #endif
+#if MC >= 26.4
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+#endif
 
 @Mixin(DefaultChunkRenderer.class)
-#if MC >= 26.3
+#if MC >= 26.4
+abstract class SodiumTerrainOverlayMixin {
+    @WrapOperation(method = "render", at = @At(value = "INVOKE",
+            target = "Lcom/mojang/blaze3d/systems/RenderSystem;getCompiledPipeline(Lcom/mojang/blaze3d/pipeline/RenderPipeline;Lcom/mojang/renderpearl/api/pipeline/RenderPassLayout$Subpass;)Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline;"))
+    private CompiledRenderPipeline flywheel$fusedTerrain(RenderPipeline base, RenderPassLayout.Subpass subpass,
+                                                          Operation<CompiledRenderPipeline> original,
+                                                          @Local(argsOnly = true) TerrainRenderPass terrain,
+                                                          @Local(argsOnly = true) RenderPass pass) {
+        if (TerrainOverlayDraw.isEmpty() || GuestTerrainGate.packInUse()) return original.call(base, subpass);
+        return TerrainOverlayPipelines.nativeCompiled(base, terrain.isTranslucent(), pass);
+    }
+}
+#elif MC >= 26.3
 abstract class SodiumTerrainOverlayMixin {
     @WrapOperation(method="render",at=@At(value="INVOKE",
             target="Lcom/mojang/blaze3d/systems/RenderSystem;getCompiledPipeline(Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;)Lcom/mojang/renderpearl/api/pipeline/CompiledRenderPipeline;"))

@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
 import dev.engine_room.flywheel.backend.vk.VkCaps;
+import dev.engine_room.flywheel.backend.vk.VkCmd;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorWriter;
 import dev.engine_room.flywheel.backend.vk.shader.VkComputePipeline;
@@ -99,21 +100,33 @@ public final class VkDepthPyramid {
         }
         int warStages = VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                 | (VkCaps.MESH_SHADER_NEGOTIATED ? EXTMeshShader.VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT : 0);
+        // Also orders create()'s clear before the first level's writes.
         barrier(cmd, VK12.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK12.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
-                        | warStages,
-                VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                VK12.VK_ACCESS_SHADER_READ_BIT);
+                        | VK12.VK_PIPELINE_STAGE_TRANSFER_BIT | warStages,
+                VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK12.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                        | VK12.VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK12.VK_ACCESS_SHADER_READ_BIT | VK12.VK_ACCESS_SHADER_WRITE_BIT);
 
         if (singleMip) {
             regenerateSingleMip(cmd, depthView, sampler, first, second, writer);
+        } else {
+            VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, first.handle());
+            writer.image(1, mipView(0)).sampler(10, depthView, sampler);
+            writer.flush(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, first.layout());
+            VK12.vkCmdDispatch(cmd, Mth.positiveCeilDiv(width << 1, 64), Mth.positiveCeilDiv(height << 1, 64), 1);
+            reduce(cmd, second, writer, false);
+        }
+        VkCmd.publish(cmd, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
+    }
+
+    /**
+     * Reduces level 0, written by the caller's compute, into every level above it.
+     */
+    public void reduce(VkCommandBuffer cmd, VkComputePipeline second, VkDescriptorWriter writer, boolean singleMip) {
+        if (singleMip) {
+            reduceSingleMip(cmd, second, writer);
             return;
         }
-
-        VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, first.handle());
-        writer.image(1, mipView(0)).sampler(10, depthView, sampler);
-        writer.flush(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, first.layout());
-        VK12.vkCmdDispatch(cmd, Mth.positiveCeilDiv(width << 1, 64), Mth.positiveCeilDiv(height << 1, 64), 1);
-
         barrier(cmd, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK12.VK_ACCESS_SHADER_WRITE_BIT, VK12.VK_ACCESS_SHADER_READ_BIT);
 
@@ -145,12 +158,14 @@ public final class VkDepthPyramid {
 
     private void regenerateSingleMip(VkCommandBuffer cmd, long depthView, long sampler, VkComputePipeline first,
                                      VkComputePipeline second, VkDescriptorWriter writer) {
-        barrier(cmd, VK12.VK_PIPELINE_STAGE_TRANSFER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK12.VK_ACCESS_TRANSFER_WRITE_BIT, VK12.VK_ACCESS_SHADER_WRITE_BIT);
         VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, first.handle());
         writer.image(1, mipView(0)).sampler(10, depthView, sampler);
         writer.flush(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, first.layout());
         VK12.vkCmdDispatch(cmd, Mth.positiveCeilDiv(width, 8), Mth.positiveCeilDiv(height, 8), 1);
+        reduceSingleMip(cmd, second, writer);
+    }
+
+    private void reduceSingleMip(VkCommandBuffer cmd, VkComputePipeline second, VkDescriptorWriter writer) {
         VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, second.handle());
         for (int level = 1; level < mipLevels; level++) {
             barrier(cmd, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK12.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

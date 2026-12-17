@@ -19,6 +19,7 @@ public final class VkMeshPipeline implements VkMaterialPipeline {
     private final long fragModule;
     private final long pipeline;
     private final VkGraphicsPipeline.Config config;
+    private final VkGraphicsPipeline.@Nullable Subpass base;
     // As VkGraphicsPipeline's.
     private final Map<VkGraphicsPipeline.@Nullable Subpass, Map<VkGraphicsPipeline.@Nullable DepthState, Long>>
             variants = new IdentityHashMap<>();
@@ -43,8 +44,26 @@ public final class VkMeshPipeline implements VkMaterialPipeline {
         this.meshModule = meshModule;
         this.fragModule = fragModule;
         this.config = config;
+        base = null;
         pipeline = createPipeline(layout, taskModule, meshModule, fragModule, config, 0L, 0);
     }
+    #if MC >= 26.4
+
+    /**
+     * As {@link VkGraphicsPipeline}'s subpass-based constructor.
+     */
+    public VkMeshPipeline(VkDescriptorLayout layout, long taskModule, long meshModule, long fragModule,
+                          VkGraphicsPipeline.Config config, VkGraphicsPipeline.Subpass base) {
+        this.layout = layout;
+        this.taskModule = taskModule;
+        this.meshModule = meshModule;
+        this.fragModule = fragModule;
+        this.config = config;
+        this.base = base;
+        pipeline = createPipeline(layout, taskModule, meshModule, fragModule, base.config(config), base.renderPass(),
+                base.index());
+    }
+    #endif
 
     private static long createPipeline(VkDescriptorLayout layout, long taskModule, long meshModule, long fragModule,
                                        VkGraphicsPipeline.Config config, long renderPass, int subpass) {
@@ -87,7 +106,7 @@ public final class VkMeshPipeline implements VkMaterialPipeline {
     @Override
     public long variant(VkGraphicsPipeline.@Nullable Subpass subpass,
                         VkGraphicsPipeline.@Nullable DepthState depth) {
-        if (subpass == null && depth == null) return pipeline;
+        if (subpass == base && depth == null) return pipeline;
         Map<VkGraphicsPipeline.@Nullable DepthState, Long> byDepth = variants.get(subpass);
         if (byDepth == null) variants.put(subpass, byDepth = new HashMap<>());
         Long handle = byDepth.get(depth);

@@ -6,8 +6,12 @@ import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 
 import dev.engine_room.flywheel.backend.compile.OitInsertMode;
+#if MC >= 26.4
+import net.minecraft.client.renderer.oit.OitStage;
+#else
 import dev.engine_room.flywheel.backend.compile.OitMode;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
+#endif
 
 /**
  * Replays Sodium's live TRANSLUCENT terrain geometry into the flywheel OIT producer passes -- the live-arena
@@ -30,6 +34,14 @@ public interface SodiumTerrainOitReplay {
      */
     void prepareCull(GpuTextureView depthView, int width, int height, boolean insert);
 
+    #if MC >= 26.4
+    /**
+     * Replay the captured translucent sections as {@code stage}'s producer inside vanilla's Improved Transparency
+     * pass, at {@code stage.subpass()}; the pass keeps its depth-bounds and bin inputs bound. Invoked once per stage
+     * on the render thread, after {@link #prepareCull}.
+     */
+    void replayStage(RenderPass pass, OitStage stage, GpuTextureView lightmapView, GpuSampler clampLinear);
+    #else
     /**
      * Replay the captured translucent sections into an open OIT producer pass (depthRange / coefficients /
      * accumulate). Invoked once per mode; only the bound pipeline + sampler set differ. Mirrors
@@ -39,6 +51,7 @@ public interface SodiumTerrainOitReplay {
     void replay(RenderPass pass, OitMode mode, OitFramebuffer framebuffer,
                 GpuTextureView lightmapView, GpuTextureView blueNoiseView,
                 GpuSampler clampLinear, GpuSampler oitSampler, GpuSampler noiseSampler);
+    #endif
 
     /**
      * Replay into one of a shaderpack guest's OIT producer passes. The guest owns the framebuffer (its program

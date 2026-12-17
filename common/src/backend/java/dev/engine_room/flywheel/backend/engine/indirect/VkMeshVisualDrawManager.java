@@ -14,6 +14,9 @@ import dev.engine_room.flywheel.backend.vk.VkCmd;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.buffer.VkBuffer;
 import dev.engine_room.flywheel.backend.vk.shader.VkComputePipeline;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.vk.shader.VkGraphicsPipeline;
+#endif
 import dev.engine_room.flywheel.backend.vk.shader.VkGraphicsPipeline.DepthState;
 import dev.engine_room.flywheel.backend.vk.shader.VkMeshPipeline;
 import dev.engine_room.flywheel.lib.material.SimpleMaterial;
@@ -172,10 +175,11 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
     void drawSolid(VkCommandBuffer cmd, GpuBufferSlice projection, GpuBufferSlice dynamicTransforms,
                    GpuBufferSlice fog, GpuBufferSlice lights, GpuBuffer globals, GpuBufferSlice renderOriginSlice,
                    TextureManager textureManager, long overlayView, long overlaySampler, long lightmapView,
-                   int colorFormat, boolean pass2) {
+                   int colorFormat, #if MC >= 26.4 VkGraphicsPipeline.Subpass target, #endif boolean pass2) {
         if (pass2) {
             super.drawSolid(cmd, projection, dynamicTransforms, fog, lights, globals, renderOriginSlice,
-                    textureManager, overlayView, overlaySampler, lightmapView, colorFormat, true);
+                    textureManager, overlayView, overlaySampler, lightmapView, colorFormat,
+                    #if MC >= 26.4 target, #endif true);
             return;
         }
         if (meshMultiDraws.isEmpty()) {
@@ -200,8 +204,8 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
                 continue;
             }
             VkMeshPipeline pipeline = selection.pipeline();
-            long handle = pipeline.variant(null, DepthState.draw(material));
-            if (materialState.rebind(handle)) bindGraphicsPipeline(cmd, handle, pipeline.layout());
+            long handle = pipeline.variant(#if MC >= 26.4 target #else null #endif, DepthState.draw(material));
+            if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.draw(cmd, material);
             if (!bindless) {
                 writeAtlasTrio(textureManager, material.texture(), VkContext.sampler(MaterialSamplers.get(material)),
@@ -245,7 +249,7 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
             }
             VkMeshPipeline pipeline = selection.pipeline();
             long handle = oitPipeline(pipeline, DepthState.undepthed(multiDraw.material()));
-            if (materialState.rebind(handle)) bindGraphicsPipeline(cmd, handle, pipeline.layout());
+            if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.producer(cmd, multiDraw.material());
             writeMeshVisualCommon(fs, in, pyramidSampler);
             writer.uniform(16, f.projection()).uniform(17, f.dynamicTransforms()).uniform(22, f.renderOriginSlice());
@@ -255,11 +259,17 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
                     writeAtlasTrio(f.textureManager(), material.texture(),
                             VkContext.sampler(MaterialSamplers.get(material)),
                             f.overlayView(), f.overlaySampler(), f.lightmapView());
+                    #if MC < 26.4
                     writer.sampler(15, f.blueNoiseView(), f.blueNoiseSampler());
+                    #endif
                 }
                 writeLight(fs);
                 writer.uniform(18, f.fog()).uniform(19, f.lights());
+                #if MC >= 26.4
+                VkNativeOitPass.writeInputs(writer, mode);
+                #else
                 VkWaveletOitChain.writeOitReads(writer, f, mode, folded);
+                #endif
             }
             writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             drawCovered(cmd, pipeline, in, multiDraw, selection.generation());
@@ -302,7 +312,7 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
             }
             VkMeshPipeline pipeline = selection.pipeline();
             long handle = oitPipeline(pipeline, DepthState.undepthed(multiDraw.material()));
-            if (materialState.rebind(handle)) bindGraphicsPipeline(cmd, handle, pipeline.layout());
+            if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.producer(cmd, multiDraw.material());
             writeMeshVisualCommon(fs, in, pyramidSampler);
             writer.uniform(16, f.projection()).uniform(17, f.dynamicTransforms());
@@ -341,7 +351,8 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
             ShaderWarmup.skipped(draw.material(), instanceType);
             return true;
         }
-        long handle = pipeline.variant(null, DepthState.undepthed(crumblingMaterial));
+        long handle = pipeline.variant(#if MC >= 26.4 cf.target() #else null #endif,
+                DepthState.undepthed(crumblingMaterial));
         if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
         materialState.crumbling(cmd, crumblingMaterial);
 

@@ -225,7 +225,7 @@ public class VanillaVisuals {
     private static final LivingEntityVisual.RootScale CREEPER_SCALE = (state, pose) -> {
         float g = ((CreeperRenderState) state).swelling;
         float wobble = 1.0F + Mth.sin(g * 100.0F) * g * 0.01F;
-        g = Mth.clamp(g, 0.0F, 1.0F);
+        g = Math.clamp(g, 0.0F, 1.0F);
         g *= g;
         g *= g;
         float s = (1.0F + g * 0.4F) * wobble;
@@ -234,7 +234,7 @@ public class VanillaVisuals {
     };
     private static final LivingEntityVisual.WhiteOverlay CREEPER_WHITE = state -> {
         float step = ((CreeperRenderState) state).swelling;
-        return (int) (step * 10.0F) % 2 == 0 ? 0.0F : Mth.clamp(step, 0.5F, 1.0F);
+        return (int) (step * 10.0F) % 2 == 0 ? 0.0F : Math.clamp(step, 0.5F, 1.0F);
     };
     private static final LivingEntityVisual.Rotations SQUID_ROTATIONS = (pose, state, bodyRot, _) -> {
         SquidRenderState s = (SquidRenderState) state;
@@ -1358,7 +1358,7 @@ public class VanillaVisuals {
                                                                             .is(VillagerProfession.NITWIT)) {
                 return null;
             }
-            String name = switch (Mth.clamp(d.level(), 1, 5)) {
+            String name = switch (Math.clamp(d.level(), 1, 5)) {
                 case 1 -> "stone";
                 case 2 -> "iron";
                 case 3 -> "gold";

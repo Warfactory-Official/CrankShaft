@@ -6,7 +6,7 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.GlBuffer;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainReceiverBuffers;
 import dev.engine_room.flywheel.backend.gl.buffer.GlDeviceAddressRetirement;
@@ -34,8 +34,8 @@ final class GlMeshUtil {
         if (view == null || !(view.texture() instanceof GlTexture glTexture)) {
             return;
         }
-        GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + unit);
-        GlStateManager._bindTexture(glTexture.glId());
+        GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + unit);
+        GlStateOps._bindTexture(glTexture.glId());
         GL33C.glBindSampler(unit, samplerObj);
         GlTextureLevelState.applyMipLevels(glTexture, view.baseMipLevel(), view.baseMipLevel() + view.mipLevels() - 1);
     }

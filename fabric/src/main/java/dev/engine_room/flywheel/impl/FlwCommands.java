@@ -3,8 +3,6 @@ package dev.engine_room.flywheel.impl;
 import com.mojang.brigadier.Command;
 
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.arguments.BoolArgumentType;
-import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import dev.engine_room.flywheel.api.backend.Backend;
@@ -17,6 +15,8 @@ import dev.engine_room.flywheel.backend.compile.LightSmoothness;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDebug;
 import dev.engine_room.flywheel.backend.engine.uniform.DebugMode;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
+import dev.engine_room.flywheel.compat.lib.BooleanArgument;
+import dev.engine_room.flywheel.compat.lib.IntegerArgument;
 import dev.engine_room.flywheel.impl.compat.SodiumCompat;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
@@ -64,7 +64,7 @@ public final class FlwCommands {
                                                                           "command.flywheel.backend.set", actualIdStr));
                                                            return Command.SINGLE_SUCCESS;
                                                        }))
-                                   .then(ClientCommands.argument("id", BackendArgument.INSTANCE)
+                                   .then(ClientCommands.argument("id", BackendArgument.ARGUMENT)
                                                        .executes(context -> {
                                                            Backend requestedBackend = context.getArgument("id",
                                                                    Backend.class);
@@ -126,7 +126,7 @@ public final class FlwCommands {
                                                        })));
 
         command.then(ClientCommands.literal("lightSmoothness")
-                                   .then(ClientCommands.argument("mode", LightSmoothnessArgument.INSTANCE)
+                                   .then(ClientCommands.argument("mode", LightSmoothnessArgument.ARGUMENT)
                                                        .executes(context -> {
                                                            LightSmoothness oldValue = FabricFlwConfig.INSTANCE.backendConfig.lightSmoothness;
                                                            LightSmoothness newValue = context.getArgument("mode",
@@ -212,9 +212,9 @@ public final class FlwCommands {
         }
         oit.then(modeCmd);
         oit.then(ClientCommands.literal("layers")
-                               .then(ClientCommands.argument("n", IntegerArgumentType.integer(0, OitConfig.MAX_LAYERS))
+                               .then(ClientCommands.argument("n", IntegerArgument.integer(0, OitConfig.MAX_LAYERS))
                                                    .executes(context -> {
-                                                       int n = IntegerArgumentType.getInteger(context, "n");
+                                                       int n = IntegerArgument.getInteger(context, "n");
                                                        var mode = OitConfig.setLayersForEffective(n);
                                                        if (mode == null) {
                                                            context.getSource().sendError(Component.translatable(
@@ -233,10 +233,10 @@ public final class FlwCommands {
                                }));
         #if MC < 26.3
         oit.then(ClientCommands.literal("exactweather")
-                               .then(ClientCommands.argument("value", BoolArgumentType.bool())
+                               .then(ClientCommands.argument("value", BooleanArgument.bool())
                                                    .executes(context -> {
                                                        OitConfig.setExactFabulous(
-                                                               BoolArgumentType.getBool(context, "value"));
+                                                               BooleanArgument.getBool(context, "value"));
                                                        context.getSource()
                                                               .sendFeedback(OitConfig.statusComponent());
                                                        return Command.SINGLE_SUCCESS;
@@ -251,7 +251,7 @@ public final class FlwCommands {
         debug.then(ClientCommands.literal("crumbling")
                                  .then(ClientCommands.argument("pos", BlockPosArgument.blockPos())
                                                      .then(ClientCommands.argument("stage",
-                                                                                 IntegerArgumentType.integer(0, 9))
+                                                                                 IntegerArgument.integer(0, 9))
                                                                          .executes(context -> {
                                                                              Entity executor = context.getSource()
                                                                                                       .getEntity();
@@ -261,7 +261,7 @@ public final class FlwCommands {
                                                                              }
 
                                                                              BlockPos pos = getBlockPos(context, "pos");
-                                                                             int value = IntegerArgumentType.getInteger(
+                                                                             int value = IntegerArgument.getInteger(
                                                                                      context, "stage");
 
                                                                              executor.level()
@@ -273,7 +273,7 @@ public final class FlwCommands {
                                                                          }))));
 
         debug.then(ClientCommands.literal("shader")
-                                 .then(ClientCommands.argument("mode", DebugModeArgument.INSTANCE)
+                                 .then(ClientCommands.argument("mode", DebugModeArgument.ARGUMENT)
                                                      .executes(context -> {
                                                          DebugMode mode = context.getArgument("mode", DebugMode.class);
                                                          FrameUniforms.debugMode(mode);

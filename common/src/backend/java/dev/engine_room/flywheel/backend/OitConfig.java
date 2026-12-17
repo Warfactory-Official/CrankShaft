@@ -123,7 +123,11 @@ public final class OitConfig {
     }
 
     public static boolean coefficientArray() {
+        #if MC >= 26.4
+        return false;
+        #else
         return !VkContext.isVulkanHost() && GlCompat.SUPPORTS_TEXTURE_VIEW;
+        #endif
     }
 
     private static boolean hostSupportsInsert() {
@@ -148,12 +152,12 @@ public final class OitConfig {
     public static Path resolvePath(Path requested) {
         boolean interlock = hostSupportsInterlock();
         boolean insert = hostSupportsInsert();
-        Path p = requested == Path.AUTO ? (interlock && insert ? Path.MLAB : Path.WAVELET) : requested;
+        Path p = requested == Path.AUTO ? (interlock && insert ? Path.MLAB : Path.BASE) : requested;
         if (p == Path.MLAB && (!interlock || !supportsInsertMode(OitInsertMode.MLAB))
                 || p == Path.KBUFFER && !supportsInsertMode(OitInsertMode.KBUFFER)
                 || p == Path.ABUFFER && !supportsInsertMode(OitInsertMode.ABUFFER)
-                || p != Path.WAVELET && !insert) {
-            p = Path.WAVELET;
+                || p != Path.BASE && !insert) {
+            p = Path.BASE;
         }
         return p;
     }
@@ -163,7 +167,7 @@ public final class OitConfig {
             case KBUFFER -> OitInsertMode.KBUFFER;
             case MLAB -> OitInsertMode.MLAB;
             case ABUFFER -> OitInsertMode.ABUFFER;
-            case AUTO, WAVELET -> null;
+            case AUTO, #if MC >= 26.4 DEPTH_BIN #else WAVELET #endif -> null;
         };
     }
 
@@ -261,7 +265,11 @@ public final class OitConfig {
     }
 
     public enum Path implements StringRepresentable {
-        AUTO, WAVELET, KBUFFER, MLAB, ABUFFER;
+        // 26.4: vanilla's depth bins replace the wavelet chain.
+        AUTO, #if MC >= 26.4 DEPTH_BIN, #else WAVELET, #endif KBUFFER, MLAB, ABUFFER;
+
+        /** The path every host supports; insert paths resolve to it when unsupported. */
+        public static final Path BASE = #if MC >= 26.4 DEPTH_BIN #else WAVELET #endif;
 
         @Override
         public String getSerializedName() {

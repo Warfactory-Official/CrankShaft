@@ -11,13 +11,24 @@ import dev.engine_room.flywheel.lib.model.baked.PartialModelEventHandler;
 import dev.engine_room.flywheel.lib.visualization.SimpleBlockEntityVisualizer;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.client.Minecraft;
+#if MC >= 26.4
+import net.minecraft.client.core.registries.ClientRegistries;
+import net.minecraft.client.gui.components.debug.DebugGroup;
+import net.minecraft.client.gui.components.debug.DebugScreenEntry;
+#else
 import net.minecraft.client.gui.components.debug.DebugScreenEntryList;
+#endif
 import net.minecraft.client.gui.components.debug.DebugScreenEntryStatus;
 import net.minecraft.client.gui.components.debug.DebugScreenProfile;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.LevelRenderer;
+#if MC < 26.4
 import net.minecraft.commands.synchronization.ArgumentTypeInfos;
+#endif
 import net.minecraft.resources.Identifier;
+#if MC >= 26.4
+import net.minecraft.resources.ResourceKey;
+#endif
 import net.minecraft.server.level.BlockDestructionProgress;
 import net.minecraft.world.level.Level;
 import net.neoforged.api.distmarker.Dist;
@@ -28,13 +39,20 @@ import net.neoforged.fml.event.config.ModConfigEvent;
 import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
 import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.client.event.AddClientReloadListenersEvent;
+#if MC >= 26.4
+import net.neoforged.neoforge.client.event.AppendDebugScreenProfilesEvent;
+#else
 import net.neoforged.neoforge.client.event.RegisterDebugEntriesEvent;
+#endif
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.event.tick.LevelTickEvent;
+#if MC >= 26.4
+import net.neoforged.neoforge.registries.RegisterEvent;
+#endif
 import org.joml.Matrix4fc;
 import org.jspecify.annotations.Nullable;
 
@@ -45,12 +63,15 @@ import java.util.SortedSet;
 @Mod(value = Flywheel.MOD_ID, dist = Dist.CLIENT)
 public final class FlywheelNeoForge {
     public FlywheelNeoForge(IEventBus modEventBus, ModContainer modContainer) {
-        #if MC >= 26.3
+        #if MC >= 26.3 && MC < 26.4
         FlwImplXplatImpl.registerNativeVulkanFactories();
         #endif
         NeoForgeFlwConfig.INSTANCE.registerSpecs(modContainer);
         modEventBus.addListener((ModConfigEvent.Loading _) -> NeoForgeFlwConfig.INSTANCE.syncOitToRuntime());
-        modEventBus.addListener((ModConfigEvent.Reloading _) -> NeoForgeFlwConfig.INSTANCE.syncOitToRuntime());
+        // FML dispatches Reloading under the config lock its file watcher holds from reading to publishing the file; a
+        // warm-up inside the dispatch delays the watcher's reload of an earlier save onto the caller's next set().
+        modEventBus.addListener((ModConfigEvent.Reloading _) ->
+                Minecraft.getInstance().schedule(NeoForgeFlwConfig.INSTANCE::syncOitToRuntime));
         FlwImpl.init();
 
         if (!FMLEnvironment.isProduction()) {
@@ -65,6 +86,21 @@ public final class FlywheelNeoForge {
         IEventBus gameEventBus = NeoForge.EVENT_BUS;
 
         gameEventBus.addListener(FlwCommands::registerClientCommands);
+        #if MC >= 26.4
+        // 26.4: client-only argument types have no registry entry; debug entries are a client registry.
+        ResourceKey<DebugScreenEntry> debugId = ResourceKey.create(ClientRegistries.DEBUG_SCREEN_ENTRY,
+                Identifier.fromNamespaceAndPath(Flywheel.ID, "debug_info"));
+        DebugGroup debugGroup = DebugGroup.Builder.titleless().build();
+        DebugScreenEntry debugEntry = (displayer, _, _, _) -> {
+            List<String> lines = new ArrayList<>();
+            FlwDebugInfo.addDebugInfo(Minecraft.getInstance(), lines);
+            displayer.addToGroup(debugGroup, lines);
+        };
+        modEventBus.addListener((RegisterEvent e) -> e.register(ClientRegistries.DEBUG_SCREEN_ENTRY,
+                debugId.identifier(), () -> debugEntry));
+        modEventBus.addListener((AppendDebugScreenProfilesEvent e) ->
+                e.includeInProfile(debugId, DebugScreenProfile.DEFAULT, DebugScreenEntryStatus.IN_OVERLAY));
+        #else
         modEventBus.addListener((FMLClientSetupEvent e) -> e.enqueueWork(() -> {
             ArgumentTypeInfos.registerByClass(BackendArgument.class, BackendArgument.INFO);
             ArgumentTypeInfos.registerByClass(DebugModeArgument.class, DebugModeArgument.INFO);
@@ -83,6 +119,7 @@ public final class FlywheelNeoForge {
                 debugEntries.loadProfile(DebugScreenProfile.DEFAULT);
             }
         });
+        #endif
 
         modEventBus.addListener(PartialModelEventHandler::onRegisterStandalone);
         modEventBus.addListener(PartialModelEventHandler::onBakingCompleted);

@@ -25,6 +25,9 @@ import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
+#if MC >= 26.4
+import net.minecraft.client.renderer.pipeline.variant.EntityRenderPipelineVariant;
+#endif
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.Vec3i;
@@ -264,6 +267,17 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
     // Compat with Iris: it draws a blended vanilla entity render type after its deferred passes, through the program
     // the pipeline maps to.
     static ModelTree irisRouted(ModelTree tree, RenderType renderType) {
+        #if MC >= 26.4
+        RenderPipeline pipeline = renderType.nonOitPipeline;
+        if (pipeline == entityPipeline(EntityRenderPipelineVariant.TRANSLUCENT)
+                || pipeline == entityPipeline(EntityRenderPipelineVariant.TRANSLUCENT_CULL)) {
+            return PackTaggedModel.tag(tree, List.of(PackIdentity.ENTITIES_TRANSLUCENT));
+        }
+        if (pipeline == entityPipeline(EntityRenderPipelineVariant.EYES)
+                || pipeline == entityPipeline(EntityRenderPipelineVariant.TRANSLUCENT_EMISSIVE)) {
+            return PackTaggedModel.tag(tree, List.of(PackIdentity.SPIDER_EYES));
+        }
+        #else
         RenderPipeline pipeline = renderType.pipeline();
         if (pipeline == RenderPipelines.ENTITY_TRANSLUCENT || pipeline == RenderPipelines.ENTITY_TRANSLUCENT_CULL) {
             return PackTaggedModel.tag(tree, List.of(PackIdentity.ENTITIES_TRANSLUCENT));
@@ -271,8 +285,16 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
         if (pipeline == RenderPipelines.EYES || pipeline == RenderPipelines.ENTITY_TRANSLUCENT_EMISSIVE) {
             return PackTaggedModel.tag(tree, List.of(PackIdentity.SPIDER_EYES));
         }
+        #endif
         return tree;
     }
+    #if MC >= 26.4
+
+    // 26.4: equal parameters return the cached pipeline instance, so identity still selects the vanilla family.
+    private static RenderPipeline entityPipeline(EntityRenderPipelineVariant variant) {
+        return RenderPipelines.entity(new RenderPipelines.EntityParameters(variant, null));
+    }
+    #endif
 
     protected abstract Identifier texture(S state);
 

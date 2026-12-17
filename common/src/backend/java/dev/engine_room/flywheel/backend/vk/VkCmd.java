@@ -17,6 +17,16 @@ public final class VkCmd {
         }
     }
 
+    /**
+     * Ends raw work on targets Minecraft's later commands use: Minecraft records its barriers only after its own
+     * commands, so the work completes, and its {@code srcAccess} writes (0 after reads only) become visible, before
+     * every later command.
+     */
+    public static void publish(VkCommandBuffer cmd, int srcStage, int srcAccess) {
+        memoryBarrier(cmd, srcStage, VK10.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, srcAccess,
+                VK10.VK_ACCESS_MEMORY_READ_BIT | VK10.VK_ACCESS_MEMORY_WRITE_BIT);
+    }
+
     public static void setViewportScissor(VkCommandBuffer cmd, int width, int height) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkViewport.Buffer vp = VkViewport.calloc(1, stack);

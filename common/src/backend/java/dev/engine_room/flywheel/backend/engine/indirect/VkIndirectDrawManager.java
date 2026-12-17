@@ -143,13 +143,6 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         return false;
     }
 
-    static void bindGraphicsPipeline(VkCommandBuffer cmd, long handle, VkDescriptorLayout layout) {
-        VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
-        if (VkPrograms.bindlessTexturesEnabled()) {
-            VkBindlessTable.bind(cmd, layout.pipelineLayout());
-        }
-    }
-
     static void drawUberIndirect(VkCommandBuffer cmd, VkBuffer drawBuffer, UberDraw batch) {
         VK10.vkCmdDrawIndexedIndirect(cmd, drawBuffer.vkBuffer(),
                 (long) batch.start() * DRAW_COMMAND_STRIDE, batch.end() - batch.start(), DRAW_COMMAND_STRIDE);
@@ -766,7 +759,8 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
             VkContext.pushLabel(cmd, pass2 ? "flywheel:vk/opaque_pass2" : "flywheel:vk/opaque");
             drawSolid(cmd, projection, dynamicTransforms, fog, lights, globals, renderOriginSlice,
-                    textureManager, overlayView, overlaySampler, lightmapView, VkContext.colorFormat(colorView), pass2);
+                    textureManager, overlayView, overlaySampler, lightmapView, VkContext.colorFormat(colorView),
+                    #if MC >= 26.4 VkContext.subpass(pass), #endif pass2);
             VkContext.popLabel(cmd);
         } finally {
             FlwPassBarrier.clear();
@@ -879,7 +873,7 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             }
             VkGraphicsPipeline pipeline = selection.pipeline();
             long handle = oitPipeline(pipeline, DepthState.undepthed(material));
-            if (materialState.rebind(handle)) bindGraphicsPipeline(cmd, handle, pipeline.layout());
+            if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.producer(cmd, material);
             writeUberCommon(fs, fs.indexTable, fs.draw, multiDraw.start());
             writeLineFrame(fs, material);
@@ -888,10 +882,16 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
                 writeAtlasTrio(f.textureManager(), material.texture(),
                         VkContext.sampler(MaterialSamplers.get(material)),
                         f.overlayView(), f.overlaySampler(), f.lightmapView());
+                #if MC < 26.4
                 if (needsColor) writer.sampler(15, f.blueNoiseView(), f.blueNoiseSampler());
+                #endif
             }
             writeLightFog(fs, f.fog(), f.lights(), f.globals(), f.renderOriginSlice());
+            #if MC >= 26.4
+            VkNativeOitPass.writeInputs(writer, mode);
+            #else
             if (needsColor) VkWaveletOitChain.writeOitReads(writer, f, mode, folded);
+            #endif
             writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             submitUberDraws(cmd, fs.draw, multiDraw, pipeline.layout(), selection.generation());
         }
@@ -934,7 +934,7 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             }
             VkGraphicsPipeline pipeline = selection.pipeline();
             long handle = oitPipeline(pipeline, DepthState.undepthed(material));
-            if (materialState.rebind(handle)) bindGraphicsPipeline(cmd, handle, pipeline.layout());
+            if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.producer(cmd, material);
             writeUberCommon(fs, fs.indexTable, fs.draw, multiDraw.start());
             writeLineFrame(fs, material);
@@ -954,19 +954,22 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         }
     }
 
+    // 26.4: renderpearl passes are VkRenderPasses; draws bind the variant for target, the open pass's subpass.
     void drawSolid(VkCommandBuffer cmd, GpuBufferSlice projection, GpuBufferSlice dynamicTransforms,
                    GpuBufferSlice fog, GpuBufferSlice lights, GpuBuffer globals, GpuBufferSlice renderOriginSlice,
                    TextureManager textureManager, long overlayView, long overlaySampler, long lightmapView,
-                   int colorFormat, boolean pass2) {
+                   int colorFormat, #if MC >= 26.4 VkGraphicsPipeline.Subpass target, #endif boolean pass2) {
         drawVertexPath(cmd, projection, dynamicTransforms, fog, lights, globals, renderOriginSlice,
-                textureManager, overlayView, overlaySampler, lightmapView, colorFormat, pass2);
+                textureManager, overlayView, overlaySampler, lightmapView, colorFormat,
+                #if MC >= 26.4 target, #endif pass2);
     }
 
     private void drawVertexPath(VkCommandBuffer cmd, GpuBufferSlice projection, GpuBufferSlice dynamicTransforms,
                                 GpuBufferSlice fog, GpuBufferSlice lights, GpuBuffer globals,
                                 GpuBufferSlice renderOriginSlice,
                                 TextureManager textureManager, long overlayView, long overlaySampler, long lightmapView,
-                                int colorFormat, boolean pass2) {
+                                int colorFormat, #if MC >= 26.4 VkGraphicsPipeline.Subpass target, #endif
+                                boolean pass2) {
         if (uberMultiDraws.isEmpty()) {
             return;
         }
@@ -985,8 +988,8 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
                 continue;
             }
             VkGraphicsPipeline pipeline = selection.pipeline();
-            long handle = pipeline.variant(null, DepthState.draw(material));
-            if (materialState.rebind(handle)) bindGraphicsPipeline(cmd, handle, pipeline.layout());
+            long handle = pipeline.variant(#if MC >= 26.4 target #else null #endif, DepthState.draw(material));
+            if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.draw(cmd, material);
 
             if (!bindless) {
@@ -1087,7 +1090,7 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             VkBuffer objectBuffer = objectStorage.objectBuffer();
             CrumblingFrame cf = new CrumblingFrame(fs, objectBuffer, tm, crackSampler, overlayView, lightmapView,
                     loSampler, projection, dynamicTransforms, fog, lights, renderOriginSlice, vertexVk, indexVk,
-                    VkContext.colorFormat(colorView));
+                    VkContext.colorFormat(colorView) #if MC >= 26.4 , VkContext.subpass(pass) #endif);
             for (var groupEntry : byType.entrySet()) {
                 InstanceType<?> instanceType = groupEntry.getKey().instanceType();
 
@@ -1115,7 +1118,8 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
                                 ShaderWarmup.skipped(draw.material(), instanceType);
                                 continue;
                             }
-                            long handle = pipeline.variant(null, DepthState.undepthed(crumblingMaterial));
+                            long handle = pipeline.variant(#if MC >= 26.4 cf.target() #else null #endif,
+                                    DepthState.undepthed(crumblingMaterial));
                             if (materialState.rebind(handle)) {
                                 VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
                             }
@@ -1271,7 +1275,8 @@ public class VkIndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
                           long lightmapView, long loSampler, GpuBufferSlice projection,
                           GpuBufferSlice dynamicTransforms,
                           GpuBufferSlice fog, GpuBufferSlice lights, GpuBufferSlice renderOriginSlice,
-                          long vertexVk, long indexVk, int colorFormat) {
+                          long vertexVk, long indexVk, int colorFormat
+                          #if MC >= 26.4 , VkGraphicsPipeline.Subpass target #endif) {
     }
 
     private final class Group<I extends Instance> {

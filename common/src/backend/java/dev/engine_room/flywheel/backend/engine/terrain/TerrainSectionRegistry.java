@@ -13,7 +13,6 @@ import it.unimi.dsi.fastutil.longs.LongIterator;
 import net.caffeinemc.mods.sodium.client.render.chunk.data.SectionRenderDataUnsafe;
 import net.caffeinemc.mods.sodium.client.render.chunk.region.RenderRegion;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
-import net.minecraft.util.Mth;
 import net.minecraft.util.Util;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
@@ -469,7 +468,7 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
             return 1.0f;
         }
         long fadeMs = activeFadeDuration.get(key);
-        return fadeMs <= 0L ? 1.0f : Mth.clamp((float) (now - activeFadeFirstSeen.get(key)) / (float) fadeMs, 0.0f,
+        return fadeMs <= 0L ? 1.0f : Math.clamp((float) (now - activeFadeFirstSeen.get(key)) / (float) fadeMs, 0.0f,
                 1.0f);
     }
 
@@ -484,7 +483,7 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
             long fadeMs = activeFadeDuration.get(key);
             int regionId = (int) (key >>> 8);
             int s = (int) (key & 0xFFL);
-            float vis = fadeMs <= 0L ? 1.0f : Mth.clamp((float) (now - firstSeen) / (float) fadeMs, 0.0f, 1.0f);
+            float vis = fadeMs <= 0L ? 1.0f : Math.clamp((float) (now - firstSeen) / (float) fadeMs, 0.0f, 1.0f);
             writeTranslucentVis(regionId, s, vis);
             if (vis >= 1.0f) {
                 it.remove();

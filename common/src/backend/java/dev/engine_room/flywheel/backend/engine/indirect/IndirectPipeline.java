@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
 import com.mojang.renderpearl.api.GpuFormat;
+import dev.engine_room.flywheel.compat.backend.PipelineOps;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.BlendFactor;
 import com.mojang.renderpearl.api.pipeline.BlendFunction;
@@ -188,7 +189,7 @@ public final class IndirectPipeline {
         }
 
         int writeMask = colorWrite ? ColorTargetState.WRITE_ALL : ColorTargetState.WRITE_NONE;
-        return new ColorTargetState(Optional.ofNullable(blend), GpuFormat.RGBA8_UNORM, writeMask);
+        return PipelineOps.colorTarget(Optional.ofNullable(blend), GpuFormat.RGBA8_UNORM, writeMask);
     }
 
     private record VertexAssembly(MaterialShaders material, boolean debug, boolean embedded, boolean far,

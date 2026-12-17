@@ -13,7 +13,12 @@ import dev.engine_room.flywheel.backend.compile.OitMode;
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.backend.compile.VkPrograms;
 import dev.engine_room.flywheel.backend.engine.SodiumTerrainOitReplay;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+import net.minecraft.client.renderer.oit.OitStage;
+#else
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
+#endif
 import dev.engine_room.flywheel.backend.engine.indirect.VkFoldedOitReplay;
 import dev.engine_room.flywheel.backend.engine.indirect.VkMlabBuffers;
 #if MC >= 26.3
@@ -35,7 +40,6 @@ import net.caffeinemc.mods.sodium.client.render.chunk.region.RenderRegion;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureAtlas;
-import net.minecraft.util.Mth;
 import net.minecraft.util.Util;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
@@ -162,7 +166,7 @@ final class VkTerrainClassicDrawManager implements TerrainDispatcher, SodiumTerr
                     (region.getChunkZ() + TerrainSectionMath.localSectionZ(section)) << 4);
         }
         long duration = times.durations[section];
-        return duration == 0L ? 1.0F : Mth.clamp((float) (now - times.starts[section]) / duration, 0.0F, 1.0F);
+        return duration == 0L ? 1.0F : Math.clamp((float) (now - times.starts[section]) / duration, 0.0F, 1.0F);
     }
 
     @Override
@@ -174,6 +178,22 @@ final class VkTerrainClassicDrawManager implements TerrainDispatcher, SodiumTerr
     public void prepareCull(GpuTextureView _, int _, int _, boolean _) {
     }
 
+    #if MC >= 26.4
+    // 26.4: a depth-bin stage inside vanilla's Improved Transparency pass, which owns the stage's inputs.
+    @Override
+    public void replayStage(RenderPass pass, OitStage stage, GpuTextureView lightmapView, GpuSampler clampLinear) {
+        if (!captured || draws.isEmpty()) {
+            return;
+        }
+        var mode = DepthBinOit.mode(stage);
+        VkCommandBuffer cmd = VkContext.renderPass(pass).commandBuffer;
+        VkGraphicsPipeline pipeline = programs.terrain().classicTranslucentProducerPipeline(mode);
+        VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, VkNativeOitPass.enginePipeline(pipeline));
+        writeCommon(lightmapView, clampLinear);
+        VkNativeOitPass.writeInputs(writer, mode);
+        submit(cmd, pipeline);
+    }
+    #else
     @Override
     public void replay(RenderPass pass, OitMode mode, OitFramebuffer framebuffer, GpuTextureView lightmapView,
                        GpuTextureView blueNoiseView, GpuSampler clampLinear, GpuSampler oitSampler,
@@ -222,6 +242,7 @@ final class VkTerrainClassicDrawManager implements TerrainDispatcher, SodiumTerr
         }
         submit(cmd, pipeline);
     }
+    #endif
 
     @Override
     public void replayMlab(VkCommandBuffer cmd, OitInsertMode mode, VkMlabBuffers mlab, GpuTextureView lightmapView,

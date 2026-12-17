@@ -23,7 +23,8 @@ public final class SodiumOptionTooltips {
     private static final Identifier OIT = SodiumConfig.id("oit");
     private static final Identifier TERRAIN = SodiumConfig.id("terrain");
     private static final Identifier EXACT = texture("exact");
-    private static final Identifier WAVELET = texture("oit_wavelet");
+    // TODO(26.4): capture a depth-bin preview; the wavelet capture stands in.
+    private static final Identifier BASE = texture("oit_wavelet");
     private static final Identifier[] TERRAIN_TEXTURES = Arrays.stream(TerrainMode.values())
                                                                .map(mode -> mode == TerrainMode.FULL ? EXACT : texture(
                                                                        "terrain_" + lower(mode)))
@@ -42,10 +43,11 @@ public final class SodiumOptionTooltips {
     public static Component oitDescription(OitConfig.Path requested) {
         var resolved = OitConfig.resolvePath(requested);
         var key = "preview.oit." + lower(resolved);
-        var description = resolved == OitConfig.Path.WAVELET ? SodiumConfig.text(key)
+        var description = resolved == OitConfig.Path.BASE ? SodiumConfig.text(key)
                 : SodiumConfig.text(key, layers(resolved));
         if (requested == OitConfig.Path.AUTO || requested == resolved) return description;
-        return SodiumConfig.text("preview.fallback").append(" ").append(description);
+        return SodiumConfig.text("preview.fallback", SodiumConfig.text("oit." + lower(OitConfig.Path.BASE)))
+                           .append(" ").append(description);
     }
 
     /**
@@ -64,7 +66,7 @@ public final class SodiumOptionTooltips {
             return TERRAIN_TEXTURES[mode.ordinal()];
         }
         var path = (OitConfig.Path) value;
-        return OitConfig.resolvePath(path) == OitConfig.Path.WAVELET ? WAVELET : EXACT;
+        return OitConfig.resolvePath(path) == OitConfig.Path.BASE ? BASE : EXACT;
     }
 
     @SuppressWarnings("unchecked")

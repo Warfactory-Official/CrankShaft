@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine;
 
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import dev.engine_room.flywheel.backend.FlwBackend;
 import org.lwjgl.opengl.*;
 import org.lwjgl.system.MemoryStack;
@@ -69,34 +70,36 @@ public final class GlStateAssert {
         mismatches += checkFloat(label, "POLY_OFFSET.units", poly.units, GL11.glGetFloat(GL11.GL_POLYGON_OFFSET_UNITS));
 
         // ---- Color logic op ----
+        #if MC < 26.4
         GlStateManager.ColorLogicState logic = GlStateManager.COLOR_LOGIC;
         mismatches += checkBool(label, "COLOR_LOGIC.enable.enabled", logic.enable.enabled,
                 GL11.glIsEnabled(GL11.GL_COLOR_LOGIC_OP));
         mismatches += checkInt(label, "COLOR_LOGIC.op", logic.op, GL11.glGetInteger(GL11.GL_LOGIC_OP_MODE));
+        #endif
 
         // ---- Scissor ----
         mismatches += checkBool(label, "SCISSOR.mode.enabled", GlStateManager.SCISSOR.mode.enabled,
                 GL11.glIsEnabled(GL11.GL_SCISSOR_TEST));
 
         // ---- Color write mask (per-attachment; cache packs RGBA into a 4-bit mask) ----
-        int[] colorMask = GlStateManager.COLOR_MASK;
+        int[] colorMask = GlStateOps.colorMask();
         for (int i = 0; i < colorMask.length; i++) {
             int actual = readColorMaski(i);
             mismatches += checkInt(label, "COLOR_MASK[" + i + "]", colorMask[i], actual);
         }
 
         // ---- Framebuffer bindings GlStateManager itself tracks ----
-        mismatches += checkInt(label, "readFbo", GlStateManager.readFbo,
+        mismatches += checkInt(label, "readFbo", GlStateOps.readFbo(),
                 GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING));
-        mismatches += checkInt(label, "writeFbo", GlStateManager.writeFbo,
+        mismatches += checkInt(label, "writeFbo", GlStateOps.writeFbo(),
                 GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING));
 
         // ---- Active texture unit (cache stores it 0-based; GL reports GL_TEXTURE0 + u) ----
         int savedActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
-        mismatches += checkInt(label, "activeTexture", GlStateManager.activeTexture, savedActive - GL13.GL_TEXTURE0);
+        mismatches += checkInt(label, "activeTexture", GlStateOps.activeTexture(), savedActive - GL13.GL_TEXTURE0);
 
         // ---- Per-unit GL_TEXTURE_2D bindings. Probe with raw glActiveTexture, restore at the end. ----
-        GlStateManager.TextureState[] textures = GlStateManager.TEXTURES;
+        GlStateManager.TextureState[] textures = GlStateOps.textures();
         for (int u = 0; u < textures.length; u++) {
             GL13.glActiveTexture(GL13.GL_TEXTURE0 + u);
             int actual = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);

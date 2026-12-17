@@ -8,9 +8,11 @@ import dev.engine_room.flywheel.backend.compile.OitMode;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 public interface VkFoldedOitReplay {
+    #if MC < 26.4
     void replayFolded(VkCommandBuffer cmd, OitMode mode, OitFramebuffer framebuffer, GpuTextureView lightmapView,
                       GpuTextureView blueNoiseView, GpuSampler clampLinear, GpuSampler oitSampler,
                       GpuSampler noiseSampler);
+    #endif
 
     void replayMlab(VkCommandBuffer cmd, OitInsertMode oitMode,
                     VkMlabBuffers mlab, GpuTextureView lightmapView, GpuSampler clampLinear);

@@ -50,4 +50,15 @@ abstract class TerrainReceiverRenderPassMixin {
         ((RenderPassBackend) this).setUniform("TerrainReceiverIds", TerrainReceiverBuffers.get(vertices.buffer()));
         #endif
     }
+
+    #if MC >= 26.4
+    // 26.4: vanilla pulls terrain from a texel buffer bound per draw group; vertex slot 0 holds section data.
+    @Inject(method = "setUniform(Ljava/lang/String;Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;)V",
+            at = @At("RETURN"))
+    private void flywheel$bindPulledReceivers(String name, GpuBufferSlice value, CallbackInfo _) {
+        if (!name.equals("TerrainVertexBuffer") || boundPipeline == null
+                || !boundPipeline.uniformIndices().containsKey("TerrainReceiverIds")) return;
+        ((RenderPass) this).setUniform("TerrainReceiverIds", TerrainReceiverBuffers.get(value.buffer()));
+    }
+    #endif
 }

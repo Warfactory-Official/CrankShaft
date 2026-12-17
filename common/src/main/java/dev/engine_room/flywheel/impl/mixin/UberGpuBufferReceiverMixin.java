@@ -25,7 +25,9 @@ abstract class UberGpuBufferReceiverMixin<T> {
     @ModifyVariable(method = "addAllocation", at = @At("HEAD"), argsOnly = true)
     private UberGpuBuffer.UploadCallback<T> flywheel$receiverUpload(UberGpuBuffer.UploadCallback<T> callback,
                                                                     @Local(argsOnly = true) ByteBuffer vertices) {
-        if ((bufferUsage & GpuBuffer.USAGE_VERTEX) == 0) return callback;
+        // 26.4: section vertices are a texel buffer pulled by the terrain shader.
+        if ((bufferUsage & #if MC >= 26.4 GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER #else GpuBuffer.USAGE_VERTEX #endif) == 0)
+            return callback;
         var ids = TerrainReceiverMeshes.find(vertices);
         int count = vertices.remaining() / alignSize;
         return key -> {

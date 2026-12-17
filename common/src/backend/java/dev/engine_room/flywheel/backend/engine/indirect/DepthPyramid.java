@@ -3,6 +3,7 @@ package dev.engine_room.flywheel.backend.engine.indirect;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import dev.engine_room.flywheel.backend.Samplers;
 import dev.engine_room.flywheel.backend.compile.IndirectPrograms;
@@ -55,7 +56,7 @@ public class DepthPyramid {
     // GlStateManager => its T10 cache keeps a raw-deleted id.
     private static void deleteTexture(int id) {
         GL11.glDeleteTextures(id);
-        for (GlStateManager.TextureState state : GlStateManager.TEXTURES) {
+        for (GlStateManager.TextureState state : GlStateOps.textures()) {
             if (state.binding == id) {
                 state.binding = -1;
             }
@@ -77,7 +78,7 @@ public class DepthPyramid {
         GL42.glMemoryBarrier(GL42.GL_FRAMEBUFFER_BARRIER_BIT);
 
         Samplers.DEPTH_PYRAMID.makeActive();
-        GlStateManager._bindTexture(depthBufferTextureId);
+        GlStateOps._bindTexture(depthBufferTextureId);
 
         var downsampleFirstProgram = programs.getDownsampleFirstProgram();
         downsampleFirstProgram.bind();
@@ -129,12 +130,12 @@ public class DepthPyramid {
 
     public void bindForCull() {
         Samplers.DEPTH_PYRAMID.makeActive();
-        GlStateManager._bindTexture(pyramidTextureId != -1 ? pyramidTextureId : ensurePlaceholder());
+        GlStateOps._bindTexture(pyramidTextureId != -1 ? pyramidTextureId : ensurePlaceholder());
     }
 
     public void bindPlaceholder() {
         Samplers.DEPTH_PYRAMID.makeActive();
-        GlStateManager._bindTexture(ensurePlaceholder());
+        GlStateOps._bindTexture(ensurePlaceholder());
     }
 
     private int ensurePlaceholder() {

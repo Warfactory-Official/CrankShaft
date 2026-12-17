@@ -11,6 +11,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 // cache so bind-skip guards don't elide needed re-binds.
 @Mixin(GlStateManager.class)
 abstract class GlStateManagerMixin {
+    #if MC < 26.4
     @Inject(method = "_glBindBuffer(II)V", at = @At("RETURN"), require = 1)
     private static void flywheel$onBindBuffer(int target, int buffer, CallbackInfo _) {
         GlStateTracker._setBuffer(target, buffer);
@@ -26,6 +27,7 @@ abstract class GlStateManagerMixin {
         GlStateTracker._setProgram(program);
         GlStateTracker.invalidateEncoderProgramCache();
     }
+    #endif
 
     @Inject(method = "_glDeleteBuffers(I)V", at = @At("RETURN"), require = 1)
     private static void flywheel$onDeleteBuffers(int buffer, CallbackInfo _) {

@@ -1,12 +1,5 @@
 {
   "client": [
-    "DhLevelRendererMixin",
-    "DhClientApiMixin",
-    "dh335.DhBlazeVanillaFadeRendererMixin",
-    "dh335.DhBlazeWaterRendererMixin",
-    "dh335.DhGlVanillaFadeRendererMixin",
-    "dh335.DhLodOpaqueMixin",
-    "dh335.DhLodWaterMixin",
     "FrontendCommandEncoderDescriptorMixin",
     "FrontendGpuDeviceLodMixin",
     "FrontendRenderPassDescriptorMixin",
@@ -14,6 +7,7 @@
     "LevelRendererNativeOitMixin",
     "LevelRendererSolidPassMixin",
     "OitRenderPassProviderMixin",
+    "RenderPipelineDepthBoundsMixin",
     "RenderSystemNativeOitMixin",
     "ShaderManagerMixin",
     "VulkanDepthlessPipelineMixin"

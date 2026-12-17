@@ -32,7 +32,11 @@ abstract class VulkanBackendMixin {
     #if MC >= 26.3
     // 26.3: FeatureSet sets are immutable; replace the aggregate before native creation and capability recording.
     @ModifyExpressionValue(
+            #if MC >= 26.4
+            method = "createDevice(Ljava/lang/String;ILcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;",
+            #else
             method = "createDevice(Lcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;",
+            #endif
             at = @At(value = "NEW", target = "Lcom/mojang/renderpearl/backend/vulkan/init/FeatureSet;"))
     private FeatureSet flywheel$appendDeviceRequests(FeatureSet featureSet,
                                                       @Local VulkanPhysicalDevice physicalDevice) {

@@ -95,8 +95,12 @@ abstract class SodiumOptionListMixin extends AbstractOptionList implements Sodiu
 
     // Defer rebuilding until input dispatch finishes, so the old child/focus iteration cannot overwrite it.
     @Inject(method = "extractRenderState", at = @At("HEAD"))
+    #if MC >= 26.4
+    private void flywheel$layoutTables(GuiGraphicsExtractor _, CallbackInfo _) {
+    #else
     private void flywheel$layoutTables(GuiGraphicsExtractor _, int _, int _, float _,
                                        CallbackInfo _) {
+    #endif
         if (!flywheel$layoutDirty) return;
         flywheel$layoutDirty = false;
         var scroll = getScrollAmount();

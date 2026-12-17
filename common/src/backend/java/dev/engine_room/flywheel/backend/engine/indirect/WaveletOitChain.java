@@ -121,7 +121,8 @@ public final class WaveletOitChain {
         submitProducerPass(frame, framebuffer.depthRangeDescriptor(depthView, far), OitMode.DEPTH_RANGE, false, chunks,
                 ber, #if MC < 26.3 fabulous, #endif terrain, nativeReplay, producer, mainProducer, mainTarget);
 
-        submitProducerPass(frame, framebuffer.coefficientsDescriptor(depthView), OitMode.GENERATE_COEFFICIENTS, false,
+        framebuffer.clearCoefficients(encoder);
+        submitProducerPass(frame, framebuffer.glCoefficientsDescriptor(depthView), OitMode.GENERATE_COEFFICIENTS, false,
                 chunks, ber, #if MC < 26.3 fabulous, #endif terrain, nativeReplay, producer, mainProducer, mainTarget);
 
         // Port: no depth-from-transmittance pass (the depth writeback after the composite). Its write lands up to a bin

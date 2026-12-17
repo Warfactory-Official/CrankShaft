@@ -1,7 +1,8 @@
 package dev.engine_room.flywheel.backend.gl;
 
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL45C;
 
 public enum GlTextureUnit {
     T0(0),
@@ -48,6 +49,24 @@ public enum GlTextureUnit {
         this.glEnum = GL13.GL_TEXTURE0 + unit;
     }
 
+    /**
+     * Whether Minecraft's GL state cache tracks {@code unit}'s GL_TEXTURE_2D binding, so a raw 2D bind there goes
+     * through it. Engine raw bindings start at T10; the cache covers T0-T11, on 26.4 T0-T15 (frontend pipelines bind
+     * up to 16 units), further under Iris. Render thread.
+     */
+    public static boolean tracked(int unit) {
+        return unit < GlStateOps.textures().length;
+    }
+
+    /**
+     * {@code glBindTextureUnit} of a 2D texture, recorded in Minecraft's GL state cache where it tracks {@code unit}.
+     * Render thread.
+     */
+    public static void bind2D(int unit, int texture) {
+        GL45C.glBindTextureUnit(unit, texture);
+        if (tracked(unit)) GlStateOps.textures()[unit].binding = texture;
+    }
+
     public static GlTextureUnit getActive() {
         return VALUES[GL13.glGetInteger(GL13.GL_ACTIVE_TEXTURE) - GL13.GL_TEXTURE0];
     }
@@ -57,6 +76,6 @@ public enum GlTextureUnit {
     }
 
     public void makeActive() {
-        GlStateManager._activeTexture(glEnum);
+        GlStateOps._activeTexture(glEnum);
     }
 }

@@ -137,6 +137,15 @@ public final class FrameUniforms extends UniformWriter {
      * block keeps its state. Render thread.
      */
     public static void bindView(RenderContext context, Matrix4fc projection) {
+        writeView(context, projection);
+        VIEW_BUFFER.markDirty();
+        VIEW_BUFFER.bind();
+    }
+
+    /**
+     * {@link #bindView}'s block, {@link #size} bytes at the returned address until the next call. Render thread.
+     */
+    public static long writeView(RenderContext context, Matrix4fc projection) {
         Vec3i renderOrigin = VisualizationManager.getOrThrow(context.level()).renderOrigin();
         Camera camera = context.camera();
         Vec3 cameraPos = camera.position();
@@ -151,8 +160,7 @@ public final class FrameUniforms extends UniformWriter {
         writePackedFrustumPlanes(ptr, viewProjection);
         writeBody(ptr + 96, context, renderOrigin, view, proj, viewProjection, pos, look, rot, view, proj,
                 viewProjection, pos, look, rot);
-        VIEW_BUFFER.markDirty();
-        VIEW_BUFFER.bind();
+        return ptr;
     }
 
     public static void update(RenderContext context) {

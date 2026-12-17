@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.backend.engine.instancing;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import dev.engine_room.flywheel.compat.backend.GameTexture;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -12,7 +13,7 @@ import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.backend.opengl.GlBuffer;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import com.mojang.renderpearl.backend.opengl.Uniform;
 import dev.engine_room.flywheel.api.backend.Engine;
 import dev.engine_room.flywheel.api.instance.Instance;
@@ -43,7 +44,6 @@ import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.lib.material.StandardMaterialShaders;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
-import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.client.resources.model.ModelBakery;
 import net.minecraft.core.Vec3i;
@@ -395,13 +395,13 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
             }
 
             if (historyUnit >= 0) {
-                GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + historyUnit);
+                GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + historyUnit);
                 GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, instancer.historyTexture());
-                GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + movedUnit);
+                GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + movedUnit);
                 GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER,
                         instancer.movedTexels() == null ? noMovesTexture() : instancer.movedTexture());
             }
-            GlStateManager._activeTexture(
+            GlStateOps._activeTexture(
                     GL13C.GL_TEXTURE0 + ((Uniform.Utb) uniforms.get("_flw_instances")).samplerIndex());
             GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, instancer.texelTexture());
             bindUbo(uniforms, "_FlwInstanceDraw", materialSlice);
@@ -423,7 +423,7 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
             } finally {
                 MemoryUtil.memFree(bytes);
             }
-            noMovesTexture = GlStateManager._genTexture();
+            noMovesTexture = GlStateOps._genTexture();
             GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, noMovesTexture);
             GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_R32UI, ((GlBuffer) noMoves).handle());
         }
@@ -515,13 +515,13 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
                     prime = false;
                 }
                 if (historyUnit >= 0) {
-                    GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + historyUnit);
+                    GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + historyUnit);
                     GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, instancer.historyTexture(batch));
-                    GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + movedUnit);
+                    GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + movedUnit);
                     GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER,
                             instancer.movedTexels(batch) == null ? noMovesTexture() : instancer.movedTexture(batch));
                 }
-                GlStateManager._activeTexture(
+                GlStateOps._activeTexture(
                         GL13C.GL_TEXTURE0 + ((Uniform.Utb) uniforms.get("_flw_instances")).samplerIndex());
                 GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, instancer.texelTexture(batch));
                 bindUbo(uniforms, "_FlwInstanceDraw", materialSlice);
@@ -588,7 +588,7 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
         insertChain.delete();
         if (noMoves != null) {
             noMoves.close();
-            GlStateManager._deleteTexture(noMovesTexture);
+            GlStateOps._deleteTexture(noMovesTexture);
         }
 
         super.delete();
@@ -749,7 +749,7 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
                             }
                             pass.setRenderPipeline(pipeline);
 
-                            AbstractTexture atlas = textureManager.getTexture(draw.material()
+                            GameTexture atlas = textureManager.getTexture(draw.material()
                                                                                   .texture());
                             pass.setUniform("Sampler0", atlas.getTextureView(), atlasSampler);
                             pass.setUniform("_flw_instances", texels.slice());

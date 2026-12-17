@@ -16,6 +16,9 @@ import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.backend.compile.WarmupCache;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+#if MC >= 26.4
+import dev.engine_room.flywheel.backend.engine.DepthBinOit;
+#endif
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainFog;
@@ -28,6 +31,9 @@ import dev.engine_room.flywheel.backend.glsl.SourceComponent;
 import me.mlbv.meshlet.mesh.shared.MeshShaderPrep;
 import net.minecraft.resources.Identifier;
 import org.lwjgl.opengl.GL20C;
+#if MC >= 26.4
+import org.lwjgl.opengl.GL41C;
+#endif
 import org.lwjgl.opengl.GL43C;
 import org.lwjgl.opengl.NVMeshShader;
 
@@ -99,10 +105,12 @@ public final class GlMeshPipelines implements GlMeshTerrainPrograms {
         return new GlTranslucentTerrainRasterizer(this);
     }
 
+    #if MC < 26.3
     @Override
     public TerrainMeshDrawStrategy guestStrategy() {
         return new IrisTerrainRasterizer(this);
     }
+    #endif
 
     int commandBuilder() {
         return commandBuilders.get(Globals.current());
@@ -207,8 +215,14 @@ public final class GlMeshPipelines implements GlMeshTerrainPrograms {
             evaluate = compileWavelet(OitMode.EVALUATE, key.linear(), receivers, prelude);
             depthRangeProgram = link(TAG, "translucent_depth_range", vertex, depthRange);
             coefficientsProgram = link(TAG, "translucent_coefficients", vertex, coefficients);
+            #if MC >= 26.4
+            bindDepthBinInputs(coefficientsProgram);
+            return new Wavelet(depthRangeProgram, coefficientsProgram,
+                    bindDepthBinInputs(link(TAG, "translucent_evaluate", vertex, evaluate)));
+            #else
             return new Wavelet(depthRangeProgram, coefficientsProgram,
                     link(TAG, "translucent_evaluate", vertex, evaluate));
+            #endif
         } catch (Throwable failure) {
             deletePrograms(depthRangeProgram, coefficientsProgram);
             throw failure;
@@ -221,14 +235,29 @@ public final class GlMeshPipelines implements GlMeshTerrainPrograms {
         return compile(GL20C.GL_FRAGMENT_SHADER, "terrain/gl/translucent_frag.frag",
                 receiverDefines(receivers).andThen(ctx -> {
                     ctx.define(mode.define);
+                    #if MC < 26.4
                     if (OitConfig.coefficientArray()) {
                         ctx.define("_FLW_COEFF_ARRAY");
                     }
+                    #endif
                     if (linear) {
                         ctx.define(TerrainAtlasFilter.LINEAR_DEFINE);
                     }
                 }), prelude, List.of());
     }
+
+    #if MC >= 26.4
+    // 26.4: oit_producer.glsl declares vanilla's depth-bin inputs without bindings; a program lacking one ignores it.
+    private static int bindDepthBinInputs(int program) {
+        GL41C.glProgramUniform1i(program, GL20C.glGetUniformLocation(program, DepthBinOit.DEPTH_BOUNDS_SAMPLER),
+                GlTranslucentTerrainRasterizer.UNIT_DEPTH_RANGE);
+        GL41C.glProgramUniform1i(program, GL20C.glGetUniformLocation(program, DepthBinOit.BINS0),
+                GlTranslucentTerrainRasterizer.UNIT_COEFF0);
+        GL41C.glProgramUniform1i(program, GL20C.glGetUniformLocation(program, DepthBinOit.BINS1),
+                GlTranslucentTerrainRasterizer.UNIT_COEFF0 + 1);
+        return program;
+    }
+    #endif
 
     // Overlay receiver data rides every translucent stage, from the gather through the vertex pull to the fragment.
     private static Consumer<Compilation> receiverDefines(boolean receivers) {

@@ -173,7 +173,7 @@ public final class SodiumDropdownMenu {
         }
         if (popup.visible < popup.entries.length) {
             popup.scrollbar.scrollTo(popup.first * rowHeight);
-            popup.scrollbar.extractRenderState(graphics, mouseX, mouseY, 0);
+            popup.scrollbar.extractRenderState(graphics #if MC < 26.4 , mouseX, mouseY, 0 #endif);
         }
         graphics.disableScissor();
         var hovered = popup.rowAt(mouseX, mouseY);

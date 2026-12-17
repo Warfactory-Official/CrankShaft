@@ -3,7 +3,7 @@ package dev.engine_room.flywheel.backend.engine.instancing;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.backend.opengl.GlBuffer;
-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import dev.engine_room.flywheel.compat.backend.GlStateOps;
 import dev.engine_room.flywheel.api.instance.Instance;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.engine.BaseInstancer;
@@ -167,7 +167,7 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
                                                 (long) count * instanceStride);
             historyCapacity = count;
             if (historyTexture == 0) {
-                historyTexture = GlStateManager._genTexture();
+                historyTexture = GlStateOps._genTexture();
             }
             GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, historyTexture);
             GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_RGBA32UI, ((GlBuffer) historyTexels).handle());
@@ -200,7 +200,7 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
                                                          | GpuBuffer.USAGE_COPY_SRC, needBytes);
             texelCapacity = count;
             if (texelTexture == 0) {
-                texelTexture = GlStateManager._genTexture();
+                texelTexture = GlStateOps._genTexture();
             }
             GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, texelTexture);
             GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_RGBA32UI, ((GlBuffer) instanceTexels).handle());
@@ -281,7 +281,7 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
                                               GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST, bytes);
             movedCapacity = words;
             if (movedTexture == 0) {
-                movedTexture = GlStateManager._genTexture();
+                movedTexture = GlStateOps._genTexture();
             }
             GL11C.glBindTexture(GL31C.GL_TEXTURE_BUFFER, movedTexture);
             GL31C.glTexBuffer(GL31C.GL_TEXTURE_BUFFER, GL30C.GL_R32UI, ((GlBuffer) movedTexels).handle());
@@ -317,7 +317,7 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
             historyCapacity = 0;
         }
         if (historyTexture != 0) {
-            GlStateManager._deleteTexture(historyTexture);
+            GlStateOps._deleteTexture(historyTexture);
             historyTexture = 0;
         }
         if (movedTexels != null) {
@@ -326,7 +326,7 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
             movedCapacity = 0;
         }
         if (movedTexture != 0) {
-            GlStateManager._deleteTexture(movedTexture);
+            GlStateOps._deleteTexture(movedTexture);
             movedTexture = 0;
         }
         if (movedScratch != null) {
@@ -465,7 +465,7 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
             instanceTexels = null;
         }
         if (texelTexture != 0) {
-            GlStateManager._deleteTexture(texelTexture);
+            GlStateOps._deleteTexture(texelTexture);
             texelTexture = 0;
         }
         deleteHistory();

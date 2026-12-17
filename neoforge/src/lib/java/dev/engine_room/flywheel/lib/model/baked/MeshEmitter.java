@@ -97,7 +97,11 @@ final class MeshEmitter {
             }
 
             int bakedColor = quad.bakedColors().color(vertex);
+            #if MC >= 26.4
+            colors.add(ARGB.scaleRGB(ARGB.multiply(instance.getColor(), bakedColor), instance.getBrightness(vertex)));
+            #else
             colors.add(ARGB.multiply(instance.getColor(vertex), bakedColor));
+            #endif
             overlays.add(instance.overlayCoords());
         }
     }

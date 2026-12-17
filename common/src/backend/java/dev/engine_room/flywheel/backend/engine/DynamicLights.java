@@ -219,7 +219,7 @@ public final class DynamicLights {
         double ax = segments[at], ay = segments[at + 1], az = segments[at + 2];
         double abx = segments[at + 3] - ax, aby = segments[at + 4] - ay, abz = segments[at + 5] - az;
         double length = abx * abx + aby * aby + abz * abz;
-        double t = length == 0 ? 0 : Mth.clamp(((camera.x - ax) * abx + (camera.y - ay) * aby
+        double t = length == 0 ? 0 : Math.clamp(((camera.x - ax) * abx + (camera.y - ay) * aby
                 + (camera.z - az) * abz) / length, 0, 1);
         return camera.distanceToSqr(ax + t * abx, ay + t * aby, az + t * abz);
     }

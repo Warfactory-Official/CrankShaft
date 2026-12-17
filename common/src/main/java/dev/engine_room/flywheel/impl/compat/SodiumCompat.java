@@ -54,6 +54,16 @@ public final class SodiumCompat {
     }
     #endif
 
+    #if MC >= 26.4
+    /**
+     * Render thread, before vanilla's Improved Transparency pass: the engine draws this frame's Sodium translucent
+     * terrain through its producer replay, so Sodium's own stage draws are skipped.
+     */
+    public static void claimTranslucentTerrain(ChunkSectionsToRender chunks) {
+        ((SodiumChunkSectionExtension) chunks).flywheel$claimTranslucent();
+    }
+    #endif
+
     @Nullable
     public static <T extends BlockEntity> Object onSetBlockEntityVisualizer(BlockEntityType<T> type,
                                                                             @Nullable BlockEntityVisualizer<? super T> oldVisualizer,
