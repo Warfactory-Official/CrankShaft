@@ -1,5 +1,6 @@
 package dev.engine_room.flywheel.backend.engine.embed;
 
+import dev.engine_room.flywheel.api.compute.GpuCompute;
 import dev.engine_room.flywheel.api.instance.Instance;
 import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.instance.Instancer;
@@ -23,6 +24,7 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
     @Nullable
     private final EmbeddedEnvironment parent;
     private final InstancerProvider instancerProvider;
+    private final @Nullable GpuCompute compute;
     private final int drawTag;
 
     private final Matrix4f pose = new Matrix4f();
@@ -50,6 +52,7 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
                 return engine.instancer(EmbeddedEnvironment.this, type, model, bias);
             }
         };
+        compute = engine.compute(this);
     }
 
     public EmbeddedEnvironment(EngineImpl engine, Vec3i renderOrigin, int drawTag) {
@@ -65,6 +68,11 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
     @Override
     public InstancerProvider instancerProvider() {
         return instancerProvider;
+    }
+
+    @Override
+    public @Nullable GpuCompute compute() {
+        return compute;
     }
 
     @Override
@@ -114,6 +122,10 @@ public class EmbeddedEnvironment implements VisualEmbedding, Environment {
      */
     public Matrix4fc posePrevious() {
         return posePrevious;
+    }
+
+    void resetMotionHistory() {
+        flushed = false;
     }
 
     public void flush(long ptr) {

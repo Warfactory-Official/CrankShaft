@@ -13,9 +13,9 @@ import java.util.concurrent.ForkJoinTask;
 import java.util.function.BiConsumer;
 
 public final class Distribute {
-    // FJP work-stealing rebalances load, so leaves only need to be coarse enough to amortize
-    // per-task scheduling -- not the Synchronizer's x32 over-decomposition (~8 leaves/thread).
-    private static final int FJP_LEAF_DENOMINATOR = 8;
+    // Entity poses vary in cost. Leave a few ranges per worker for stealing even in a busy scene.
+    private static final int ITEM_RANGES_PER_WORKER = 4;
+    private static final int SLICES_PER_WORKER = 8;
 
     private Distribute() {
     }
@@ -45,7 +45,7 @@ public final class Distribute {
 
         final ForkJoinPool fjp = taskExecutor.forkJoinPool();
         if (fjp != null) {
-            int fjpThreshold = Math.max(1, sliceSize(taskExecutor, size, FJP_LEAF_DENOMINATOR));
+            int fjpThreshold = itemThreshold(taskExecutor, size);
             var task = new TaskRangeTask<>(null, list, 0, size, fjpThreshold, context, action, onCompletion,
                     taskExecutor);
             runOnFjp(fjp, task);
@@ -104,7 +104,7 @@ public final class Distribute {
 
         final ForkJoinPool fjp = taskExecutor.forkJoinPool();
         if (fjp != null) {
-            int fjpThreshold = Math.max(1, sliceSize(taskExecutor, size, FJP_LEAF_DENOMINATOR));
+            int fjpThreshold = sliceSize(taskExecutor, size, SLICES_PER_WORKER);
             var task = new SliceRangeTask<>(null, list, 0, size, fjpThreshold, context, action, onCompletion,
                     taskExecutor);
             runOnFjp(fjp, task);
@@ -202,6 +202,14 @@ public final class Distribute {
         return sliceSize(taskExecutor, totalSize, 32);
     }
 
+    static int itemThreshold(TaskExecutor executor, int size) {
+        return sliceSize(executor, size, ITEM_RANGES_PER_WORKER);
+    }
+
+    static boolean splitItems(int size, int threshold) {
+        return size > threshold && ForkJoinTask.getSurplusQueuedTaskCount() <= 2;
+    }
+
     public static int sliceSize(TaskExecutor taskExecutor, int totalSize, int denominator) {
         return Mth.positiveCeilDiv(totalSize, taskExecutor.threadCount() * denominator);
     }
@@ -242,7 +250,10 @@ public final class Distribute {
             try {
                 while (true) {
                     int size = end - start;
-                    if (size <= threshold) {
+                    // An item loop can finish the current range locally when other work is already queued.
+                    // Keep the requested slice boundaries and the completion tree for nested plans intact.
+                    boolean split = this instanceof TaskRangeTask<?, ?> ? splitItems(size, threshold) : size > threshold;
+                    if (!split) {
                         runLeaf(start, end);
                         tryComplete();
                         return;

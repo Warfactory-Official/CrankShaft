@@ -121,14 +121,9 @@ public final class ParticleFlattenTargets {
     }
 
     private static void release() {
-        for (var view : new GpuTextureView[]{target, ids, depth}) {
-            if (view == null) continue;
-            var texture = view.texture();
-            Iris.getRenderBackend().retire(() -> {
-                view.close();
-                texture.close();
-            });
-        }
+        if (target != null) GuestOit.retire(target);
+        if (ids != null) GuestOit.retire(ids);
+        if (depth != null) GuestOit.retire(depth);
         target = ids = depth = null;
         owner = null;
     }

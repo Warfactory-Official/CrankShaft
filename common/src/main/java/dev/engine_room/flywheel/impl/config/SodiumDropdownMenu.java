@@ -51,7 +51,7 @@ public final class SodiumDropdownMenu {
         popup = null;
     }
 
-    public void open(ControlElement owner, SodiumDropdowns.Choices choices, ColorTheme theme) {
+    public void open(ControlElement owner, SodiumDropdowns.Choices<?> choices, ColorTheme theme) {
         popup = new Popup(owner, choices, theme);
     }
 
@@ -182,7 +182,7 @@ public final class SodiumDropdownMenu {
 
     private final class Popup {
         final ControlElement owner;
-        final SodiumDropdowns.Choices choices;
+        final SodiumDropdowns.Choices<?> choices;
         final ColorTheme theme;
         final ScrollbarWidget scrollbar;
         final int[] entries;
@@ -195,7 +195,7 @@ public final class SodiumDropdownMenu {
         boolean keyboardNavigation;
         int tooltipIndex = -1;
 
-        Popup(ControlElement owner, SodiumDropdowns.Choices choices, ColorTheme theme) {
+        Popup(ControlElement owner, SodiumDropdowns.Choices<?> choices, ColorTheme theme) {
             this.owner = owner;
             this.choices = choices;
             this.theme = theme;

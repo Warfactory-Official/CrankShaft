@@ -30,9 +30,16 @@ public abstract class AbstractInstancer<I extends Instance> implements Instancer
 
     public abstract void parallelUpdate();
 
+    protected final void requestCompaction() {
+        recreate.drawManager().requestCompaction();
+    }
+
     public abstract void delete();
 
     public abstract void clear();
+
+    /** Origin changes run before the frame's visual workers start writing any new poses. */
+    public abstract void resetMotionHistory();
 
     @Override
     public final void stealInstance(@Nullable I instance) {

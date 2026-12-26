@@ -14,6 +14,8 @@ import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import org.joml.Matrix4fc;
 import org.jspecify.annotations.Nullable;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
 import java.util.function.Consumer;
@@ -208,6 +210,58 @@ public interface FarGpu {
         void write(long offset, int[] data, int count);
 
         void writeInts(long offset, int... values);
+
+        // The small records recur on section and atlas updates. Both backends consume the pointer synchronously.
+        default void writeInts(long offset, int x) {
+            try (var stack = MemoryStack.stackPush()) {
+                long p = stack.nmalloc(4, 4);
+                MemoryUtil.memPutInt(p, x);
+                write(offset, p, 4);
+            }
+        }
+
+        default void writeInts(long offset, int x, int y) {
+            try (var stack = MemoryStack.stackPush()) {
+                long p = stack.nmalloc(4, 8);
+                MemoryUtil.memPutInt(p, x);
+                MemoryUtil.memPutInt(p + 4, y);
+                write(offset, p, 8);
+            }
+        }
+
+        default void writeInts(long offset, int x, int y, int z) {
+            try (var stack = MemoryStack.stackPush()) {
+                long p = stack.nmalloc(4, 12);
+                MemoryUtil.memPutInt(p, x);
+                MemoryUtil.memPutInt(p + 4, y);
+                MemoryUtil.memPutInt(p + 8, z);
+                write(offset, p, 12);
+            }
+        }
+
+        default void writeInts(long offset, int x, int y, int z, int w) {
+            try (var stack = MemoryStack.stackPush()) {
+                long p = stack.nmalloc(4, 16);
+                put4(p, x, y, z, w);
+                write(offset, p, 16);
+            }
+        }
+
+        default void writeInts(long offset, int a, int b, int c, int d, int e, int f, int g, int h) {
+            try (var stack = MemoryStack.stackPush()) {
+                long p = stack.nmalloc(4, 32);
+                put4(p, a, b, c, d);
+                put4(p + 16, e, f, g, h);
+                write(offset, p, 32);
+            }
+        }
+
+        private static void put4(long p, int x, int y, int z, int w) {
+            MemoryUtil.memPutInt(p, x);
+            MemoryUtil.memPutInt(p + 4, y);
+            MemoryUtil.memPutInt(p + 8, z);
+            MemoryUtil.memPutInt(p + 12, w);
+        }
 
         void copy(long from, Buffer target, long to, long size);
 

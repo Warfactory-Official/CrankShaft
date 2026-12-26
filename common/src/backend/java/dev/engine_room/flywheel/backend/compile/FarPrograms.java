@@ -104,7 +104,11 @@ public final class FarPrograms extends AtomicReferenceCounted {
      */
     public InstanceTypeIds.@Nullable Snapshot prepare() {
         if (!plainRequested) {
-            for (var id : List.of(ENTRIES, PARTS, BAKE_FINISH, BAKE_MIP, BAKE_COMPARE)) plain.request(id);
+            plain.request(ENTRIES);
+            plain.request(PARTS);
+            plain.request(BAKE_FINISH);
+            plain.request(BAKE_MIP);
+            plain.request(BAKE_COMPARE);
             plainRequested = true;
         }
         var current = InstanceTypeIds.snapshot();
@@ -155,7 +159,10 @@ public final class FarPrograms extends AtomicReferenceCounted {
      */
     public boolean prepareLayers() {
         if (!layersRequested) {
-            for (var id : List.of(LAYER_SORT, LAYER_MIP, LAYER_COPY, LAYER_COMPARE)) plain.request(id);
+            plain.request(LAYER_SORT);
+            plain.request(LAYER_MIP);
+            plain.request(LAYER_COPY);
+            plain.request(LAYER_COMPARE);
             layersRequested = true;
         }
         return plain.ready(LAYER_SORT) && plain.ready(LAYER_MIP) && plain.ready(LAYER_COPY)
@@ -194,7 +201,7 @@ public final class FarPrograms extends AtomicReferenceCounted {
                              .nameMapper(snapshot -> "far/" + name + snapshot.types().size())
                              .requireExtensions(extensions(GlCompat.MAX_GLSL_VERSION))
                              .withResource(CULL_API_IMPL)
-                             .with((snapshot, loader) -> new UberCullComponent(snapshot.types(), loader))
+                             .with((snapshot, loader) -> new UberCullComponent(snapshot.types(), loader, false))
                              .withResource(main))
                    .postLink((key, program) -> Uniforms.setUniformBlockBindings(program))
                    .harness(name, sources);

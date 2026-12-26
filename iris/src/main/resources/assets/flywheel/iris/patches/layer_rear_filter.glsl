@@ -2,7 +2,7 @@
 const float FLW_REAR_COMPRESSION = 0.25;
 
 vec4 flw_rearRaw(uint node) {
-    uvec4 slot = flw_nodes[node + _FLW_REAR_SLOT];
+    uvec2 slot = flw_nodes[node + _FLW_REAR_SLOT].xy;
     return vec4(unpackHalf2x16(slot.x), unpackHalf2x16(slot.y));
 }
 
@@ -12,12 +12,6 @@ vec3 flw_rearPosition(ivec2 pixel, uint node) {
 
 vec3 flw_rearNormal(ivec2 pixel, uint node) {
     return _FLW_REAR_NORMAL;
-}
-
-// Traced surfaces: behind the pixel's native surface, in front of its opaque one.
-bool flw_rearTraced(ivec2 pixel, uint node, float front) {
-    float depth = uintBitsToFloat(flw_nodes[node].y);
-    return depth != front && (_FLW_REVERSED_DEPTH ? depth > _FLW_REAR_OPAQUE : depth < _FLW_REAR_OPAQUE);
 }
 
 vec4 flw_rearCompress(vec4 value) {
@@ -30,67 +24,106 @@ vec4 flw_rearExpand(vec4 value) {
 
 const uint FLW_REAR_FILTER_LAYERS = 4u;
 
-// Each traced surface averages the traces of neighbouring pixels' surfaces on its own plane: eight taps two pixels
-// apart, each neighbour list walked once for all of this pixel's surfaces. Deeper surfaces keep their trace.
-void main() {
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (!flw_oitActive || flw_overflow != 0u || any(greaterThanEqual(pixel, ivec2(screenSize)))) return;
-    uint width = uint(screenSize.x);
+// Each 8x8 group shares the two most common rear surfaces and a two-pixel border.
+// Two 48-byte entries per texel fit in 13.5 KiB. Extra layers follow the same list in storage.
+const int FLW_REAR_STRIDE = 12;
+const int FLW_REAR_AREA = FLW_REAR_STRIDE * FLW_REAR_STRIDE;
+struct FlwRearSurface {
+    vec3 position;
+    uint node;
+    vec3 normal;
+    uint next;
+    vec4 radiance;
+};
+shared FlwRearSurface flw_rearTile[2 * FLW_REAR_AREA];
+
+uint flw_rearNext(ivec2 pixel, uint node) {
+    if (node == 0xffffffffu) return node;
     float front = texelFetch(depthtex0, pixel, 0).x;
-    uint nodes[FLW_REAR_FILTER_LAYERS];
-    vec3 positions[FLW_REAR_FILTER_LAYERS];
-    vec3 normals[FLW_REAR_FILTER_LAYERS];
-    vec4 sums[FLW_REAR_FILTER_LAYERS];
-    float weights[FLW_REAR_FILTER_LAYERS];
-    uint count = 0u;
-    for (uint node = _FLW_REAR_HEADS[uint(pixel.y) * width + uint(pixel.x)]; node != 0xffffffffu;
-    node = flw_nodes[node].x) {
-        if (!flw_rearTraced(pixel, node, front)) continue;
-        if (count == FLW_REAR_FILTER_LAYERS) {
-            flw_nodes[node + _FLW_REAR_SLOT].zw = flw_nodes[node + _FLW_REAR_SLOT].xy;
-            continue;
-        }
-        nodes[count] = node;
-        positions[count] = flw_rearPosition(pixel, node);
-        normals[count] = flw_rearNormal(pixel, node);
-        sums[count] = flw_rearCompress(flw_rearRaw(node));
-        weights[count] = 1.0;
-        count++;
+    float opaque = _FLW_REAR_OPAQUE;
+    for (; node != 0xffffffffu; node = flw_nodes[node].x) {
+        float depth = uintBitsToFloat(flw_nodes[node].y);
+        if (depth != front && (_FLW_REVERSED_DEPTH ? depth > opaque : depth < opaque)) return node;
     }
-    if (count == 0u) return;
+    return node;
+}
+
+FlwRearSurface flw_rearRead(ivec2 pixel, uint node) {
+    return FlwRearSurface(flw_rearPosition(pixel, node), node, flw_rearNormal(pixel, node),
+            flw_rearNext(pixel, flw_nodes[node].x), flw_rearCompress(flw_rearRaw(node)));
+}
+
+void flw_rearCache(ivec2 pixel, int index) {
+    uint head = 0xffffffffu;
+    if (all(lessThan(uvec2(pixel), uvec2(screenSize)))) {
+        head = _FLW_REAR_HEADS[uint(pixel.y) * uint(screenSize.x) + uint(pixel.x)];
+    }
+    uint first = flw_rearNext(pixel, head);
+    if (first == 0xffffffffu) {
+        flw_rearTile[index].node = first;
+        return;
+    }
+    FlwRearSurface surface = flw_rearRead(pixel, first);
+    flw_rearTile[index] = surface;
+    if (surface.next != 0xffffffffu)
+        flw_rearTile[index + FLW_REAR_AREA] = flw_rearRead(pixel, surface.next);
+}
+
+FlwRearSurface flw_rearSurface(ivec2 pixel, int index, uint layer, uint node) {
+    if (layer == 0u) return flw_rearTile[index];
+    if (layer == 1u) return flw_rearTile[index + FLW_REAR_AREA];
+    return flw_rearRead(pixel, node);
+}
+
+// Pick the closest coplanar surface at each tap, keeping the original far-to-near tie order.
+void flw_rearFilter(ivec2 pixel, int index, FlwRearSurface surface) {
+    vec4 sum = surface.radiance;
+    float weights = 1.0;
     for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-        ivec2 neighbour = pixel + ivec2(x, y) * 2;
-        if (x == 0 && y == 0 || any(lessThan(neighbour, ivec2(0)))
-            || any(greaterThanEqual(neighbour, ivec2(screenSize)))) continue;
-        float neighbourFront = texelFetch(depthtex0, neighbour, 0).x;
-        float nearest[FLW_REAR_FILTER_LAYERS];
-        uint matches[FLW_REAR_FILTER_LAYERS];
-        for (uint i = 0u; i < count; i++) {
-            nearest[i] = 0.03;
-            matches[i] = 0xffffffffu;
-        }
-        for (uint other = _FLW_REAR_HEADS[uint(neighbour.y) * width + uint(neighbour.x)]; other != 0xffffffffu;
-        other = flw_nodes[other].x) {
-            if (!flw_rearTraced(neighbour, other, neighbourFront)) continue;
-            vec3 position = flw_rearPosition(neighbour, other);
-            vec3 normal = flw_rearNormal(neighbour, other);
-            for (uint i = 0u; i < count; i++) {
-                float distance = abs(dot(normals[i], position - positions[i]));
-                if (distance < nearest[i] && dot(normals[i], normal) > 0.9) {
-                    nearest[i] = distance;
-                    matches[i] = other;
-                }
+        if (x == 0 && y == 0) continue;
+        int tap = index + 2 * (y * FLW_REAR_STRIDE + x);
+        float nearest = 0.03;
+        vec4 radiance;
+        uint other = flw_rearTile[tap].node;
+        for (uint layer = 0u; other != 0xffffffffu; layer++) {
+            FlwRearSurface candidate = flw_rearSurface(pixel + 2 * ivec2(x, y), tap, layer, other);
+            float distance = abs(dot(surface.normal, candidate.position - surface.position));
+            if (distance < nearest && dot(surface.normal, candidate.normal) > 0.9) {
+                nearest = distance;
+                radiance = candidate.radiance;
             }
+            other = candidate.next;
         }
-        float weight = exp(-float(x * x + y * y));
-        for (uint i = 0u; i < count; i++) {
-            if (matches[i] == 0xffffffffu) continue;
-            sums[i] += flw_rearCompress(flw_rearRaw(matches[i])) * weight;
-            weights[i] += weight;
+        if (nearest < 0.03) {
+            float weight = exp(-float(x * x + y * y));
+            sum += radiance * weight;
+            weights += weight;
         }
     }
-    for (uint i = 0u; i < count; i++) {
-        vec4 filtered = flw_rearExpand(sums[i] / weights[i]);
-        flw_nodes[nodes[i] + _FLW_REAR_SLOT].zw = uvec2(packHalf2x16(filtered.rg), packHalf2x16(filtered.ba));
+    vec4 filtered = flw_rearExpand(sum / weights);
+    flw_nodes[surface.node + _FLW_REAR_SLOT].zw = uvec2(packHalf2x16(filtered.rg), packHalf2x16(filtered.ba));
+}
+
+void main() {
+    if (!flw_oitActive || flw_overflow != 0u || flw_maxLayers == 0u) return;
+    _FLW_REAR_ORIGIN
+    ivec2 origin = flw_origin - 2;
+    for (int index = int(gl_LocalInvocationIndex); index < FLW_REAR_AREA; index += 64) {
+        flw_rearCache(origin + ivec2(index % FLW_REAR_STRIDE, index / FLW_REAR_STRIDE), index);
+    }
+    barrier();
+
+    ivec2 pixel = flw_origin + ivec2(gl_LocalInvocationID.xy);
+    int index = (int(gl_LocalInvocationID.y) + 2) * FLW_REAR_STRIDE + int(gl_LocalInvocationID.x) + 2;
+    uint node = flw_rearTile[index].node;
+    for (uint layer = 0u; node != 0xffffffffu; layer++) {
+        if (layer < FLW_REAR_FILTER_LAYERS) {
+            FlwRearSurface surface = flw_rearSurface(pixel, index, layer, node);
+            flw_rearFilter(pixel, index, surface);
+            node = surface.next;
+        } else {
+            flw_nodes[node + _FLW_REAR_SLOT].zw = flw_nodes[node + _FLW_REAR_SLOT].xy;
+            node = flw_rearNext(pixel, flw_nodes[node].x);
+        }
     }
 }

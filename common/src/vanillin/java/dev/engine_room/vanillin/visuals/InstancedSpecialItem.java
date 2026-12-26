@@ -134,56 +134,62 @@ final class InstancedSpecialItem {
 
     void apply(List<SpecialItemModels.Resolved> resolved, float skullAnimation, Matrix4f world, int light,
                int overlay) {
-        if (current != resolved && !current.equals(resolved)) {
+        if (current != resolved && !sameLayers(resolved)) {
             rebuild(resolved);
         }
         if (hidden) {
-            for (Draw draw : draws) {
-                draw.tree.visible(true);
-            }
+            setVisible(true);
             hidden = false;
         }
-        for (Draw draw : draws) {
+        for (int i = 0; i < draws.size(); i++) {
+            Draw draw = draws.get(i);
             if (draw.skull != null) {
                 poseSkull(draw, skullAnimation);
             }
-            draw.tree.updateInstances(scratch.set(world).mul(draw.transform));
             int drawOverlay = draw.useOverlay ? overlay : OverlayTexture.NO_OVERLAY;
-            int color = draw.color;
-            draw.tree.traverse(instance -> {
-                instance.light(light);
-                instance.overlay(drawOverlay);
-                instance.colorArgb(color);
-                instance.setChanged();
-            });
+            draw.tree.updateInstances(scratch.set(world).mul(draw.transform), light, drawOverlay, draw.color);
         }
+    }
+
+    private boolean sameLayers(List<SpecialItemModels.Resolved> resolved) {
+        if (current.size() != resolved.size()) {
+            return false;
+        }
+        for (int i = 0; i < current.size(); i++) {
+            if (!current.get(i).equals(resolved.get(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void hide() {
         if (hidden) {
             return;
         }
-        for (Draw draw : draws) {
-            draw.tree.visible(false);
-        }
+        setVisible(false);
         hidden = true;
     }
 
+    private void setVisible(boolean visible) {
+        for (int i = 0; i < draws.size(); i++) {
+            draws.get(i).tree.visible(visible);
+        }
+    }
+
     void delete() {
-        for (Draw draw : draws) {
-            draw.tree.delete();
+        for (int i = 0; i < draws.size(); i++) {
+            draws.get(i).tree.delete();
         }
         draws.clear();
     }
 
     private void rebuild(List<SpecialItemModels.Resolved> resolved) {
-        for (Draw draw : draws) {
-            draw.tree.delete();
-        }
-        draws.clear();
+        delete();
         hidden = false;
         current = List.copyOf(resolved);
-        for (SpecialItemModels.Resolved layer : resolved) {
+        for (int i = 0; i < resolved.size(); i++) {
+            var layer = resolved.get(i);
             item = null;
             switch (layer.key()) {
                 case SpecialItemModels.TridentKey k -> {
@@ -285,8 +291,13 @@ final class InstancedSpecialItem {
     private void poseSkull(Draw draw, float animation) {
         draw.skullState.animationPos = animation;
         draw.skull.setupAnim(draw.skullState);
-        float[] pose = LivingEntityVisual.posedFloats(draw.skullParts);
-        poseNodes(draw.nodes, pose);
+        for (int i = 0; i < draw.nodes.length; i++) {
+            ModelPart part = draw.skullParts[i];
+            InstanceTree node = draw.nodes[i];
+            node.pos(part.x, part.y, part.z);
+            node.rotation(part.xRot, part.yRot, part.zRot);
+            node.scale(part.xScale, part.yScale, part.zScale);
+        }
     }
 
     private Draw add(ModelTree modelTree, Matrix4fc transform, int color, boolean useOverlay, int bias) {

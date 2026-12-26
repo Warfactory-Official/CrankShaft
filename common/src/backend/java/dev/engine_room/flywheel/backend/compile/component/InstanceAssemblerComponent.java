@@ -67,7 +67,11 @@ public abstract class InstanceAssemblerComponent implements SourceComponent {
     protected final Layout layout;
 
     public InstanceAssemblerComponent(InstanceType<?> type) {
-        layout = type.layout();
+        this(type.layout());
+    }
+
+    protected InstanceAssemblerComponent(Layout layout) {
+        this.layout = layout;
     }
 
     // https://graphics.stanford.edu/~seander/bithacks.html#FixedSignExtend

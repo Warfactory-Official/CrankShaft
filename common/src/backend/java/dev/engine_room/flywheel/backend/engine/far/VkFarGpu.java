@@ -17,6 +17,7 @@ import dev.engine_room.flywheel.backend.compile.VkPrograms;
 import dev.engine_room.flywheel.backend.engine.MaterialSamplers;
 import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
+import dev.engine_room.flywheel.backend.engine.uniform.Uniforms;
 import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.VkCmd;
 import dev.engine_room.flywheel.backend.vk.VkContext;
@@ -89,7 +90,6 @@ final class VkFarGpu implements FarGpu {
             | VK10.VK_ACCESS_UNIFORM_READ_BIT | VK10.VK_ACCESS_SHADER_READ_BIT
             | VK10.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK10.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
             | VK10.VK_ACCESS_TRANSFER_READ_BIT;
-    private static final int[] FRAME_UNIFORMS = {16, 17, 18, 19};
     private static final Scope NO_STATE = () -> {
     };
 
@@ -125,7 +125,7 @@ final class VkFarGpu implements FarGpu {
         apply = new VkFarPrograms.Kernel(programs.applyPipeline(),
                 Map.of(3, VkDescriptorLayout.TYPE_STORAGE_BUFFER, 4, VkDescriptorLayout.TYPE_STORAGE_BUFFER),
                 List.of("_flw_drawCount"));
-        frame.ensure(FrameUniforms.size());
+        frame.ensure(Uniforms.VK_BYTES);
         empty.ensure(256);
         linearSampler = sampler(VK10.VK_FILTER_LINEAR);
         nearestSampler = sampler(VK10.VK_FILTER_NEAREST);
@@ -196,19 +196,16 @@ final class VkFarGpu implements FarGpu {
 
     @Override
     public Pipeline @Nullable [] rowPipelines(Material material, boolean surface) {
-        var generation = new ProgramGeneration[1];
-        var rows = programs.farPipelines().rows(material, BackendConfig.INSTANCE.lightSmoothness(), surface,
-                generation);
+        var rows = programs.farPipelines().rows(material, BackendConfig.INSTANCE.lightSmoothness(), surface);
         if (rows == null) return null;
-        return new Pipeline[]{new VkPipeline(rows[0], generation[0], material),
-                new VkPipeline(rows[1], generation[0], material)};
+        return new Pipeline[]{new VkPipeline(rows.stage(0), rows.generation(), material),
+                new VkPipeline(rows.stage(1), rows.generation(), material)};
     }
 
     @Override
     public @Nullable Pipeline capturePipeline(Material material) {
-        var generation = new ProgramGeneration[1];
-        var capture = programs.farPipelines().capture(material, BackendConfig.INSTANCE.lightSmoothness(), generation);
-        return capture == null ? null : new VkPipeline(capture, generation[0], null);
+        var capture = programs.farPipelines().capture(material, BackendConfig.INSTANCE.lightSmoothness());
+        return capture == null ? null : new VkPipeline(capture.stage(0), capture.generation(), null);
     }
 
     @Override
@@ -227,7 +224,13 @@ final class VkFarGpu implements FarGpu {
 
     @Override
     public void frameUniforms(RenderContext frame, Matrix4fc projection) {
-        this.frame.write(0, FrameUniforms.writeView(frame, projection), FrameUniforms.size());
+        long view = FrameUniforms.writeView(frame, projection);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            long blocks = stack.nmalloc(Uniforms.VK_BYTES);
+            Uniforms.write(blocks);
+            MemoryUtil.memCopy(view, blocks, FrameUniforms.size());
+            this.frame.write(0, blocks, Uniforms.VK_BYTES);
+        }
     }
 
     @Override
@@ -237,12 +240,11 @@ final class VkFarGpu implements FarGpu {
     @Override
     public void refreshBindless() {
         var mc = Minecraft.getInstance();
-        long sampler = VkContext.sampler(RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
+        var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
         VkBindlessTable.refresh(mc.getTextureManager());
-        VkBindlessTable.setReserved(VkBindlessTable.SLOT_OVERLAY,
-                VkContext.imageView(mc.gameRenderer.overlayTexture().getTextureView()), sampler);
-        VkBindlessTable.setReserved(VkBindlessTable.SLOT_LIGHTMAP, VkContext.imageView(mc.gameRenderer.lightmap()),
+        VkBindlessTable.setReserved(VkBindlessTable.SLOT_OVERLAY, mc.gameRenderer.overlayTexture().getTextureView(),
                 sampler);
+        VkBindlessTable.setReserved(VkBindlessTable.SLOT_LIGHTMAP, mc.gameRenderer.lightmap(), sampler);
     }
 
     @Override
@@ -369,9 +371,9 @@ final class VkFarGpu implements FarGpu {
         pending.clear();
         retired.forEach(VkBuffer::delete);
         retired.clear();
-        for (var queue : List.of(freeChunks, inFlight, filling)) {
-            for (Chunk chunk : queue) chunk.buffer.delete();
-        }
+        for (Chunk chunk : freeChunks) chunk.buffer.delete();
+        for (Chunk chunk : inFlight) chunk.buffer.delete();
+        for (Chunk chunk : filling) chunk.buffer.delete();
         freeChunks.clear();
         inFlight.clear();
         filling.clear();
@@ -426,9 +428,8 @@ final class VkFarGpu implements FarGpu {
                 writer.uniform(binding, slice.buffer(), slice.offset(), slice.size());
                 continue;
             }
-            Object bound = table.get(binding);
-            if (bound == null && isFrameUniform(binding)) bound = frame;
-            write(binding, declared.getValue(), bound);
+            if (Uniforms.isBlock(binding)) Uniforms.bind(writer, binding, frame.vk());
+            else write(binding, declared.getValue(), table.get(binding));
         }
         writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout());
         if (!built.push().isEmpty()) {
@@ -444,13 +445,6 @@ final class VkFarGpu implements FarGpu {
     private long parameters(FarKernel kernel, VkFarPrograms.Kernel built) {
         return MemoryUtil.memAddress(parameterValues.computeIfAbsent(kernel,
                 _ -> ByteBuffer.allocateDirect(built.parameters().size()).order(ByteOrder.nativeOrder())));
-    }
-
-    private static boolean isFrameUniform(int binding) {
-        for (int frameUniform : FRAME_UNIFORMS) {
-            if (frameUniform == binding) return true;
-        }
-        return false;
     }
 
     // A declared binding the table leaves empty, or a buffer never allocated, gets a stand-in: GL reads nothing from an
@@ -544,21 +538,20 @@ final class VkFarGpu implements FarGpu {
             barrier(cmd);
             dirty = false;
         }
-        // Destination ranges written since the last barrier: a copy touching one waits for it.
-        List<long[]> written = new ArrayList<>();
+        // Pending copies already contain their written ranges. Only the suffix since the last barrier matters.
+        int firstWrite = 0;
         try (MemoryStack stack = MemoryStack.stackPush()) {
             var region = VkBufferCopy.calloc(1, stack);
-            for (Copy copy : pending) {
-                if (overlaps(written, copy.src, copy.srcOffset, copy.size)
-                        || overlaps(written, copy.dst, copy.dstOffset, copy.size)) {
+            for (int i = 0; i < pending.size(); i++) {
+                var copy = pending.get(i);
+                if (overlaps(firstWrite, i, copy)) {
                     VkCmd.memoryBarrier(cmd, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT, VK10.VK_PIPELINE_STAGE_TRANSFER_BIT,
                             VK10.VK_ACCESS_TRANSFER_WRITE_BIT,
                             VK10.VK_ACCESS_TRANSFER_READ_BIT | VK10.VK_ACCESS_TRANSFER_WRITE_BIT);
-                    written.clear();
+                    firstWrite = i;
                 }
                 region.get(0).set(copy.srcOffset, copy.dstOffset, copy.size);
                 VK10.vkCmdCopyBuffer(cmd, copy.src, copy.dst, region);
-                written.add(new long[]{copy.dst, copy.dstOffset, copy.dstOffset + copy.size});
             }
         }
         pending.clear();
@@ -573,9 +566,11 @@ final class VkFarGpu implements FarGpu {
         dirty = true;
     }
 
-    private static boolean overlaps(List<long[]> written, long buffer, long offset, long size) {
-        for (long[] range : written) {
-            if (range[0] == buffer && offset < range[2] && range[1] < offset + size) return true;
+    private boolean overlaps(int first, int end, Copy copy) {
+        for (int i = first; i < end; i++) {
+            var write = pending.get(i);
+            if (write.overlaps(copy.src, copy.srcOffset, copy.size)
+                    || write.overlaps(copy.dst, copy.dstOffset, copy.size)) return true;
         }
         return false;
     }
@@ -642,6 +637,9 @@ final class VkFarGpu implements FarGpu {
     }
 
     private record Copy(long src, long srcOffset, long dst, long dstOffset, long size) {
+        boolean overlaps(long buffer, long offset, long bytes) {
+            return dst == buffer && offset < dstOffset + size && dstOffset < offset + bytes;
+        }
     }
 
     private static final class Chunk {
@@ -1104,9 +1102,16 @@ final class VkFarGpu implements FarGpu {
         }
     }
 
+    private static void colorAttachment(VkRenderingAttachmentInfo attachment, long view, int load) {
+        attachment.sType$Default().imageView(view).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+                  .loadOp(load).storeOp(VK10.VK_ATTACHMENT_STORE_OP_STORE);
+    }
+
     private final class VkTargetPass extends VkRowPass implements TargetPass {
-        // Far colour, then the surface planes' normal, light and material.
-        private final long[] colors;
+        private final long color;
+        private final long normal;
+        private final long light;
+        private final long material;
         private final long depth;
         private final boolean surfaces;
         private boolean cleared;
@@ -1114,9 +1119,10 @@ final class VkFarGpu implements FarGpu {
         VkTargetPass(GpuTextureView color, GpuTextureView depth, @Nullable Surfaces surfaces, VkFarBuffer commands,
                      RowInputs inputs) {
             super(commands, inputs, color.getWidth(0), color.getHeight(0));
-            colors = surfaces == null ? new long[]{VkContext.imageView(color)} : new long[]{VkContext.imageView(color),
-                    VkContext.imageView(surfaces.normal()), VkContext.imageView(surfaces.light()),
-                    VkContext.imageView(surfaces.material())};
+            this.color = VkContext.imageView(color);
+            normal = surfaces == null ? VK10.VK_NULL_HANDLE : VkContext.imageView(surfaces.normal());
+            light = surfaces == null ? VK10.VK_NULL_HANDLE : VkContext.imageView(surfaces.light());
+            material = surfaces == null ? VK10.VK_NULL_HANDLE : VkContext.imageView(surfaces.material());
             this.depth = VkContext.imageView(depth);
             this.surfaces = surfaces != null;
             // The targets are cleared even when nothing draws into them.
@@ -1127,10 +1133,12 @@ final class VkFarGpu implements FarGpu {
         void beginRendering(VkCommandBuffer cmd, MemoryStack stack) {
             int load = cleared ? VK10.VK_ATTACHMENT_LOAD_OP_LOAD : VK10.VK_ATTACHMENT_LOAD_OP_CLEAR;
             cleared = true;
-            var colors = VkRenderingAttachmentInfo.calloc(this.colors.length, stack);
-            for (int i = 0; i < this.colors.length; i++) {
-                colors.get(i).sType$Default().imageView(this.colors[i]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-                      .loadOp(load).storeOp(VK10.VK_ATTACHMENT_STORE_OP_STORE);
+            var colors = VkRenderingAttachmentInfo.calloc(surfaces ? 4 : 1, stack);
+            colorAttachment(colors.get(0), color, load);
+            if (surfaces) {
+                colorAttachment(colors.get(1), normal, load);
+                colorAttachment(colors.get(2), light, load);
+                colorAttachment(colors.get(3), material, load);
             }
             var depthAttachment = VkRenderingAttachmentInfo.calloc(stack).sType$Default().imageView(depth)
                                                            .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL).loadOp(load)
@@ -1193,12 +1201,11 @@ final class VkFarGpu implements FarGpu {
         @Override
         void beginRendering(VkCommandBuffer cmd, MemoryStack stack) {
             var colors = VkRenderingAttachmentInfo.calloc(4, stack);
-            long[] views = {scratch.color.image().view(), scratch.normal.image().view(), VK10.VK_NULL_HANDLE,
-                    scratch.material.image().view()};
-            for (int i = 0; i < views.length; i++) {
-                colors.get(i).sType$Default().imageView(views[i]).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
-                      .loadOp(VK10.VK_ATTACHMENT_LOAD_OP_LOAD).storeOp(VK10.VK_ATTACHMENT_STORE_OP_STORE);
-            }
+            int load = VK10.VK_ATTACHMENT_LOAD_OP_LOAD;
+            colorAttachment(colors.get(0), scratch.color.image().view(), load);
+            colorAttachment(colors.get(1), scratch.normal.image().view(), load);
+            colorAttachment(colors.get(2), VK10.VK_NULL_HANDLE, load);
+            colorAttachment(colors.get(3), scratch.material.image().view(), load);
             var depthAttachment = VkRenderingAttachmentInfo.calloc(stack).sType$Default()
                                                            .imageView(scratch.depth.image().view())
                                                            .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)

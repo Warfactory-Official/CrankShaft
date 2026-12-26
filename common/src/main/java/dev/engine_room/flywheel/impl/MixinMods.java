@@ -1,6 +1,10 @@
 package dev.engine_room.flywheel.impl;
 
-import dev.engine_room.flywheel.api.internal.DependencyInjection;
+#if FABRIC
+import net.fabricmc.loader.api.FabricLoader;
+#else
+import net.neoforged.fml.loading.FMLLoader;
+#endif
 import org.jspecify.annotations.Nullable;
 
 import java.util.Map;
@@ -10,8 +14,6 @@ import java.util.Map;
  * only with that mod loaded; selected mixins are required by their configs. Called while mixin configs load.
  */
 public final class MixinMods {
-    private static final ModPresence MODS = DependencyInjection.load(ModPresence.class,
-            "dev.engine_room.flywheel.impl.ModPresenceImpl");
     // Mod ids by the package prefix of the classes mixins target.
     private static final Map<String, String> OWNERS = Map.of(
             "net.caffeinemc.mods.sodium.", "sodium",
@@ -26,8 +28,15 @@ public final class MixinMods {
     private MixinMods() {
     }
 
+    /**
+     * Reads the loading mod list, so it also answers before any game class loads.
+     */
     public static boolean loaded(String modId) {
-        return MODS.isLoaded(modId);
+        #if FABRIC
+        return FabricLoader.getInstance().isModLoaded(modId);
+        #else
+        return FMLLoader.getCurrent().getLoadingModList().getModFileById(modId) != null;
+        #endif
     }
 
     /**

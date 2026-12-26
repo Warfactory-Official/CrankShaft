@@ -16,8 +16,9 @@ java.toolchain.languageVersion = JavaLanguageVersion.of(25)
 val tenon = extensions.getByType<TenonExtension>()
 val loader = project.parent!!.name
 tenon.compilerVersion.set(tenonVersion)
+// :common compiles nowhere itself; FABRIC gives its sources one consistent view in the editor.
 tenon.symbols.set(listOf("MC=${project.minecraftVersion}",
-    if (loader == "fabric" || loader == "vanillinFabric") "FABRIC" else "!FABRIC",
+    if (loader == "fabric" || loader == "vanillinFabric" || loader == "common") "FABRIC" else "!FABRIC",
     if (loader == "neoforge" || loader == "vanillinNeoForge") "NEOFORGE" else "!NEOFORGE"))
 tenon.relocations.set(rootProject.file("tenon.relocations"))
 tenon.access {
@@ -29,7 +30,7 @@ tenon.access {
         accessTransformers.from(project.versionedRootFile("neoforge", "src/main/resources/META-INF/crankshaft-access.cfg"))
     } else {
         platform.set("fabric")
-        accessWideners.from(project.versionedRootFile("common", "crankshaft.accesswidener"))
+        accessWideners.from(project.versionedRootFile("common", "crankshaft.classtweaker"))
     }
 }
 tenon.macros {
@@ -52,7 +53,7 @@ sourceSets.configureEach {
     tasks.named<ProcessResources>(processResourcesTaskName) { mergeMixinConfigs(sourceResources) }
 
     val aliasRoots = project.aliasSourceRoots(sourceSetName)
-    if (project.parent!!.name == "common" && sourceSetName in listOf("lib", "backend")) {
+    if (project.parent!!.name == "common" && sourceSetName in listOf("lib", "backend", "main")) {
         java.srcDir(project.rootProject.file("common/src/${sourceSetName}Aliases/java"))
     }
     tenon.sourceSet(this) { declarations.from(aliasRoots) }

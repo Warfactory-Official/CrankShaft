@@ -4,6 +4,10 @@ import org.gradle.api.Project
 import org.gradle.api.file.FileCollection
 import org.gradle.api.file.SourceDirectorySet
 import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.SourceSet
+import org.gradle.api.tasks.SourceSetContainer
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.kotlin.dsl.*
 import org.gradle.language.jvm.tasks.ProcessResources
 import java.io.File
 import java.util.Properties
@@ -18,9 +22,7 @@ val Project.sodiumVersion: String get() = stringProp("sodium_version")
 /** Sodium for Iris runs where the Iris pin needs an older one than `sodium_version`. */
 val Project.irisSodiumVersion: String get() = findProperty("iris_sodium_version") as String? ?: sodiumVersion
 val Project.irisVersion: String get() = stringProp("iris_version")
-/** Iris artifact for [loader]; `iris_<loader>_dependency` replaces the Modrinth release where none is published. */
-fun Project.irisDependency(loader: String): String =
-    findProperty("iris_${loader}_dependency") as String? ?: "maven.modrinth:iris:$irisVersion-$loader"
+fun Project.irisDependency(loader: String): String = "maven.modrinth:iris:$irisVersion-$loader"
 val Project.mixinVersion: String get() = stringProp("mixin_version")
 val Project.mixinExtrasVersion: String get() = stringProp("mixinextras_version")
 val Project.glslTransformerVersion: String get() = stringProp("glsl_transformer_version")
@@ -63,6 +65,63 @@ fun Project.versionedModuleFile(path: String): File = moduleLayers(path).firstOr
 fun Project.versionedRootFile(module: String, path: String): File {
     val layers = versionChain.map { rootProject.file("$module/versions/$it/$path") } + rootProject.file("$module/$path")
     return layers.firstOrNull(File::exists) ?: layers.first()
+}
+
+/**
+ * Compiles :common's [shared] sources in [target], with this loader's symbols, access rules and Minecraft. Their
+ * layering filters stay attached. Requires `evaluationDependsOn` of the :common node.
+ */
+fun Project.compileShared(target: SourceSet, shared: String = target.name) {
+    target.java.source(project(siblingProjectPath("common")).the<SourceSetContainer>()[shared].java)
+}
+
+/** Optional-mod APIs the shared sources compile against. */
+fun Project.sharedCompileDependencies(polytoneVersion: String) {
+    val lambDynLights = "maven.modrinth:lambdynamiclights:$lambDynLightsVersion"
+    val polytone = "maven.modrinth:polytone:$polytoneVersion"
+    dependencies {
+        for (notation in listOf(
+            "maven.modrinth:voxy:$voxyCompileVersion",
+            "maven.modrinth:distanthorizons:$distantHorizonsVersion",
+            "maven.modrinth:entityculling:$entityCullingVersion",
+            "maven.modrinth:entitytexturefeatures:$etfVersion",
+            "maven.modrinth:entity-model-features:$emfVersion",
+            lambDynLights,
+            polytone,
+        )) {
+            "compileOnly"(notation) { isTransitive = false }
+        }
+        // Jar-in-jar'd libraries their APIs expose: Polytone's content managers -> codecui; LambDynamicLights -> its
+        // behavior API, SpruceUI and Yumi supertypes.
+        "compileOnly"(nestedModLibraries(polytone, "codecui"))
+        "compileOnly"(nestedModLibraries(lambDynLights, "lambdynamiclights-api", "spruceui", "yumi-mc-foundation"))
+
+        "compileOnly"("io.github.llamalad7:mixinextras-common:$mixinExtrasVersion")
+        "annotationProcessor"("io.github.llamalad7:mixinextras-common:$mixinExtrasVersion")
+    }
+}
+
+/** A loader's compiled engine, for the mods nested in its jar. */
+fun Project.exportEngineClasses() {
+    val engine = configurations.create("engineClasses") {
+        isCanBeConsumed = true
+        isCanBeResolved = false
+    }
+    for (name in listOf("api", "lib", "backend", "main")) {
+        val compile = tasks.named<JavaCompile>(the<SourceSetContainer>()[name].compileJavaTaskName)
+        artifacts.add(engine.name, compile.flatMap { it.destinationDirectory }) { builtBy(compile) }
+    }
+}
+
+/** The classes [loader] exports with [exportEngineClasses]. */
+fun Project.engineClasses(loader: String): FileCollection {
+    val engine = configurations.create("engineClasses") {
+        isCanBeConsumed = false
+        isCanBeResolved = true
+    }
+    dependencies.add(engine.name, dependencies.project(mapOf("path" to siblingProjectPath(loader),
+        "configuration" to "engineClasses")))
+    return engine
 }
 
 /** Sodium's NeoForge implementation is nested separately from its API. */
@@ -174,10 +233,12 @@ private fun mergeMixinEntries(output: File, fragment: Map<String, List<String>>,
     output.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(config)) + "\n")
 }
 
+/** Every root compiles in each set naming it, so only the loader projects' own `mainAliases` may use loader APIs. */
 fun Project.aliasSourceRoots(sourceSet: String): List<File> {
     val module = parent!!.name
     val layers = when {
         sourceSet == "api" -> emptyList()
+        sourceSet == "main" && module in listOf("common", "fabric", "neoforge") -> listOf("lib", "backend", "main")
         sourceSet == "lib" || sourceSet == "vanillin"
                 || module in listOf("vanillinFabric", "vanillinNeoForge") -> listOf("lib")
 
@@ -190,7 +251,8 @@ val Project.modMetadataProperties: Map<String, String>
     get() = listOf(
         "minecraft_fabric_range", "minecraft_neoforge_range", "neoforge_range", "fabric_loader_range",
         "fabric_api_range", "sodium_fabric_range", "sodium_minimum", "sodium_maximum", "sodium_neoforge_range",
-        "iris_minimum", "iris_neoforge_range", "resource_pack_format_major", "resource_pack_format_minor"
+        "iris_minimum", "iris_neoforge_range", "mixin_behavior_version",
+        "resource_pack_format_major", "resource_pack_format_minor"
     ).associateWith { stringProp(it) } + ("version" to version.toString())
 
 val Project.minecraftVersionShort: String

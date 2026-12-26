@@ -106,16 +106,20 @@ public final class ShadowComponent implements EntityComponent {
     }
 
     private void setupInstances(DynamicVisual.Context context) {
-        double entityX = Mth.lerp(context.partialTick(), entity.xOld, entity.getX());
         double entityY = Mth.lerp(context.partialTick(), entity.yOld, entity.getY());
-        double entityZ = Mth.lerp(context.partialTick(), entity.zOld, entity.getZ());
         // 26.2: EntityRenderer.extractShadow's depth = pow / 0.5 - 1 (upstream/1.21.1 vanilla used strength * 2),
-        // shrinking the downward cast as the strength fades; negative skips the y loop entirely.
+        // shrinking the downward cast as the strength fades. A negative depth can still reach the same block.
         float castDistance = Math.min(strength * 2 - 1, radius);
-        int minXPos = Mth.floor(entityX - (double) radius);
-        int maxXPos = Mth.floor(entityX + (double) radius);
         int minYPos = Mth.floor(entityY - (double) castDistance);
         int maxYPos = Mth.floor(entityY);
+        if (minYPos > maxYPos) {
+            return;
+        }
+
+        double entityX = Mth.lerp(context.partialTick(), entity.xOld, entity.getX());
+        double entityZ = Mth.lerp(context.partialTick(), entity.zOld, entity.getZ());
+        int minXPos = Mth.floor(entityX - (double) radius);
+        int maxXPos = Mth.floor(entityX + (double) radius);
         int minZPos = Mth.floor(entityZ - (double) radius);
         int maxZPos = Mth.floor(entityZ + (double) radius);
 

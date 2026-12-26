@@ -16,6 +16,7 @@ import java.util.Queue;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 /**
  * Keeps track of what chunks/sections each listener is in, so we can update exactly what needs to be updated.
@@ -49,11 +50,20 @@ public class LightUpdatedVisualStorage {
         }
     }
 
+    boolean hasUpdates() {
+        return !sectionsUpdatedThisFrame.isEmpty() || !movedVisuals.isEmpty();
+    }
+
     public Plan<DynamicVisual.Context> plan() {
         return (SimplyComposedPlan<DynamicVisual.Context>) (TaskExecutor taskExecutor, DynamicVisual.Context context, Runnable onCompletion) -> {
             processMoved();
 
             if (sectionsUpdatedThisFrame.isEmpty()) {
+                onCompletion.run();
+                return;
+            }
+            if (visual2Sections.isEmpty()) {
+                sectionsUpdatedThisFrame.clear();
                 onCompletion.run();
                 return;
             }
@@ -138,6 +148,13 @@ public class LightUpdatedVisualStorage {
         }
 
         return true;
+    }
+
+    void removeIf(Predicate<? super LightUpdatedVisual> predicate) {
+        if (visual2Sections.keySet().removeIf(predicate)) {
+            Predicate<Updater> remove = updater -> predicate.test(updater.visual());
+            for (var updaters : section2Updaters.values()) updaters.removeIf(remove);
+        }
     }
 
     public void onLightUpdate(long section) {

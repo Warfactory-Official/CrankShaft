@@ -1,10 +1,8 @@
 package dev.engine_room.flywheel.lib.model.baked;
 
-import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
 import net.minecraft.client.resources.model.ModelManager;
 import net.neoforged.neoforge.client.event.ModelEvent;
 import net.neoforged.neoforge.client.model.standalone.SimpleUnbakedStandaloneModel;
-import net.neoforged.neoforge.client.model.standalone.StandaloneModelKey;
 import org.jetbrains.annotations.ApiStatus;
 
 /**
@@ -17,19 +15,14 @@ public final class PartialModelEventHandler {
 
     public static void onRegisterStandalone(ModelEvent.RegisterStandalone event) {
         for (PartialModel partial : PartialModel.all()) {
-            event.register(keyOf(partial), SimpleUnbakedStandaloneModel.blockStateModel(partial.modelLocation()));
+            event.register(partial.key(), SimpleUnbakedStandaloneModel.blockStateModel(partial.modelLocation()));
         }
     }
 
     public static void onBakingCompleted(ModelEvent.BakingCompleted event) {
         ModelManager manager = event.getModelManager();
         for (PartialModel partial : PartialModel.all()) {
-            partial.setBaked(manager.getStandaloneModel(keyOf(partial)));
+            partial.setBaked(manager.getStandaloneModel(partial.key()));
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static StandaloneModelKey<BlockStateModel> keyOf(PartialModel partial) {
-        return (StandaloneModelKey<BlockStateModel>) partial.key();
     }
 }

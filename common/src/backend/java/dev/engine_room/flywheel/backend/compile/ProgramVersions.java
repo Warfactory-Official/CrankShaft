@@ -4,6 +4,7 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
@@ -29,11 +30,27 @@ public final class ProgramVersions<P> {
     public <K> @Nullable P select(ProgramGeneration current, K key, Function<? super K, ? extends P> build) {
         refresh();
         if (!current.equals(newest())) {
-            pending.add(build.apply(key));
-            pendingGenerations.add(current);
-            if (tracker.state(pending.getLast()) == State.PUBLISHED) promote(pending.size() - 1);
+            add(current, build.apply(key));
         }
         return published;
+    }
+
+    /**
+     * Pass the requested generation to a build that publishes it as part of the result.
+     */
+    <K> @Nullable P selectWithGeneration(ProgramGeneration current, K key,
+                                        BiFunction<? super K, ProgramGeneration, ? extends P> build) {
+        refresh();
+        if (!current.equals(newest())) {
+            add(current, build.apply(key, current));
+        }
+        return published;
+    }
+
+    private void add(ProgramGeneration generation, P program) {
+        pending.add(program);
+        pendingGenerations.add(generation);
+        if (tracker.state(program) == State.PUBLISHED) promote(pending.size() - 1);
     }
 
     private void refresh() {

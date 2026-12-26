@@ -35,6 +35,9 @@ import java.util.Set;
  * (set {@link #SET}), indexed by the draw command's slot.
  */
 public final class GuestBindless {
+    private static final PatchShaderType[] GRAPHICS_STAGES = {
+            PatchShaderType.VERTEX, PatchShaderType.GEOMETRY, PatchShaderType.FRAGMENT
+    };
     /**
      * After Iris's frame heap and per-draw descriptor sets.
      */
@@ -110,7 +113,7 @@ public final class GuestBindless {
             if (!SamplerHeapLayout.Type.valueOf(descriptor.type()).texelBuffer()) setSamplers += descriptor.count();
             setImages += descriptor.count();
         }
-        for (var stage : List.of(PatchShaderType.VERTEX, PatchShaderType.FRAGMENT)) {
+        for (var stage : GRAPHICS_STAGES) {
             long stageSamplers = 0, stageImages = 0, stageResources = 0;
             for (var descriptor : program.descriptors()) {
                 if (descriptor.set() != SamplerHeapLayout.DRAW_DESCRIPTOR_SET && descriptor.set() != STORAGE_SET
@@ -172,9 +175,12 @@ public final class GuestBindless {
         });
         var layout = shader.layout();
         var descriptors = new ArrayList<>(layout.descriptors());
+        var geometry = sources.get(PatchShaderType.GEOMETRY);
+        var stages = geometry != null && geometry.contains("_flw_textures[")
+                ? Set.of(PatchShaderType.VERTEX, PatchShaderType.GEOMETRY, PatchShaderType.FRAGMENT)
+                : Set.of(PatchShaderType.VERTEX, PatchShaderType.FRAGMENT);
         descriptors.add(new ShaderResourceLayout.Descriptor("_flw_textures", ShaderResourceLayout.Kind.SAMPLER,
-                "SAMPLER2D", VkCaps.BINDLESS_TABLE_CAPACITY, SET, 0, null,
-                Set.of(PatchShaderType.VERTEX, PatchShaderType.FRAGMENT)));
+                "SAMPLER2D", VkCaps.BINDLESS_TABLE_CAPACITY, SET, 0, null, stages));
         return new PatchedShader(sources,
                 new ShaderResourceLayout(layout.uniformBufferSize(), layout.uniforms(), descriptors,
                         layout.pushUniforms()), shader.samplers(), shader.writtenAttachments());

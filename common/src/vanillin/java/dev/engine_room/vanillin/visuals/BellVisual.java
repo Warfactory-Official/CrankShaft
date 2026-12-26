@@ -2,29 +2,24 @@ package dev.engine_room.vanillin.visuals;
 
 import dev.engine_room.flywheel.api.instance.Instance;
 import dev.engine_room.flywheel.api.material.Material;
-import dev.engine_room.flywheel.api.visual.FarVisual;
 import dev.engine_room.flywheel.api.visual.FarVisualState;
 import dev.engine_room.flywheel.api.visualization.VisualizationContext;
 import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.lib.model.part.InstanceTree;
 import dev.engine_room.flywheel.lib.model.part.ModelTree;
 import dev.engine_room.flywheel.lib.model.part.ModelTrees;
-import dev.engine_room.flywheel.lib.visual.AbstractBlockEntityVisual;
 import dev.engine_room.flywheel.lib.visual.FarVisualStates;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.geom.ModelLayers;
 import net.minecraft.client.renderer.blockentity.BellRenderer;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
-import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.block.entity.BellBlockEntity;
-import org.joml.Matrix4f;
-import org.joml.Matrix4fc;
 
 import java.util.function.Consumer;
 
-public class BellVisual extends AbstractBlockEntityVisual<BellBlockEntity> implements SimpleDynamicVisual, FarVisual {
+public class BellVisual extends ModelTreeBlockEntityVisual<BellBlockEntity> implements SimpleDynamicVisual {
     private static final Material MATERIAL = SimpleMaterial.builder()
                                                            .mipmap(false)
                                                            .build();
@@ -32,8 +27,6 @@ public class BellVisual extends AbstractBlockEntityVisual<BellBlockEntity> imple
     private final ModelTree model;
     private final InstanceTree instances;
     private final InstanceTree bellBody;
-
-    private final Matrix4fc initialPose;
 
     private boolean wasShaking = false;
     private int packedLight;
@@ -49,9 +42,14 @@ public class BellVisual extends AbstractBlockEntityVisual<BellBlockEntity> imple
         instances = InstanceTree.create(instancerProvider(), model);
         bellBody = instances.childOrThrow("bell_body");
 
-        BlockPos visualPos = getVisualPosition();
-        initialPose = new Matrix4f().translate(visualPos.getX(), visualPos.getY(), visualPos.getZ());
+        initialPose.translation(visualPos.getX(), visualPos.getY(), visualPos.getZ());
+        updateRotation(partialTick);
+    }
 
+    @Override
+    protected void rebaseModel(float partialTick) {
+        initialPose.translation(visualPos.getX(), visualPos.getY(), visualPos.getZ());
+        instances.rebase(initialPose);
         updateRotation(partialTick);
     }
 

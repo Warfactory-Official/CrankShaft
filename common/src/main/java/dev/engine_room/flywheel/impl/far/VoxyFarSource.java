@@ -178,7 +178,7 @@ public final class VoxyFarSource implements FarTerrainSource {
         int x = index & 31, y = index >> 10, z = (index >> 5) & 31;
         int light = Mapper.getLightId(data[index]);
         int block = light >>> 4, sky = light & 15;
-        for (var direction : Direction.values()) {
+        for (var direction : Direction.VALUES) {
             int nx = x + direction.getStepX(), ny = y + direction.getStepY(), nz = z + direction.getStepZ();
             int neighbour;
             if (((nx | ny | nz) & ~31) == 0) {

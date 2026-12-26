@@ -2,6 +2,7 @@ package dev.engine_room.flywheel.backend.engine.indirect;
 
 import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.material.Material;
+import dev.engine_room.flywheel.api.material.Transparency;
 import dev.engine_room.flywheel.backend.compile.ProgramGeneration;
 import dev.engine_room.flywheel.backend.compile.RenderPassShaders;
 import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
@@ -9,6 +10,7 @@ import dev.engine_room.flywheel.backend.compile.VkPrograms;
 import dev.engine_room.flywheel.backend.engine.BindlessSlots;
 import dev.engine_room.flywheel.backend.engine.DrawTags;
 import dev.engine_room.flywheel.backend.engine.MaterialEncoder;
+import dev.engine_room.flywheel.backend.engine.MaterialRenderState;
 import dev.engine_room.flywheel.backend.engine.MeshPool;
 import dev.engine_room.flywheel.backend.engine.embed.EmbeddedEnvironment;
 import dev.engine_room.flywheel.backend.gl.GlCompat;
@@ -83,7 +85,40 @@ public class IndirectDraw {
     }
 
     public boolean viewDepthSorted() {
-        return instancer instanceof GpuIndirectInstancer<?> gpu && gpu.simulation.viewDepthSorted();
+        return instancer instanceof BlockInstancer<?> block && block.viewDepthSorted();
+    }
+
+    /**
+     * Whether its slots, sorted by view depth, can blend in their order. Two draws of one block would each run from far
+     * to near.
+     */
+    boolean blendsSorted() {
+        return sortedOrderIndependent() && instancer.draws().size() == 1;
+    }
+
+    /**
+     * Whether it occludes order-independently with slots sorted by view depth.
+     */
+    boolean sortedOrderIndependent() {
+        return viewDepthSorted() && material.transparency() == Transparency.ORDER_INDEPENDENT;
+    }
+
+    int instanceCount() {
+        return instancer.instanceCount();
+    }
+
+    /**
+     * Whether one draw command can draw the instances of both.
+     */
+    boolean mergesWith(IndirectDraw other) {
+        Material a = material, b = other.material;
+        return instancer.type == other.instancer.type && mesh == other.mesh
+                && instancer.environment == other.instancer.environment
+                && packedFogAndCutout == other.packedFogAndCutout
+                && packedMaterialProperties == other.packedMaterialProperties
+                && packedTexIndices == other.packedTexIndices && MaterialRenderState.uberPipelineEquals(a, b)
+                && a.texture().equals(b.texture()) && a.blur() == b.blur() && a.mipmap() == b.mipmap()
+                && a.useTextureSampler() == b.useTextureSampler();
     }
 
     public boolean isEmbedded() {
@@ -111,8 +146,12 @@ public class IndirectDraw {
     }
 
     public void write(long ptr) {
+        write(ptr, false);
+    }
+
+    void write(long ptr, boolean direct) {
         MemoryUtil.memPutInt(ptr, mesh.indexCount()); // count
-        MemoryUtil.memPutInt(ptr + 4, 0); // instanceCount - to be set by the apply shader
+        MemoryUtil.memPutInt(ptr + 4, direct ? instancer.instanceCount() : 0); // otherwise set by the apply shader
         MemoryUtil.memPutInt(ptr + 8, mesh.firstIndex()); // firstIndex
         MemoryUtil.memPutInt(ptr + 12, mesh.baseVertex()); // baseVertex
         MemoryUtil.memPutInt(ptr + 16, instancer.baseInstance()); // baseInstance

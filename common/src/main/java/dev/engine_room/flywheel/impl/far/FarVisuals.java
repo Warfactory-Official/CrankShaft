@@ -14,6 +14,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.engine_room.flywheel.api.backend.RenderContext;
 import dev.engine_room.flywheel.api.visual.FarVisual;
 import dev.engine_room.flywheel.api.visual.Visual;
+import dev.engine_room.flywheel.api.visualization.FarVisualProvider;
 import dev.engine_room.flywheel.api.visualization.FarVisualRegistry;
 import dev.engine_room.flywheel.backend.engine.far.FarGpu;
 import dev.engine_room.flywheel.backend.engine.far.FarRow;
@@ -32,6 +33,7 @@ import dev.engine_room.flywheel.lib.visualization.VisualizationHelper;
 import it.unimi.dsi.fastutil.longs.Long2IntMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongIterator;
@@ -39,6 +41,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.ProjectionMatrixBuffer;
 import net.minecraft.client.renderer.fog.FogRenderer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.Vec3i;
 import net.minecraft.world.level.CardinalLighting;
@@ -171,6 +174,7 @@ public final class FarVisuals {
     private volatile int storeSize;
     private final Long2ObjectMap<LongArrayList> chunks = new Long2ObjectOpenHashMap<>();
     private final Long2IntMap droppedLight = new Long2IntOpenHashMap();
+    private final Long2IntOpenHashMap terrainPositionIndices = new Long2IntOpenHashMap();
     private final Matrix4f inverseProjection = new Matrix4f();
     private final Matrix4f viewToWorld = new Matrix4f();
     private final Matrix4f mainProjection = new Matrix4f();
@@ -207,6 +211,7 @@ public final class FarVisuals {
     private boolean mainPending;
     private final FarNativeLayers nativeLayers = new FarNativeLayers();
     private final RawOitChain nativeTranslucent = new RawOitChain();
+    private final Runnable releaseOit = nativeTranslucent::release;
     private final FarNativeWater nativeWater = new FarNativeWater();
     private final NativeWaterLayer waterLayer = new NativeWaterLayer();
     private @Nullable VkFarLayerProducers vkLayers;
@@ -220,6 +225,7 @@ public final class FarVisuals {
     private FarVisuals(Level level) {
         this.level = level;
         terrain = new FarTerrainCache(level, this);
+        OitConfig.registerStorage(releaseOit);
     }
 
     /**
@@ -370,9 +376,11 @@ public final class FarVisuals {
      * own block may be opaque. Render thread.
      */
     public int light(BlockPos pos) {
-        int block = 0;
-        int sky = 0;
-        for (BlockPos at : List.of(pos, pos.below(), pos.above(), pos.north(), pos.south(), pos.west(), pos.east())) {
+        int block = level.getBrightness(LightLayer.BLOCK, pos);
+        int sky = level.getBrightness(LightLayer.SKY, pos);
+        var at = new BlockPos.MutableBlockPos();
+        for (var direction : Direction.VALUES) {
+            at.setWithOffset(pos, direction);
             block = Math.max(block, level.getBrightness(LightLayer.BLOCK, at));
             sky = Math.max(sky, level.getBrightness(LightLayer.SKY, at));
         }
@@ -384,16 +392,24 @@ public final class FarVisuals {
      */
     public void chunkLoaded(LevelChunk chunk) {
         apply();
-        LongArrayList positions = chunks.get(ChunkPos.pack(chunk.getPos().x(), chunk.getPos().z()));
+        long key = ChunkPos.pack(chunk.getPos().x(), chunk.getPos().z());
+        LongArrayList positions = chunks.get(key);
         if (positions == null) {
             return;
         }
-        for (long pos : positions.toLongArray()) {
+        int kept = 0;
+        for (int i = 0; i < positions.size(); i++) {
+            long pos = positions.getLong(i);
             BlockEntity blockEntity = chunk.getBlockEntity(BlockPos.of(pos));
             if (blockEntity == null || !VisualizationHelper.canVisualize(blockEntity)) {
-                end(pos);
+                removeVisual(pos);
+                continue;
             }
+            if (kept != i) positions.set(kept, pos);
+            kept++;
         }
+        if (kept == 0) chunks.remove(key);
+        else positions.size(kept);
     }
 
     /**
@@ -425,13 +441,17 @@ public final class FarVisuals {
         }
         region = current;
         double reach = LodCompat.distance() + 16;
-        for (long chunk : chunks.keySet().toLongArray()) {
+        for (var iter = Long2ObjectMaps.fastIterator(chunks); iter.hasNext(); ) {
+            var entry = iter.next();
+            long chunk = entry.getLongKey();
             double dx = SectionPos.sectionToBlockCoord(ChunkPos.getX(chunk), 8) - camera.x;
             double dz = SectionPos.sectionToBlockCoord(ChunkPos.getZ(chunk), 8) - camera.z;
             if (dx * dx + dz * dz > reach * reach) {
-                for (long pos : chunks.get(chunk).toLongArray()) {
-                    end(pos);
+                var positions = entry.getValue();
+                for (int i = 0; i < positions.size(); i++) {
+                    removeVisual(positions.getLong(i));
                 }
+                iter.remove();
             }
         }
     }
@@ -867,39 +887,47 @@ public final class FarVisuals {
         terrainRows.clear();
     }
 
+    /**
+     * Exercises the provider and row capture on the render thread after resource reload. Only a live level
+     * owns placement templates, so these rows do not enter a level's cache.
+     */
+    public static void warmTerrainRows(BlockState state, FarVisualProvider provider) {
+        captureTerrainRows(state, provider);
+    }
+
     private List<FarRow> terrainRows(BlockState state, FarVisualRegistry.Definition definition) {
-        return terrainRows.computeIfAbsent(state, _ -> {
-            var rows = new ArrayList<FarRow>();
-            VisualStateCapture.capture(definition.provider().create(state), state, rows);
-            return List.copyOf(rows);
-        });
+        return terrainRows.computeIfAbsent(state, _ -> captureTerrainRows(state, definition.provider()));
+    }
+
+    private static List<FarRow> captureTerrainRows(BlockState state, FarVisualProvider provider) {
+        var rows = new ArrayList<FarRow>();
+        VisualStateCapture.capture(provider.create(state), state, rows);
+        return List.copyOf(rows);
     }
 
     /**
      * Applies an accepted source replacement, retaining unchanged GPU placements. Render thread.
      */
     void replaceTerrainPage(@Nullable FarTerrainPage previous, @Nullable FarTerrainPage next) {
-        var nextIndices = new Long2IntOpenHashMap();
-        nextIndices.defaultReturnValue(-1);
-        if (next != null) {
-            for (int i = 0; i < next.positions().length; i++) nextIndices.put(next.positions()[i], i);
-        }
         if (previous != null) {
+            terrainPositionIndices.clear();
+            if (next != null) {
+                for (int i = 0; i < next.positions().length; i++) terrainPositionIndices.put(next.positions()[i], i);
+            }
             for (long pos : previous.positions()) {
-                if (nextIndices.get(pos) == -1 && !level.isLoaded(BlockPos.of(pos))) end(pos);
+                if (!terrainPositionIndices.containsKey(pos) && !level.isLoaded(BlockPos.of(pos))) end(pos);
             }
         }
         if (next == null) return;
-        var previousIndices = new Long2IntOpenHashMap();
-        previousIndices.defaultReturnValue(-1);
+        terrainPositionIndices.clear();
         if (previous != null) {
-            for (int i = 0; i < previous.positions().length; i++) previousIndices.put(previous.positions()[i], i);
+            for (int i = 0; i < previous.positions().length; i++) terrainPositionIndices.put(previous.positions()[i], i);
         }
         for (int i = 0; i < next.positions().length; i++) {
             long position = next.positions()[i];
             var pos = BlockPos.of(position);
             if (level.isLoaded(pos)) continue;
-            int old = previousIndices.get(position);
+            int old = terrainPositionIndices.getOrDefault(position, -1);
             if (old != -1 && previous.states()[old] == next.states()[i]
                     && previous.lights()[old] == next.lights()[i] && contains(pos)) continue;
             var state = next.states()[i];
@@ -972,15 +1000,20 @@ public final class FarVisuals {
         return true;
     }
 
-    private void end(long pos) {
+    private boolean removeVisual(long pos) {
         boolean dynamic = store != null && store.contains(pos);
         boolean frozen = staticMeshes != null && staticMeshes.contains(pos);
         if (!dynamic && !frozen) {
-            return;
+            return false;
         }
         if (dynamic) store.remove(pos);
         if (frozen) removeStatic(pos);
         storeSize--;
+        return true;
+    }
+
+    private void end(long pos) {
+        if (!removeVisual(pos)) return;
         long chunk = chunkOf(pos);
         LongArrayList positions = chunks.get(chunk);
         positions.rem(pos);
@@ -1002,6 +1035,7 @@ public final class FarVisuals {
         synchronized (droppedLight) {
             droppedLight.clear();
         }
+        OitConfig.unregisterStorage(releaseOit);
         deleteGpu();
         LIVE.remove(this);
     }

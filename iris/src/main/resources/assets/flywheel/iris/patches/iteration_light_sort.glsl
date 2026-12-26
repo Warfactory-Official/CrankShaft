@@ -38,6 +38,7 @@ void flw_sortLight(uvec2 coord) {
     if (!flw_oitActive || flw_lightSimpleInitialized(ivec2(coord), uvec2(screenSize))) return;
     uint pixel = coord.y * uint(screenSize.x) + coord.x;
     uint head = flw_heads[pixel];
+    if (head == 0xffffffffu || flw_nodes[head].x == 0xffffffffu) return;
     vec3 sum = vec3(0.0);
     float nearest = _FLW_REVERSED_DEPTH ? 0.0 : 1.0;
     float farthest = _FLW_REVERSED_DEPTH ? 1.0 : 0.0;
@@ -51,7 +52,6 @@ void flw_sortLight(uvec2 coord) {
         farthest = _FLW_REVERSED_DEPTH ? min(farthest, depth) : max(farthest, depth);
         node = record.x;
     }
-    if (head == 0xffffffffu) return;
     if (node == 0xffffffffu) {
         uint summary = flw_lightSummaryOffset(pixel, uvec2(screenSize));
         uint stride = uint(screenSize.x) * uint(screenSize.y);

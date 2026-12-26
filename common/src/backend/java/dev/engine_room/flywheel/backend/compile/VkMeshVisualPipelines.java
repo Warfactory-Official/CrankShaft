@@ -6,6 +6,7 @@ import dev.engine_room.flywheel.backend.BackendConfig;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.OitTransparency;
+import dev.engine_room.flywheel.backend.engine.indirect.BufferBindings;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 #if MC >= 26.3
 import dev.engine_room.flywheel.backend.engine.indirect.VkNativeOitPass;
@@ -16,6 +17,7 @@ import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkBindlessTable;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout;
 import dev.engine_room.flywheel.backend.vk.shader.*;
+import dev.engine_room.flywheel.lib.material.LightShaders;
 import dev.engine_room.flywheel.lib.material.StandardMaterialShaders;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
@@ -23,8 +25,8 @@ import org.lwjgl.util.shaderc.Shaderc;
 import org.lwjgl.vulkan.*;
 
 import java.util.*;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -34,7 +36,6 @@ import java.util.function.Supplier;
 public final class VkMeshVisualPipelines {
     public static final int PUSH_BYTES = 48;
     public static final int COMMAND_STRIDE = 12;
-    private static final int FMT_RGBA16F = VK10.VK_FORMAT_R16G16B16A16_SFLOAT;
     private static final int TASK = EXTMeshShader.VK_SHADER_STAGE_TASK_BIT_EXT;
     private static final int MESH = EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT;
     private static final int FRAG = VK10.VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -44,14 +45,27 @@ public final class VkMeshVisualPipelines {
     private static final int SAMPLER = VkDescriptorLayout.TYPE_COMBINED_IMAGE_SAMPLER;
     private static final List<VkDescriptorLayout.Binding> BUILDER_BINDINGS = List.of(
             new VkDescriptorLayout.Binding(4, SSBO, COMP), new VkDescriptorLayout.Binding(15, SSBO, COMP));
-    private final Map<SolidKey, ProgramVersions<VkAsyncBuilds.Build<?>>> solid = new HashMap<>();
+    private static final List<VkDescriptorLayout.Binding> CRUMBLING_BINDINGS = List.of(
+            new VkDescriptorLayout.Binding(1, SSBO, MESH), new VkDescriptorLayout.Binding(5, SSBO, FRAG),
+            new VkDescriptorLayout.Binding(6, SSBO, FRAG), new VkDescriptorLayout.Binding(9, UBO, MESH | FRAG),
+            new VkDescriptorLayout.Binding(10, SAMPLER, FRAG), new VkDescriptorLayout.Binding(11, SAMPLER, FRAG),
+            new VkDescriptorLayout.Binding(12, SAMPLER, FRAG), new VkDescriptorLayout.Binding(13, SAMPLER, FRAG),
+            new VkDescriptorLayout.Binding(16, UBO, MESH), new VkDescriptorLayout.Binding(17, UBO, FRAG),
+            new VkDescriptorLayout.Binding(18, UBO, FRAG), new VkDescriptorLayout.Binding(19, UBO, FRAG),
+            new VkDescriptorLayout.Binding(22, UBO, FRAG));
+    private static final VkDescriptorLayout.Binding CRUMBLING_HEAP =
+            new VkDescriptorLayout.Binding(BufferBindings.HEAP_DRAW, SSBO, MESH);
+    private static final VkDescriptorLayout.Binding HEAP =
+            new VkDescriptorLayout.Binding(BufferBindings.HEAP_DRAW, SSBO, TASK | MESH);
+    private final VkDrawPipelines solid = new VkDrawPipelines(VkMeshVisualPipelines::requestSolid);
     private final Map<CrumblingKey, ProgramVersions<VkAsyncBuilds.Build<?>>> crumbling = new HashMap<>();
     private final Map<OitGroupKey, ProgramVersions<VkAsyncBuilds.Build<?>[]>> oit = new HashMap<>();
     private final Map<MlabKey, ProgramVersions<VkAsyncBuilds.Build<?>>> mlab = new HashMap<>();
     private VkComputePipeline builder;
 
     private static List<VkDescriptorLayout.Binding> drawBindings(boolean oit, boolean localRead, LightShader _,
-                                                                 MaterialShaders shaders, boolean bindless) {
+                                                                 MaterialShaders shaders, boolean bindless,
+                                                                 boolean heap) {
         int frameStages = shaders.vertexSource().equals(StandardMaterialShaders.LINE.vertexSource())
                 ? TASK | MESH : TASK;
         List<VkDescriptorLayout.Binding> b = new ArrayList<>(List.of(
@@ -65,6 +79,7 @@ public final class VkMeshVisualPipelines {
                 new VkDescriptorLayout.Binding(18, UBO, FRAG), new VkDescriptorLayout.Binding(19, UBO, FRAG),
                 new VkDescriptorLayout.Binding(22, UBO, MESH | FRAG),
                 new VkDescriptorLayout.Binding(23, SAMPLER, TASK)));
+        if (heap) b.add(HEAP);
         if (!bindless) {
             b.add(new VkDescriptorLayout.Binding(10, SAMPLER, FRAG));
             b.add(new VkDescriptorLayout.Binding(11, SAMPLER, FRAG));
@@ -92,6 +107,35 @@ public final class VkMeshVisualPipelines {
         }
         #endif
         return b;
+    }
+
+    /**
+     * The limit the heap exceeds in a layout that fits without it, or null.
+     */
+    static @Nullable String heapLimit(boolean bindless) {
+        String limit = HeapSupport.addedLimit(CRUMBLING_BINDINGS, CRUMBLING_HEAP, PUSH_BYTES, MESH, false);
+        if (limit != null) return limit;
+        var layouts = new ArrayList<List<VkDescriptorLayout.Binding>>();
+        for (var shaders : List.of(StandardMaterialShaders.DEFAULT, StandardMaterialShaders.LINE)) {
+            layouts.add(drawBindings(false, false, LightShaders.SMOOTH, shaders, bindless, false));
+            layouts.add(drawBindings(true, false, LightShaders.SMOOTH, shaders, bindless, false));
+            layouts.add(drawBindings(true, true, LightShaders.SMOOTH, shaders, bindless, false));
+            for (OitInsertMode mode : OitInsertMode.values()) {
+                var insert = drawBindings(false, false, LightShaders.SMOOTH, shaders, bindless, false);
+                VkOitPipelines.mlabBindings(insert, mode);
+                layouts.add(insert);
+                #if MC < 26.3
+                var emission = new ArrayList<>(insert);
+                VkOitPipelines.mlabLayerBindings(emission);
+                layouts.add(emission);
+                #endif
+            }
+        }
+        for (var layout : layouts) {
+            limit = HeapSupport.addedLimit(layout, HEAP, PUSH_BYTES, TASK | MESH, bindless);
+            if (limit != null) return limit;
+        }
+        return null;
     }
 
     private static String meshSource(MeshKey key, DebugMode debug, boolean bindless) {
@@ -135,16 +179,16 @@ public final class VkMeshVisualPipelines {
         return bindless;
     }
 
-    private static VkAsyncBuilds.Build<?> build(Supplier<VkMeshPipeline> create) {
-        return VkAsyncBuilds.request(create, VkMeshPipeline::delete);
+    private static VkAsyncBuilds.Build<?> build(ProgramGeneration generation, Supplier<VkMeshPipeline> create) {
+        return VkAsyncBuilds.request(() -> new Selection(create.get(), generation), result -> result.pipeline().delete());
     }
 
     private static <K> @Nullable Selection select(Map<K, ProgramVersions<VkAsyncBuilds.Build<?>>> versions, K key,
                                                   ProgramGeneration current,
-                                                  Function<? super K, VkAsyncBuilds.Build<?>> request) {
+                                                  BiFunction<? super K, ProgramGeneration, VkAsyncBuilds.Build<?>> request) {
         var entry = versions.computeIfAbsent(key, _ -> new ProgramVersions<>(VkAsyncBuilds.TRACKER));
-        var build = entry.select(current, key, request);
-        return build == null ? null : new Selection((VkMeshPipeline) build.result(), entry.generation());
+        var build = entry.selectWithGeneration(current, key, request);
+        return build == null ? null : (Selection) build.result();
     }
 
     /**
@@ -184,7 +228,7 @@ public final class VkMeshVisualPipelines {
         return selection == null ? null : selection.pipeline();
     }
 
-    private static VkAsyncBuilds.Build<?> requestCrumbling(CrumblingKey k) {
+    private static VkAsyncBuilds.Build<?> requestCrumbling(CrumblingKey k, ProgramGeneration generation) {
         var debug = RenderPassShaders.debugExtra(k.debug());
         String meshSource = MeshVisualShaders.assembleVkCrumblingMesh(k.type(), debug);
         String fsGl = MeshVisualShaders.assembleCrumblingFragment(k.smoothness(), debug);
@@ -192,7 +236,7 @@ public final class VkMeshVisualPipelines {
         #if MC >= 26.4
         var main = VkUberPipelines.mainSubpass();
         #endif
-        return build(() -> {
+        return build(generation, () -> {
             long mesh = 0;
             long frag = 0;
             VkDescriptorLayout layout = null;
@@ -200,17 +244,8 @@ public final class VkMeshVisualPipelines {
                 mesh = VkShaderCompiler.compileModule("meshvisual_vk_crumbling_mesh" + debugName, meshSource,
                         Shaderc.shaderc_mesh_shader);
                 frag = compileFragment(fsGl, "meshvisual_vk_crumbling_frag" + debugName);
-                List<VkDescriptorLayout.Binding> b = List.of(
-                        new VkDescriptorLayout.Binding(1, SSBO, MESH), new VkDescriptorLayout.Binding(5, SSBO, FRAG),
-                        new VkDescriptorLayout.Binding(6, SSBO, FRAG),
-                        new VkDescriptorLayout.Binding(9, UBO, MESH | FRAG),
-                        new VkDescriptorLayout.Binding(10, SAMPLER, FRAG),
-                        new VkDescriptorLayout.Binding(11, SAMPLER, FRAG),
-                        new VkDescriptorLayout.Binding(12, SAMPLER, FRAG),
-                        new VkDescriptorLayout.Binding(13, SAMPLER, FRAG),
-                        new VkDescriptorLayout.Binding(16, UBO, MESH), new VkDescriptorLayout.Binding(17, UBO, FRAG),
-                        new VkDescriptorLayout.Binding(18, UBO, FRAG), new VkDescriptorLayout.Binding(19, UBO, FRAG),
-                        new VkDescriptorLayout.Binding(22, UBO, FRAG));
+                List<VkDescriptorLayout.Binding> b = new ArrayList<>(CRUMBLING_BINDINGS);
+                if (!k.type().structs().isEmpty()) b.add(CRUMBLING_HEAP);
                 layout = new VkDescriptorLayout(b, PUSH_BYTES, MESH);
                 var pipeline = new VkMeshPipeline(layout, 0L, mesh, frag, producerConfig(new int[]{k.colorFormat()},
                         new VkGraphicsPipeline.Blend[]{VkGraphicsPipeline.crumbling()}, k.depthFormat()));
@@ -237,22 +272,24 @@ public final class VkMeshVisualPipelines {
      */
     public @Nullable Selection solidPipeline(InstanceType<?> type, Material material, boolean embedded,
                                              int colorFormat, int depthFormat) {
-        return select(solid, SolidKey.of(type, material, embedded, colorFormat, depthFormat),
-                ProgramGeneration.current().materials(), VkMeshVisualPipelines::requestSolid);
+        var build = solid.select(type, material, embedded, BackendConfig.INSTANCE.lightSmoothness(), colorFormat,
+                depthFormat, ProgramGeneration.current().materials());
+        return build == null ? null : (Selection) build.result();
     }
 
-    private static VkAsyncBuilds.Build<?> requestSolid(SolidKey key) {
+    private static VkAsyncBuilds.Build<?> requestSolid(VkDrawPipelines.Key key, ProgramGeneration generation) {
         boolean bindless = bindless();
-        String taskSource = MeshVisualShaders.assembleVkTask(key.mesh().type());
-        String meshSource = meshSource(key.mesh(), key.debug(), bindless);
-        String fsGl = MeshVisualShaders.assembleFragment(key.light(), key.mesh().shaders().fragmentSource(),
-                key.smoothness(), fragmentExtra(key.mesh(), key.debug(), false, bindless));
-        List<VkDescriptorLayout.Binding> bindings = drawBindings(false, false, key.light(), key.mesh().shaders(),
-                bindless);
+        var meshKey = new MeshKey(key.type(), key.materialShaders(), key.embedded());
+        String taskSource = MeshVisualShaders.assembleVkTask(key.type());
+        String meshSource = meshSource(meshKey, key.debug(), bindless);
+        String fsGl = MeshVisualShaders.assembleFragment(key.light(), key.materialShaders().fragmentSource(),
+                key.smoothness(), fragmentExtra(meshKey, key.debug(), false, bindless));
+        List<VkDescriptorLayout.Binding> bindings = drawBindings(false, false, key.light(), key.materialShaders(),
+                bindless, !key.type().structs().isEmpty());
         #if MC >= 26.4
         var main = VkUberPipelines.mainSubpass();
         #endif
-        return build(() -> {
+        return build(generation, () -> {
             long task = 0;
             long mesh = 0;
             long frag = 0;
@@ -292,20 +329,18 @@ public final class VkMeshVisualPipelines {
         var key = new OitGroupKey(OitKey.of(type, material, embedded), OitTransparency.additive(material),
                 VkPrograms.get().localRead(), depthFormat);
         var entry = oit.computeIfAbsent(key, _ -> new ProgramVersions<>(VkAsyncBuilds.GROUP));
-        var group = entry.select(ProgramGeneration.current().materials(), key,
+        var group = entry.selectWithGeneration(ProgramGeneration.current().materials(), key,
                 VkMeshVisualPipelines::requestOitGroup);
-        return group == null ? null
-                : new Selection((VkMeshPipeline) group[mode.ordinal() * 2 + (folded ? 1 : 0)].result(),
-                entry.generation());
+        return group == null ? null : (Selection) group[mode.ordinal() * 2 + (folded ? 1 : 0)].result();
     }
 
     // Mirrors ShaderWarmup.warmVk: additive draws only in the emission pass, which never folds; otherwise local read
     // folds every mode, plus unfolded split instance bounds.
-    private static VkAsyncBuilds.Build<?>[] requestOitGroup(OitGroupKey key) {
-        var group = new VkAsyncBuilds.Build<?>[OitMode.values().length * 2];
-        for (OitMode mode : OitMode.values()) {
-            if (mode == OitMode.OFF) continue;
-            for (boolean folded : new boolean[]{false, true}) {
+    private static VkAsyncBuilds.Build<?>[] requestOitGroup(OitGroupKey key, ProgramGeneration generation) {
+        var group = new VkAsyncBuilds.Build<?>[OitMode.COUNT * 2];
+        for (OitMode mode : OitMode.PRODUCERS) {
+            for (int foldIndex = 0; foldIndex < 2; foldIndex++) {
+                boolean folded = foldIndex != 0;
                 #if MC >= 26.4
                 // 26.4: every producer draws inside vanilla's OIT subpass of its mode, additive ones in accumulate.
                 boolean drawn = folded && (!key.additive() || mode == OitMode.EVALUATE);
@@ -315,7 +350,7 @@ public final class VkMeshVisualPipelines {
                         && OitFramebuffer.SPLIT_INSTANCE_BOUNDS : !folded;
                 #endif
                 if (drawn) {
-                    group[mode.ordinal() * 2 + (folded ? 1 : 0)] = requestOit(key, mode, folded, key.additive());
+                    group[mode.ordinal() * 2 + foldIndex] = requestOit(key, mode, folded, key.additive(), generation);
                 }
             }
         }
@@ -323,7 +358,7 @@ public final class VkMeshVisualPipelines {
     }
 
     private static VkAsyncBuilds.Build<?> requestOit(OitGroupKey group, OitMode mode, boolean folded,
-                                                     boolean emission) {
+                                                     boolean emission, ProgramGeneration generation) {
         OitKey key = group.key();
         boolean bindless = bindless();
         String taskSource = MeshVisualShaders.assembleVkTask(key.mesh().type());
@@ -331,13 +366,13 @@ public final class VkMeshVisualPipelines {
         String fsGl = MeshVisualShaders.assembleOitFragment(mode, key.light(), key.mesh().shaders().fragmentSource(),
                 key.smoothness(), folded, fragmentExtra(key.mesh(), key.debug(), emission, bindless));
         List<VkDescriptorLayout.Binding> bindings = drawBindings(true, folded, key.light(), key.mesh().shaders(),
-                bindless);
+                bindless, !key.mesh().type().structs().isEmpty());
         #if MC >= 26.3
         List<VkGraphicsPipeline.Subpass> subpasses = folded || emission
                 ? VkNativeOitPass.engineSubpasses(mode, emission) : List.of();
         #endif
         int depthFormat = group.depthFormat();
-        return build(() -> {
+        return build(generation, () -> {
             long task = 0;
             long mesh = 0;
             long frag = 0;
@@ -363,17 +398,9 @@ public final class VkMeshVisualPipelines {
                                     VkOitPipelines.FOLDED_INPUT_INDICES));
                     #endif
                 } else {
-                    int[] colorFormats = switch (mode) {
-                        case DEPTH_RANGE -> new int[]{VkOitPipelines.FMT_INSTANCE_BOUNDS};
-                        case GENERATE_COEFFICIENTS -> new int[]{FMT_RGBA16F, FMT_RGBA16F, FMT_RGBA16F, FMT_RGBA16F};
-                        case EVALUATE -> new int[]{FMT_RGBA16F};
-                        default -> throw new IllegalArgumentException("OitMode.OFF is not a producer mode");
-                    };
-                    VkGraphicsPipeline.Blend[] blends = new VkGraphicsPipeline.Blend[colorFormats.length];
-                    Arrays.fill(blends,
-                            mode == OitMode.DEPTH_RANGE ? VkGraphicsPipeline.max() : VkGraphicsPipeline.additive());
                     pipeline = new VkMeshPipeline(layout, task, mesh, frag,
-                            producerConfig(colorFormats, blends, depthFormat));
+                            producerConfig(VkOitPipelines.instanceFormats(mode), VkOitPipelines.producerBlends(mode),
+                                    depthFormat));
                 }
                 #if MC >= 26.3
                 for (var subpass : subpasses) pipeline.subpassHandle(subpass);
@@ -405,7 +432,7 @@ public final class VkMeshVisualPipelines {
                 VkMeshVisualPipelines::requestMlab);
     }
 
-    private static VkAsyncBuilds.Build<?> requestMlab(MlabKey mlabKey) {
+    private static VkAsyncBuilds.Build<?> requestMlab(MlabKey mlabKey, ProgramGeneration generation) {
         OitKey key = mlabKey.key();
         OitInsertMode oitMode = mlabKey.oitMode();
         boolean emission = mlabKey.emission();
@@ -418,8 +445,8 @@ public final class VkMeshVisualPipelines {
                 key.mesh().shaders().fragmentSource(), key.smoothness(), extra)
                 : MeshVisualShaders.assembleMlabOitFragment(oitMode, key.light(),
                 key.mesh().shaders().fragmentSource(), key.smoothness(), extra);
-        List<VkDescriptorLayout.Binding> bindings = new ArrayList<>(drawBindings(false, false, key.light(),
-                key.mesh().shaders(), bindless));
+        List<VkDescriptorLayout.Binding> bindings = drawBindings(false, false, key.light(), key.mesh().shaders(),
+                bindless, !key.mesh().type().structs().isEmpty());
         VkOitPipelines.mlabBindings(bindings, oitMode);
         #if MC < 26.3
         if (emission) VkOitPipelines.mlabLayerBindings(bindings);
@@ -427,7 +454,7 @@ public final class VkMeshVisualPipelines {
         #if MC >= 26.3
         List<VkGraphicsPipeline.Subpass> subpasses = VkNativeOitPass.engineSubpasses(oitMode, emission);
         #endif
-        return build(() -> {
+        return build(generation, () -> {
             long task = 0;
             long mesh = 0;
             long frag = 0;
@@ -495,8 +522,7 @@ public final class VkMeshVisualPipelines {
      * After {@link VkAsyncBuilds#join}.
      */
     public void delete() {
-        solid.values().forEach(ProgramVersions::release);
-        solid.clear();
+        solid.release();
         crumbling.values().forEach(ProgramVersions::release);
         crumbling.clear();
         oit.values().forEach(ProgramVersions::release);
@@ -526,16 +552,6 @@ public final class VkMeshVisualPipelines {
     }
 
     private record MlabKey(OitKey key, OitInsertMode oitMode, boolean emission, int depthFormat) {
-    }
-
-    private record SolidKey(MeshKey mesh, LightShader light, int colorFormat, int depthFormat,
-                            VkGraphicsPipeline.@Nullable Blend blend, DebugMode debug, LightSmoothness smoothness) {
-        static SolidKey of(InstanceType<?> type, Material material, boolean embedded, int colorFormat,
-                           int depthFormat) {
-            return new SolidKey(MeshKey.of(type, material, embedded), material.light(), colorFormat, depthFormat,
-                    VkGraphicsPipeline.bakedBlend(material), FrameUniforms.debugMode(),
-                    BackendConfig.INSTANCE.lightSmoothness());
-        }
     }
 
     private record CrumblingKey(InstanceType<?> type, DebugMode debug, LightSmoothness smoothness, int colorFormat,

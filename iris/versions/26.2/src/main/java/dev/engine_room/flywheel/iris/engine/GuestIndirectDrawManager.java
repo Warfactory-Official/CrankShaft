@@ -51,6 +51,10 @@ import java.util.function.Function;
 public class GuestIndirectDrawManager extends IndirectDrawManager implements GuestDrawManager {
     private final GuestShadowCull shadowCull = new GuestShadowCull();
     private final IndirectPrograms programs;
+    private final boolean heap;
+    // Whether the current pack's merged programs have a case for every type this engine may draw.
+    private boolean drawn = true;
+    private @Nullable IrisRenderingPipeline owner;
     private final List<UberDraw> plainScratch = new ArrayList<>();
     private Vec3i frameOrigin = Vec3i.ZERO;
     private boolean frameConstantAmbientLight;
@@ -72,10 +76,16 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
     private final List<UberDraw> immediateAdditiveScratch = new ArrayList<>();
     private final List<UberDraw> sortedBlendScratch = new ArrayList<>();
     private final GlBuffer sortedBlendRanges = new GlBuffer(GlBufferUsage.STREAM_DRAW);
-    private final Function<UberDraw, RenderPipeline> sortedBlendFastPipeline =
-            batch -> sortedBlendPipeline(batch, SortedBlendPass.FAST);
-    private final Function<UberDraw, RenderPipeline> sortedBlendFallbackPipeline =
-            batch -> sortedBlendPipeline(batch, SortedBlendPass.FALLBACK);
+    private final List<Function<UberDraw, RenderPipeline>> sortedBlend = List.of(
+            batch -> sortedBlendPipeline(batch, SortedBlendPass.FAST),
+            batch -> sortedBlendPipeline(batch, SortedBlendPass.FALLBACK));
+    private final List<Function<UberDraw, RenderPipeline>> particleHandoff = List.of(
+            batch -> GuestPipelines.indirect(PackRole.PARTICLES_FLATTEN, batch.material(), batch.embedded()),
+            batch -> GuestPipelines.indirect(PackRole.PARTICLES_HANDOFF, batch.material(), batch.embedded()));
+    private final List<Function<UberDraw, RenderPipeline>> fullWavelet = List.of(
+            oitPass(OitPass.DEPTH_RANGE), oitPass(OitPass.COEFFICIENTS), oitPass(OitPass.EVALUATE));
+    private final List<Function<UberDraw, RenderPipeline>> frontmost = List.of(
+            oitPass(OitPass.DEPTH_RANGE), oitPass(OitPass.EVALUATE));
     private int drawKind;
     /**
      * Pipelines drawing the current batches in other passes of one frame: every pass draws what all of them cover.
@@ -88,13 +98,24 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
     private @Nullable SodiumTerrainOitReplay guestTerrain;
 
     public GuestIndirectDrawManager(IndirectPrograms programs) {
-        super(programs);
+        this(programs, GuestHeap.fits(Iris.getCurrentPack().orElseThrow().getProgramSet(Iris.getCurrentDimension())));
+    }
+
+    private GuestIndirectDrawManager(IndirectPrograms programs, boolean heap) {
+        super(programs, heap);
         this.programs = programs;
+        this.heap = heap;
     }
 
     @Override
     public void prepareFrame(LightStorage lightStorage, EnvironmentStorage environmentStorage, Matrix4fc modelView,
                              Vec3i renderOrigin, boolean constantAmbientLight) {
+        IrisRenderingPipeline pipeline = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
+        if (owner != pipeline) {
+            owner = pipeline;
+            drawn = !heap || GuestHeap.fits(pipeline) || !InstanceTypeIds.readsHeap();
+            GuestHeap.require(pipeline, heap);
+        }
         sortedBlendScratch.clear();
         lateLightScratch.clear();
         frameOrigin = renderOrigin;
@@ -286,12 +307,17 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
     @Override
     protected ProgramGeneration coverage(UberDraw batch, RenderPipeline pipeline) {
         ProgramGeneration coverage = super.coverage(batch, pipeline);
-        for (var member : coverageGroup) {
-            RenderPipeline other = member.apply(batch);
+        for (int i = 0; i < coverageGroup.size(); i++) {
+            RenderPipeline other = coverageGroup.get(i).apply(batch);
             if (other == null) return ProgramGeneration.NONE;
             coverage = coverage.min(super.coverage(batch, other));
         }
         return coverage;
+    }
+
+    private Function<UberDraw, RenderPipeline> oitPass(OitPass pass) {
+        return batch -> GuestPipelines.indirectOit(role(shadowPass ? PackRole.SHADOW : PackRole.TRANSLUCENT),
+                pass, batch.material(), batch.embedded());
     }
 
     private void submitTranslucent(IrisRenderingPipeline pipeline, boolean shadow, Matrix4fc modelView, boolean pass2,
@@ -351,12 +377,8 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
         if (orderIndependentScratch.isEmpty() && terrain == null && !farLayers) {
             return;
         }
-        PackRole role = shadow ? PackRole.SHADOW : PackRole.TRANSLUCENT;
         boolean coefficients = GuestPipelines.prepareOit(pipeline, shadow);
-        List<Function<UberDraw, RenderPipeline>> oit = new ArrayList<>(3);
-        for (OitPass pass : coefficients ? OitPass.values() : new OitPass[]{OitPass.DEPTH_RANGE, OitPass.EVALUATE}) {
-            oit.add(batch -> GuestPipelines.indirectOit(role(role), pass, batch.material(), batch.embedded()));
-        }
+        var oit = coefficients ? fullWavelet : frontmost;
         submitGroup(prefix + "oit_depth_range", orderIndependentScratch, modelView, pass2, oit, 0);
         replayTerrain(terrain, OitPass.DEPTH_RANGE);
         if (farLayers) FarLayerMainGuest.draw(prefix + "far_layers_depth_range", OitPass.DEPTH_RANGE, modelView,
@@ -377,11 +399,8 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
     private void submitParticleHandoff(IrisRenderingPipeline pipeline, Matrix4fc modelView, boolean pass2) {
         if (flattenScratch.isEmpty()) return;
         GuestPipelines.prepareFlatten(pipeline);
-        List<Function<UberDraw, RenderPipeline>> flatten = List.of(
-                batch -> GuestPipelines.indirect(PackRole.PARTICLES_FLATTEN, batch.material(), batch.embedded()),
-                batch -> GuestPipelines.indirect(PackRole.PARTICLES_HANDOFF, batch.material(), batch.embedded()));
-        submitGroup("flywheel:iris/particle_flatten", flattenScratch, modelView, pass2, flatten, 0);
-        submitGroup("flywheel:iris/particle_handoff", flattenScratch, modelView, pass2, flatten, 1);
+        submitGroup("flywheel:iris/particle_flatten", flattenScratch, modelView, pass2, particleHandoff, 0);
+        submitGroup("flywheel:iris/particle_handoff", flattenScratch, modelView, pass2, particleHandoff, 1);
         flattenScratch.clear();
     }
 
@@ -422,10 +441,8 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
         }
         GuestPipelines.prepareSortedBillboardBlend(pipeline, drawCommandsBuffer(), sortedBlendRanges.handle(),
                 rangeCount);
-        List<Function<UberDraw, RenderPipeline>> sorted = List.of(sortedBlendFastPipeline,
-                sortedBlendFallbackPipeline);
-        submitGroup("flywheel:iris/sorted_billboard_fast", sortedBlendScratch, renderModelView, false, sorted, 0);
-        submitGroup("flywheel:iris/sorted_billboard_fallback", sortedBlendScratch, renderModelView, false, sorted, 1);
+        submitGroup("flywheel:iris/sorted_billboard_fast", sortedBlendScratch, renderModelView, false, sortedBlend, 0);
+        submitGroup("flywheel:iris/sorted_billboard_fallback", sortedBlendScratch, renderModelView, false, sortedBlend, 1);
         GuestPipelines.finishSortedBillboardBlend(pipeline);
         sortedBlendScratch.clear();
     }
@@ -438,7 +455,7 @@ public class GuestIndirectDrawManager extends IndirectDrawManager implements Gue
     @Override
     protected void submitUberPass(String label, List<UberDraw> batches, Matrix4fc modelViewMatrix, boolean pass2,
                                   Function<UberDraw, RenderPipeline> pipelineFor) {
-        if (batches.isEmpty()) {
+        if (batches.isEmpty() || !drawn) {
             return;
         }
         GuestSsbos.bindForGuest((IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable());

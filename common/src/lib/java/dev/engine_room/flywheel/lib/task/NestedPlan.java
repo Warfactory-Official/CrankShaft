@@ -42,8 +42,8 @@ public record NestedPlan<C>(List<Plan<C>> parallelPlans)
         }
 
         var wait = new Synchronizer(size, onCompletion);
-        for (var plan : parallelPlans) {
-            plan.execute(taskExecutor, context, wait);
+        for (int i = 0; i < size; i++) {
+            parallelPlans.get(i).execute(taskExecutor, context, wait);
         }
     }
 

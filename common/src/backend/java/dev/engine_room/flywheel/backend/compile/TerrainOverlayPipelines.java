@@ -67,9 +67,7 @@ public final class TerrainOverlayPipelines {
     public static final Identifier VERTEX_WRAPPER = ResourceUtil.rl("terrain/overlay_vertex.glsl");
     private static final Pattern VERSION = Pattern.compile("(?m)^\\s*#version[^\\r\\n]*");
     private static final WarmupCache<Overlay, RenderPipeline> CACHE = new WarmupCache<>(TerrainOverlayPipelines::copy);
-    #if MC >= 26.4
-    private static final boolean[] BOTH = {false, true};
-    #endif
+    private static final ChunkSectionLayer[] LAYERS = ChunkSectionLayer.values();
     private static List<Identifier> requestedSources = List.of();
     private static Supplier<List<NativeBase>> sodiumBases = List::of;
 
@@ -141,19 +139,25 @@ public final class TerrainOverlayPipelines {
         // 26.4: one dynamic pipeline per runtime key. Improved fog and the water mask change between frames and an
         // Improved Transparency switch reloads chunks without a warm-up, so every combination warms.
         var bases = new LinkedHashSet<NativeBase>();
-        var multiDraws = RenderSystem.isMultidrawIndirectAvailable() ? BOTH : new boolean[]{false};
-        for (var layer : ChunkSectionLayer.values())
-            for (boolean transparency : BOTH)
-                for (var stage : layer.translucent() && transparency ? OitStage.values() : new OitStage[]{null})
-                    for (boolean multiDraw : multiDraws)
-                        for (boolean fog : BOTH)
-                            for (boolean waterMask : BOTH)
-                                bases.add(new NativeBase(layer.pipeline(multiDraw, fog, fog && transparency, false,
-                                        stage, waterMask), layer.translucent()));
+        int variants = RenderSystem.isMultidrawIndirectAvailable() ? 8 : 4;
+        for (var layer : LAYERS) {
+            for (int mode = 0; mode < 2; mode++) {
+                boolean transparency = mode != 0;
+                for (var stage : OitMode.nativeStages(layer.translucent() && transparency)) {
+                    for (int flags = 0; flags < variants; flags++) {
+                        boolean waterMask = (flags & 1) != 0;
+                        boolean fog = (flags & 2) != 0;
+                        boolean multiDraw = (flags & 4) != 0;
+                        var pipeline = layer.pipeline(multiDraw, fog, fog && transparency, false, stage, waterMask);
+                        bases.add(new NativeBase(pipeline, layer.translucent()));
+                    }
+                }
+            }
+        }
         return List.copyOf(bases);
         #else
         var bases = new ArrayList<NativeBase>();
-        for (var layer : ChunkSectionLayer.values()) {
+        for (var layer : LAYERS) {
             #if MC >= 26.3
             bases.add(new NativeBase(layer.pipeline(false), layer.translucent()));
             bases.add(new NativeBase(layer.pipeline(true), layer.translucent()));
@@ -163,7 +167,7 @@ public final class TerrainOverlayPipelines {
         }
         #if MC >= 26.3
         // Improved Transparency's own terrain stages, outside an engine producer replay.
-        for (var stage : OitStage.values()) {
+        for (var stage : OitMode.NATIVE_STAGES) {
             bases.add(new NativeBase(RenderPipelines.OIT_TERRAIN.getPipeline(stage), true));
             bases.add(new NativeBase(RenderPipelines.OIT_TERRAIN_MULTIDRAW.getPipeline(stage), true));
         }
@@ -177,7 +181,8 @@ public final class TerrainOverlayPipelines {
      */
     public static void warmTerrain() {
         var lists = warmSources();
-        for (boolean cutout : new boolean[]{false, true}) {
+        for (int layerIndex = 0; layerIndex < 2; layerIndex++) {
+            boolean cutout = layerIndex != 0;
             var base = cutout ? TerrainPipelines.cutout() : TerrainPipelines.solid();
             for (var overlays : lists) {
                 warm(new Overlay(base, overlays, false), terrainSource(cutout, overlays));
@@ -199,7 +204,8 @@ public final class TerrainOverlayPipelines {
         // FIXME: programs compile per subpass and the guest's passes are unknown until the Iris 1.12.4 guest port:
         //  this only registers the variants (TerrainPipelines declares the bases); the guest claims each at its draw.
         #endif
-        for (boolean cutout : new boolean[]{false, true}) {
+        for (int layerIndex = 0; layerIndex < 2; layerIndex++) {
+            boolean cutout = layerIndex != 0;
             var base = cutout ? TerrainPipelines.cutout() : TerrainPipelines.solid();
             #if MC < 26.4
             RenderPipelineCompiler.get(base);
@@ -409,6 +415,16 @@ public final class TerrainOverlayPipelines {
     public static RenderPipeline producer(RenderPipeline base, PipelineShaderSource source) {
         var overlays = TerrainOverlayDraw.sources();
         return overlays.isEmpty() ? base : lookup(new Overlay(base, overlays, true), source);
+    }
+
+    /**
+     * Whether {@link #producer} finds its pipeline built under a non-empty registration; requests it.
+     */
+    public static boolean producerReady(RenderPipeline base, PipelineShaderSource source,
+                                        ProgramAvailability.Feature owner) {
+        var pipeline = CACHE.warm(new Overlay(base, TerrainOverlayDraw.sources(), true));
+        RenderPipelineCompiler.request(pipeline, source, owner);
+        return RenderPipelineCompiler.ready(pipeline);
     }
 
     private static RenderPipeline warm(Overlay key, PipelineShaderSource source) {

@@ -12,7 +12,6 @@ import dev.engine_room.flywheel.lib.material.CutoutShaders;
 import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.lib.model.QuadMesh;
 import dev.engine_room.flywheel.lib.model.SingleMeshModel;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.resources.Identifier;
@@ -24,7 +23,7 @@ import org.joml.Vector4fc;
 /**
  * The bobber quad of {@code FishingHookRenderer}; vanilla keeps the line. Unaffected by frustum culling like vanilla.
  */
-public final class FishingBobberVisual extends AbstractEntityVisual<FishingHook> implements SimpleDynamicVisual {
+public final class FishingBobberVisual extends VanillinEntityVisual<FishingHook> implements SimpleDynamicVisual {
     private static final Identifier TEXTURE = Identifier.withDefaultNamespace(
             "textures/entity/fishing/fishing_hook.png");
     private static final Material MATERIAL = SimpleMaterial.builder()

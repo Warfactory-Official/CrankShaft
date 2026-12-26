@@ -99,6 +99,10 @@ final class VisualStateCapture {
 
     private static <I extends Instance> FarInstance instance(FarVisualState.InstanceState<I> state,
                                                              BlockState blockState, Matrix4f pose, Matrix3f normal) {
+        if (!state.type().structs().isEmpty()) {
+            throw new IllegalArgumentException("A far visual state cannot hold an instance of "
+                    + state.type().vertexShader() + ": the type reads GpuMemory, which the visual deletes with itself");
+        }
         return initialize(state.type(), state.model(), state.bias(), blockState, new Matrix4f(pose),
                 new Matrix3f(normal), false, state.initializer());
     }

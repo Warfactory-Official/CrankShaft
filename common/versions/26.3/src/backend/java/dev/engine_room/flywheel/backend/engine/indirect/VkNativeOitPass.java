@@ -73,7 +73,6 @@ public final class VkNativeOitPass {
     private int[] formats = NO_ATTACHMENTS;
     private long[] framebufferViews = new long[0];
     private @Nullable Targets targets;
-    private @Nullable BackendFactory backendFactory;
     private @Nullable VkCommandBuffer commandBuffer;
     private int mainIndex;
     private int waterIndex;
@@ -186,56 +185,38 @@ public final class VkNativeOitPass {
     /**
      * Creates compatibility/framebuffer objects before recording, without acquiring ownership of any image.
      */
-    private void prepare(Targets next, BackendFactory backendFactory, boolean insert, int width, int height) {
+    private void prepare(Targets next, boolean insert, int width, int height) {
         if (commandBuffer != null) throw new IllegalStateException("Cannot prepare an active native OIT pass");
-        long previousRenderPass = renderPass;
         boolean water = !emission && next.waterDepth() != null;
         boolean clouds = !emission && next.cloudDepth() != null;
         prepareCompatibility(VulkanConst.toVk(next.mainDepth().texture().getFormat()), water, clouds,
                 clouds && next.customClouds(), insert);
-        List<GpuTextureView> views = new ArrayList<>();
-        views.add(emission ? next.emission() : next.originalBounds());
-        if (!emission) views.add(next.culledBounds());
-        if (!insert && !emission) {
-            if (next.coefficients().length != 4) {
-                throw new IllegalArgumentException("Wavelet requires four coefficient attachments");
+        this.targets = next;
+        boolean rebuild = framebuffer == 0L || this.width != width || this.height != height;
+        for (int i = 0; i < formats.length; i++) {
+            var attachment = view(i);
+            if (VulkanConst.toVk(attachment.texture().getFormat()) != formats[i]) {
+                throw new IllegalArgumentException("Native OIT attachment formats differ from the warmed spec");
             }
-            views.addAll(Arrays.asList(next.coefficients()));
-            views.add(next.accumulation());
+            long handle = VkContext.imageView(attachment);
+            if (framebufferViews[i] != handle) {
+                framebufferViews[i] = handle;
+                rebuild = true;
+            }
         }
-        mainIndex = views.size();
-        views.add(next.mainDepth());
-        waterIndex = water ? views.size() : mainIndex;
-        if (water) views.add(next.waterDepth());
-        cloudIndex = clouds ? views.size() : -1;
-        if (clouds) views.add(next.cloudDepth());
-        int[] nextFormats = new int[views.size()];
-        long[] nextViews = new long[views.size()];
-        for (int i = 0; i < views.size(); i++) {
-            nextFormats[i] = VulkanConst.toVk(views.get(i).texture().getFormat());
-            nextViews[i] = VkContext.imageView(views.get(i));
-        }
-        if (!Arrays.equals(formats, nextFormats)) {
-            throw new IllegalArgumentException("Native OIT attachment formats differ from the warmed spec");
-        }
-        boolean graphChanged = previousRenderPass != renderPass;
-        if (framebuffer == 0L || graphChanged || this.width != width || this.height != height
-                || !Arrays.equals(framebufferViews, nextViews)) {
+        if (rebuild) {
             deleteFramebuffer();
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 VkFramebufferCreateInfo info = VkFramebufferCreateInfo.calloc(stack).sType$Default()
                                                                       .renderPass(renderPass)
-                                                                      .pAttachments(stack.longs(nextViews)).width(width)
+                                                                      .pAttachments(stack.longs(framebufferViews)).width(width)
                                                                       .height(height)
                                                                       .layers(1);
                 var handle = stack.mallocLong(1);
                 check(VK12.vkCreateFramebuffer(VkContext.vkDevice(), info, null, handle), "native OIT framebuffer");
                 framebuffer = handle.get(0);
             }
-            framebufferViews = nextViews;
         }
-        this.targets = next;
-        this.backendFactory = backendFactory;
         this.width = width;
         this.height = height;
         for (Node node : nodes) {
@@ -249,19 +230,23 @@ public final class VkNativeOitPass {
     public void prepareCompatibility(int mainDepthFormat, boolean water, boolean clouds, boolean customClouds,
                                      boolean insert) {
         if (commandBuffer != null) throw new IllegalStateException("Cannot replace an active native OIT spec");
+        int boundsFormat = emission ? VK12.VK_FORMAT_R16G16B16A16_SFLOAT : VulkanConst.toVk(OitFramebuffer.depthBoundsFormat());
+        if (renderPass != 0L && this.water == water && this.clouds == clouds && this.customClouds == customClouds
+                && this.insert == insert && formats[mainIndex] == mainDepthFormat && formats[BOUNDS] == boundsFormat) {
+            return;
+        }
+        deleteHandles();
         mainIndex = emission ? BOUNDS + 1 : insert ? CULLED + 1 : ACCUMULATION + 1;
         waterIndex = water ? mainIndex + 1 : mainIndex;
         cloudIndex = clouds ? mainIndex + (water ? 2 : 1) : -1;
-        int[] nextFormats = new int[mainIndex + 1 + (water ? 1 : 0) + (clouds ? 1 : 0)];
-        Arrays.fill(nextFormats, VK12.VK_FORMAT_R16G16B16A16_SFLOAT);
-        if (!emission) nextFormats[BOUNDS] = nextFormats[CULLED] = VulkanConst.toVk(OitFramebuffer.depthBoundsFormat());
-        nextFormats[mainIndex] = mainDepthFormat;
-        if (water) nextFormats[waterIndex] = VK12.VK_FORMAT_D32_SFLOAT;
-        if (clouds) nextFormats[cloudIndex] = VK12.VK_FORMAT_D32_SFLOAT;
-        if (renderPass != 0L && Arrays.equals(formats, nextFormats) && this.water == water && this.clouds == clouds
-                && this.customClouds == customClouds && this.insert == insert) return;
-        deleteHandles();
-        formats = nextFormats;
+        formats = new int[mainIndex + 1 + (water ? 1 : 0) + (clouds ? 1 : 0)];
+        framebufferViews = new long[formats.length];
+        Arrays.fill(formats, VK12.VK_FORMAT_R16G16B16A16_SFLOAT);
+        formats[BOUNDS] = boundsFormat;
+        if (!emission) formats[CULLED] = boundsFormat;
+        formats[mainIndex] = mainDepthFormat;
+        if (water) formats[waterIndex] = VK12.VK_FORMAT_D32_SFLOAT;
+        if (clouds) formats[cloudIndex] = VK12.VK_FORMAT_D32_SFLOAT;
         this.water = water;
         this.clouds = clouds;
         this.customClouds = customClouds;
@@ -398,9 +383,9 @@ public final class VkNativeOitPass {
     /**
      * {@code prepare -> begin -> subpass per phase -> close}; closes on failure too.
      */
-    public void record(Targets next, BackendFactory backendFactory, boolean insert, int width, int height, float far,
+    public void record(Targets next, boolean insert, int width, int height, float far,
                        Consumer<VkNativeOitPass> subpass) {
-        prepare(next, backendFactory, insert, width, height);
+        prepare(next, insert, width, height);
         begin(far);
         try {
             do {
@@ -527,8 +512,13 @@ public final class VkNativeOitPass {
     }
 
     private VulkanRenderPass backend(Supplier<String> label) {
-        return backendFactory.create(commandBuffer, new RenderPass.RenderArea(0, 0, width, height), width, height,
-                VkContext.stencilFormat(formats[nodes.get(subpass).depth]) != VK12.VK_FORMAT_UNDEFINED, label);
+        var encoder = VkContext.encoder();
+        return new VulkanRenderPass(VkContext.device(), encoder, commandBuffer, encoder.checkpointStorage,
+                new RenderPass.RenderArea(0, 0, width, height), width, height, true,
+                #if NEOFORGE
+                VkContext.stencilFormat(formats[nodes.get(subpass).depth]) != VK12.VK_FORMAT_UNDEFINED,
+                #endif
+                label);
     }
 
     /**
@@ -572,10 +562,11 @@ public final class VkNativeOitPass {
 
     private GpuTextureView view(int attachment) {
         if (attachment == BOUNDS) return emission ? targets.emission() : targets.originalBounds();
-        if (attachment == CULLED) return targets.culledBounds();
+        // The emission pass has only one color attachment, so its main depth occupies slot 1.
         if (attachment == mainIndex) return targets.mainDepth();
         if (attachment == waterIndex) return targets.waterDepth();
         if (attachment == cloudIndex) return targets.cloudDepth();
+        if (attachment == CULLED) return targets.culledBounds();
         if (attachment == ACCUMULATION) return targets.accumulation();
         return targets.coefficients()[attachment - COEFFICIENT_0];
     }
@@ -600,7 +591,6 @@ public final class VkNativeOitPass {
         commandBuffer = null;
         subpass = -1;
         targets = null;
-        backendFactory = null;
         for (Node node : nodes) Arrays.fill(node.inputViews, null);
     }
 
@@ -673,29 +663,17 @@ public final class VkNativeOitPass {
         }
     }
 
-    /**
-     * Loader boundary: NeoForge adds the stencil flag to the native backend constructor.
-     */
-    @FunctionalInterface
-    public interface BackendFactory {
-        VulkanRenderPass create(VkCommandBuffer commandBuffer, RenderPass.RenderArea area, int width, int height,
-                                boolean stencil, Supplier<String> label);
-    }
-
     public record Spec(int mainDepthFormat, boolean water, boolean clouds, boolean customClouds, boolean insert) {
     }
 
     /**
-     * No view is owned by this record or by the pass; its lifetime is the prepared level frame.
+     * The pass borrows the views and the framebuffer's read-only coefficient array for this level frame.
      */
     public record Targets(GpuTextureView originalBounds, GpuTextureView culledBounds,
                           GpuTextureView[] coefficients, @Nullable GpuTextureView accumulation,
                           GpuTextureView mainDepth, @Nullable GpuTextureView waterDepth,
                           @Nullable GpuTextureView cloudDepth, boolean customClouds,
                           @Nullable GpuTextureView emission) {
-        public Targets {
-            coefficients = coefficients.clone();
-        }
     }
 
     private static final class Node {

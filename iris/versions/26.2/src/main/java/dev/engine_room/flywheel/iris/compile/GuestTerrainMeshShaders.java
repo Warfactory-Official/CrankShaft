@@ -231,6 +231,7 @@ final class GuestTerrainMeshShaders {
                 uint _flw_sourceBaseVertex;
                 restrict _FlwGuestVertex * _flw_geometry;
                 """;
+        var vertexDecode = raw("vertex decode", decoder(vertex));
         List<SourceComponent> taskParts = new ArrayList<>();
         if (taskCull) {
             taskParts.add(resource("scene.glsl"));
@@ -240,7 +241,7 @@ final class GuestTerrainMeshShaders {
             taskParts.add(raw("task vertex builtins", builtins));
             if (!vertex.globals) taskParts.add(raw("task globals", GuestTerrainShaders.GLOBALS_BLOCK));
             taskParts.add(raw("task position slice", vertexBody));
-            taskParts.add(raw("task vertex decode", decoder(vertex)));
+            taskParts.add(vertexDecode);
         }
         taskParts.add(resource(GuestTerrainGate.CACHE_RECOVERY ? "task_cached.glsl" : "task.glsl"));
         String task = direct ? null : ShaderAssembly.assemble(meshExtensions, taskParts);
@@ -258,7 +259,7 @@ final class GuestTerrainMeshShaders {
         meshParts.add(raw("vertex builtins", builtins));
         if (!vertex.globals) meshParts.add(raw("globals", GuestTerrainShaders.GLOBALS_BLOCK));
         meshParts.add(raw("pack vertex", vertexBody));
-        meshParts.add(raw("vertex decode", decoder(vertex)));
+        meshParts.add(vertexDecode);
         if (geometry != null) {
             meshParts.add(raw("geometry builtins", """
                     struct _FlwGeometryVertex { vec4 gl_Position; };
@@ -646,7 +647,15 @@ final class GuestTerrainMeshShaders {
                 .append("    _flw_baseVertex = int(_flw_sourceBaseVertex);\n    _flw_baseInstance = int(_flw_regionSlot);\n");
         for (Varying input : vertex.inputs) {
             VertexFormatElement element = elements.get(input.name());
-            if (element == null) throw new IllegalStateException("Terrain format has no attribute " + input.name());
+            if (element == null) {
+                // Compat with MakeUp: its portal test shares the block-entity and terrain vertex shader.
+                // Terrain leaves blockEntityId at GL's generic zero and supplies the block ID via mc_Entity.
+                if (!input.name().equals("blockEntityId")) {
+                    throw new IllegalStateException("Terrain format has no attribute " + input.name());
+                }
+                out.append("    blockEntityId = 0;\n");
+                continue;
+            }
             var format = FORMAT.matcher(element.format().name());
             if (!format.matches()) throw new IllegalStateException("Unsupported terrain attribute format " + element);
             int channels = format.group(1).length();

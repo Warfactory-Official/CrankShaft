@@ -34,6 +34,8 @@ import static dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout.
  * receiver-data culls included, come from {@link #warm} alone ({@link WarmupCache#get}).
  */
 public final class VkTerrainPrograms {
+    private static final String[] NO_DEFINES = {};
+    private static final String[] RECEIVER_DEFINES = {"_FLW_TERRAIN_RECEIVER_DATA"};
     private static final Identifier CULL = ResourceUtil.rl("internal/indirect/terrain_cull.comp");
     private static final Identifier TRANSLUCENT_OIT_CULL = ResourceUtil.rl(
             "internal/indirect/terrain_translucent_oit_cull.comp");
@@ -176,7 +178,8 @@ public final class VkTerrainPrograms {
             ProgramAvailability.run(ProgramAvailability.Feature.OPAQUE_TERRAIN, () -> {
                 warmCulls(false, receiverData);
                 for (var sources : variants) {
-                    for (boolean cutout : new boolean[]{false, true}) {
+                    for (int layerIndex = 0; layerIndex < 2; layerIndex++) {
+                        boolean cutout = layerIndex != 0;
                         draws.warm(new DrawKey(cutout, linear, spherical, colorFormat, sources))
                                 #if MC >= 26.4 .variant(opaque, null) #endif;
                     }
@@ -204,8 +207,7 @@ public final class VkTerrainPrograms {
         #if MC >= 26.4
         // 26.4: depth-bin producers draw in vanilla's Improved Transparency subpasses, which provide their inputs.
         if (insertModes.isEmpty()) {
-            for (OitMode mode : OitMode.values()) {
-                if (mode == OitMode.OFF) continue;
+            for (OitMode mode : OitMode.PRODUCERS) {
                 for (var sources : variants) {
                     var pipeline = translucents.warm(new TranslucentKey(classic, mode, null, true, linear, spherical,
                             sources));
@@ -215,8 +217,7 @@ public final class VkTerrainPrograms {
         }
         #else
         Runnable wavelet = () -> {
-            for (OitMode mode : OitMode.values()) {
-                if (mode == OitMode.OFF) continue;
+            for (OitMode mode : OitMode.PRODUCERS) {
                 for (var sources : variants) {
                     translucents.warm(new TranslucentKey(classic, mode, null, localRead, linear, spherical, sources));
                 }
@@ -260,7 +261,7 @@ public final class VkTerrainPrograms {
 
     private VkComputePipeline buildCompute(String name, Identifier source, List<Binding> bindings,
                                            boolean receiverData) {
-        var defines = receiverData ? new String[]{"_FLW_TERRAIN_RECEIVER_DATA"} : new String[0];
+        var defines = receiverData ? RECEIVER_DEFINES : NO_DEFINES;
         var module = VkPrograms.compileCompute(receiverData ? name + "_receivers" : name,
                 List.of(sources.get(source)), defines);
         VkDescriptorLayout layout = null;
@@ -368,23 +369,34 @@ public final class VkTerrainPrograms {
 
     private VkGraphicsPipeline translucent(boolean classic, OitMode mode, @Nullable OitInsertMode insert,
                                            boolean folded) {
-        var key = new TranslucentKey(classic, mode, insert, folded, TerrainAtlasFilter.linear(),
-                TerrainFog.spherical(), TerrainOverlayDraw.sources());
+        var key = translucentKey(classic, mode, insert, folded);
         return key.overlays().isEmpty() ? translucents.warm(key) : translucents.get(key);
     }
 
+    private static TranslucentKey translucentKey(boolean classic, OitMode mode, @Nullable OitInsertMode insert,
+                                                 boolean folded) {
+        return new TranslucentKey(classic, mode, insert, folded, TerrainAtlasFilter.linear(), TerrainFog.spherical(),
+                TerrainOverlayDraw.sources());
+    }
+
+    #if MC < 26.4
+    /**
+     * Whether this frame's insert producer exists where no warm-up built it, else built in the background. Render
+     * thread.
+     */
+    public boolean requestTranslucentMlab(boolean classic, OitInsertMode mode) {
+        return translucents.request(translucentKey(classic, OitMode.OFF, mode, false),
+                key -> VkAsyncBuilds.request(translucentMlab(key), VkGraphicsPipeline::delete));
+    }
+    #endif
+
     private VkGraphicsPipeline buildTranslucent(TranslucentKey key) {
-        Supplier<VkGraphicsPipeline> compile = () -> key.insert() == null
-                ? buildTranslucentProducer(key.mode(), key.folded(), key.linear(), key.classic(), key.overlays())
-                : buildTranslucentMlab(key.insert(), key.linear(), key.classic(), key.overlays());
+        if (key.insert() != null) return translucentMlab(key).get();
+        Supplier<VkGraphicsPipeline> compile = () -> buildTranslucentProducer(key.mode(), key.folded(), key.linear(),
+                key.classic(), key.overlays());
         var available = compile;
-        if (key.insert() != null) {
-            available = () -> VkPrograms.optional(ProgramAvailability.insert(key.insert()), compile);
-        }
         #if MC < 26.4
-        else if (key.folded()) {
-            available = () -> VkPrograms.optional(ProgramAvailability.Feature.LOCAL_READ, compile);
-        }
+        if (key.folded()) available = () -> VkPrograms.optional(ProgramAvailability.Feature.LOCAL_READ, compile);
         #endif
         return key.classic() ? available.get() : VkPrograms.optional(ProgramAvailability.Feature.TERRAIN_OIT,
                 available);
@@ -431,35 +443,21 @@ public final class VkTerrainPrograms {
         }
     }
 
-    private VkGraphicsPipeline buildTranslucentMlab(OitInsertMode oitMode, boolean linear, boolean classic,
-                                                    List<Identifier> overlays) {
+    private Supplier<VkGraphicsPipeline> translucentMlab(TranslucentKey key) {
+        boolean classic = key.classic();
         var vsGl = RenderPassShaders.assembleSodiumChunkOitVertex(false, false,
-                classic ? VkPrograms.VK : VkPrograms.VK.andThen(TRANSLUCENT_INSTANCED), overlays);
-        var fsGl = RenderPassShaders.assembleChunkMlabFragment(oitMode, linear, ShaderAssembly.NO_EXTRA, overlays);
-        long vs = 0;
-        long fs = 0;
-        VkDescriptorLayout layout = null;
-        try {
-            vs = VkShaderCompiler.compileModule(classic ? "chunk_mlab_sodium_classic" : "chunk_mlab_sodium",
-                    VkShaderTransform.toVulkan(vsGl, VkShaderTransform.Stage.VERTEX), VkShaderCompiler.KIND_VERTEX);
-            fs = VkShaderCompiler.compileModule("chunk_mlab_" + oitMode,
-                    VkShaderTransform.toVulkan(fsGl, VkShaderTransform.Stage.FRAGMENT), VkShaderCompiler.KIND_FRAGMENT);
-            VkGraphicsPipeline.Config config = new VkGraphicsPipeline.Config(VkOitPipelines.MLAB_NO_COLOR,
-                    VkOitPipelines.MLAB_NO_BLEND, true, false, VK10.VK_COMPARE_OP_GREATER_OR_EQUAL,
-                    classic ? VkGraphicsPipeline.Vertex.COMPACT_CHUNK : VkGraphicsPipeline.Vertex.NONE,
-                    VK10.VK_CULL_MODE_BACK_BIT, depthFormat);
-            List<Binding> bindings = translucentBaseBindings();
-            VkOitPipelines.mlabBindings(bindings, oitMode);
-            addOverlayBindings(bindings, overlays, classic);
-            layout = new VkDescriptorLayout(classic ? classicBindings(bindings) : bindings, 0, 0);
-            return new VkGraphicsPipeline(layout, vs, fs, config);
-        } catch (Throwable t) {
-            if (layout != null) {
-                layout.delete();
-            }
-            destroyModules(vs, fs);
-            throw t;
-        }
+                classic ? VkPrograms.VK : VkPrograms.VK.andThen(TRANSLUCENT_INSTANCED), key.overlays());
+        var fsGl = RenderPassShaders.assembleChunkMlabFragment(key.insert(), key.linear(), ShaderAssembly.NO_EXTRA,
+                key.overlays());
+        List<Binding> bindings = translucentBaseBindings();
+        VkOitPipelines.mlabBindings(bindings, key.insert());
+        addOverlayBindings(bindings, key.overlays(), classic);
+        var build = VkOitPipelines.insertBuild(key.insert(),
+                classic ? "chunk_mlab_sodium_classic" : "chunk_mlab_sodium", vsGl, "chunk_mlab_" + key.insert(), fsGl,
+                VkOitPipelines.insertConfig(classic ? VkGraphicsPipeline.Vertex.COMPACT_CHUNK
+                        : VkGraphicsPipeline.Vertex.NONE, VK10.VK_CULL_MODE_BACK_BIT, depthFormat),
+                classic ? classicBindings(bindings) : bindings);
+        return classic ? build : () -> VkPrograms.optional(ProgramAvailability.Feature.TERRAIN_OIT, build);
     }
 
     void delete() {

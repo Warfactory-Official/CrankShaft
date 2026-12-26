@@ -20,7 +20,7 @@ struct _FlwLineCullData {
     uint useMin;
 };
 
-// Layout matches FrameUniforms; distinct member names avoid dynamic-transform and mesh-frame collisions.
+// FrameUniforms' layout up to its game clock; distinct member names avoid dynamic-transform and mesh-frame collisions.
 #if __VERSION__ >= 420
 layout(std140, binding = 8) uniform _FlwLineFrameUniforms {
 #else

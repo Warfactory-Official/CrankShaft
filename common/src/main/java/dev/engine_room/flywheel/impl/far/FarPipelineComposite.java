@@ -53,12 +53,15 @@ final class FarPipelineComposite {
     #if MC >= 26.3
     // DH's Blaze3D colour, either depth direction; the main colour.
     static void warm() {
-        // 26.4: the depth attachment comes from the pass layout.
-        for (boolean reverseZ : new boolean[]{false, true}) {
-            RenderPipelineCompiler.precompileNative(host(new HostKey(GpuFormat.RGBA8_UNORM, reverseZ))
-                    #if MC < 26.4 , true #endif);
-        }
+        warmHost(false);
+        warmHost(true);
         RenderPipelineCompiler.precompileNative(main(GpuFormat.RGBA8_UNORM) #if MC < 26.4 , true #endif);
+    }
+
+    private static void warmHost(boolean reverseZ) {
+        // 26.4: the depth attachment comes from the pass layout.
+        RenderPipelineCompiler.precompileNative(host(new HostKey(GpuFormat.RGBA8_UNORM, reverseZ))
+                #if MC < 26.4 , true #endif);
     }
     #endif
 

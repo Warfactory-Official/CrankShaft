@@ -1,5 +1,6 @@
 package dev.engine_room.flywheel.iris.compile;
 
+import com.google.common.collect.ImmutableSet;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
@@ -36,10 +37,14 @@ import net.irisshaders.iris.gl.sampler.SamplerHolder.TextureBinding;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.irisshaders.iris.pipeline.programs.CompositeProgram;
 import net.irisshaders.iris.pipeline.transform.PatchShaderType;
+import net.irisshaders.iris.pipeline.transform.ShaderResourceLayout;
+import net.irisshaders.iris.samplers.IrisSamplers;
+import net.irisshaders.iris.samplers.ProgramSamplers;
 import net.irisshaders.iris.samplers.SamplerHeapLayout;
 import net.irisshaders.iris.shaderpack.programs.ProgramSource;
 import net.irisshaders.iris.targets.ColorAttachmentPlan;
 import net.irisshaders.iris.targets.RenderFramebuffer;
+import net.irisshaders.iris.targets.RenderTargetMipmapState;
 import net.irisshaders.iris.targets.WorldRenderTargets.Phase;
 import net.irisshaders.iris.uniforms.SystemTimeUniforms;
 import net.minecraft.client.Minecraft;
@@ -63,14 +68,16 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
  * Pipeline-owned Colorwheel wavelet OIT with 2D coefficient attachments.
  */
 public final class GuestOit implements AutoCloseable {
-    private static final GuestOit[] CACHED = new GuestOit[Slot.values().length];
-    private static final boolean[] CHECKED = new boolean[Slot.values().length];
+    private static final Slot[] SLOTS = Slot.values();
+    private static final GuestOit[] CACHED = new GuestOit[SLOTS.length];
+    private static int checkedSlots;
     private static final Map<Slot, List<Producer>> PRODUCERS = new EnumMap<>(Slot.class);
     private static IrisRenderingPipeline owner;
     private final IrisRenderingPipeline parent;
@@ -172,10 +179,11 @@ public final class GuestOit implements AutoCloseable {
             owner = parent;
         }
         int index = slot.ordinal();
-        if (!CHECKED[index]) {
+        int bit = 1 << index;
+        if ((checkedSlots & bit) == 0) {
             var plan = find(parent, slot);
             if (plan != null) CACHED[index] = new GuestOit(parent, plan);
-            CHECKED[index] = true;
+            checkedSlots |= bit;
         }
         return CACHED[index];
     }
@@ -209,7 +217,7 @@ public final class GuestOit implements AutoCloseable {
      */
     public void drawProducerWindow() {
         prepare();
-        for (var pass : OitPass.values()) {
+        for (var pass : OitPass.VALUES) {
             if (pass == OitPass.COEFFICIENTS && !hasCoefficients()) continue;
             drawProducers(pass);
         }
@@ -228,15 +236,12 @@ public final class GuestOit implements AutoCloseable {
      * Register active dimension plans on the render thread before Iris seals its sampler heap.
      */
     public static void registerSamplers(IrisRenderingPipeline parent) {
-        for (var kind : Slot.values()) {
+        for (var kind : SLOTS) {
             var plan = find(parent, kind);
             if (plan == null) continue;
             boolean shadow = plan.shadow();
             var pack = parent.getPackSamplers();
-            if (plan.properties().oit(shadow).forward() != null) {
-                pack.register(SamplerHeapLayout.Type.SAMPLER2D, "colortex15/main/base", false);
-                pack.register(SamplerHeapLayout.Type.SAMPLER2D, "colortex15/alt/base", false);
-            }
+            if (kind == Slot.MAIN && plan.properties().oit(shadow).forward() != null) registerForwardLighting(parent);
             pack.register(SamplerHeapLayout.Type.SAMPLER2D, "flywheel/oit/_flw_depthRange", true);
             pack.register(SamplerHeapLayout.Type.SAMPLER2D, "flywheel/oit/_flw_blueNoise", true);
             var ranks = plan.properties().oit(shadow).ranks();
@@ -256,6 +261,21 @@ public final class GuestOit implements AutoCloseable {
         }
     }
 
+    // Forward lighting may be the only reader of colortex15. Vulkan builds its descriptor heap before
+    // guest compilation, so both sides of the target need actual texture bindings during pack discovery.
+    private static void registerForwardLighting(IrisRenderingPipeline parent) {
+        var sampler = new ShaderResourceLayout.Descriptor("colortex15", ShaderResourceLayout.Kind.SAMPLER,
+                "SAMPLER2D", 1, 0, 0, null, Set.of(PatchShaderType.FRAGMENT));
+        var layout = new ShaderResourceLayout(0, Map.of(), List.of(sampler));
+        var targets = ((IrisRenderingPipelineAccessor) parent).flywheel$renderTargets();
+        for (var flipped : List.of(ImmutableSet.<Integer>of(), ImmutableSet.of(15))) {
+            var resources = new ProgramSamplers(parent.getPackSamplers(), layout);
+            IrisSamplers.addRenderTargetSamplers(resources, () -> flipped, targets, false, parent,
+                    RenderTargetMipmapState.BASE);
+            resources.finish();
+        }
+    }
+
     private static @Nullable Plan find(IrisRenderingPipeline parent, Slot slot) {
         if (slot == Slot.DH) return DistantHorizonsCompat.ACTIVE && FarVisuals.available() ? Dh.find(parent) : null;
         boolean shadow = slot == Slot.SHADOW;
@@ -266,9 +286,9 @@ public final class GuestOit implements AutoCloseable {
         var source = GuestProgramResolver.oitSource(parent, shadow);
         if (source == null || source.getGeometrySource().isPresent() || source.getTessControlSource().isPresent()
                 || source.getTessEvalSource().isPresent()) return null;
-        int[] buffers = shadow && source.getDirectives()
-                                        .hasUnknownDrawBuffers() ? new int[]{0, 1} : source.getDirectives()
-                                                                                           .getDrawBuffers();
+        var directives = source.getDirectives();
+        int[] buffers = shadow && directives.hasUnknownDrawBuffers()
+                ? GuestProgramResolver.DEFAULT_SHADOW_BUFFERS : directives.getDrawBuffers();
         return admits(properties, source, buffers, shadow) ? new Plan(properties, source, buffers, slot) : null;
     }
 
@@ -338,7 +358,7 @@ public final class GuestOit implements AutoCloseable {
                 GL43C.GL_FRAMEBUFFER_BLEND) != GL11C.GL_NONE;
     }
 
-    private static void retire(GpuTextureView view) {
+    static void retire(GpuTextureView view) {
         var texture = view.texture();
         Iris.getRenderBackend().retire(() -> {
             view.close();
@@ -354,8 +374,8 @@ public final class GuestOit implements AutoCloseable {
         for (int i = 0; i < CACHED.length; i++) {
             if (CACHED[i] != null) CACHED[i].close();
             CACHED[i] = null;
-            CHECKED[i] = false;
         }
+        checkedSlots = 0;
         owner = null;
     }
 

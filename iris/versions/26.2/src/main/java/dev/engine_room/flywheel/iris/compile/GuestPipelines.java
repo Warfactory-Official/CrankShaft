@@ -47,6 +47,7 @@ import dev.engine_room.flywheel.backend.compile.FlwPrograms;
 import dev.engine_room.flywheel.backend.glsl.ShaderSources;
 import dev.engine_room.flywheel.backend.compile.GlAsyncCompiler;
 import dev.engine_room.flywheel.backend.compile.GlCompilationBatch;
+import dev.engine_room.flywheel.backend.compile.HeapSupport;
 import dev.engine_room.flywheel.backend.compile.IndirectPrograms;
 import dev.engine_room.flywheel.backend.compile.InstancingPrograms;
 #if MC >= 26.3
@@ -115,6 +116,10 @@ import java.util.regex.Pattern;
  * Render-thread only; guest caches scoped to Iris pipeline ownership.
  */
 public final class GuestPipelines {
+    private static final int[] FAST_BLEND_BUFFERS = {19};
+    private static final PackRole[] ROLES = PackRole.values();
+    private static final PackRole[] PARTICLE_HANDOFF = {PackRole.PARTICLES_FLATTEN, PackRole.PARTICLES_HANDOFF};
+    private static final PackRole[] PARTICLE_NATIVE = {PackRole.PARTICLES_TRANSLUCENT};
     private static final Identifier GUEST_SHADER = ResourceUtil.rl("iris/guest");
 
     private static final Map<PipelineKey, RenderPipeline> PIPELINES = new HashMap<>();
@@ -924,7 +929,9 @@ public final class GuestPipelines {
     }
 
     private static void warmUpTier(IrisRenderingPipeline pipeline, boolean indirect) {
-        List<InstanceType<?>> types = indirect ? Collections.singletonList(null) : ShaderWarmupRegistry.types();
+        List<InstanceType<?>> drawn = HeapSupport.drawn(ShaderWarmupRegistry.types(),
+                indirect && GuestHeap.fits(pipeline));
+        List<InstanceType<?>> types = indirect ? Collections.singletonList(null) : drawn;
         List<Material> materials = ShaderWarmupRegistry.materials();
         List<Material> particles = ShaderWarmupRegistry.particlesTranslucentMaterials();
         boolean shadows = ((IrisRenderingPipelineAccessor) pipeline).flywheel$shadowTargets().get() != null;
@@ -939,7 +946,7 @@ public final class GuestPipelines {
             batch.splash(0);
             for (InstanceType<?> type : types) {
                 for (Material material : materials) {
-                    for (PackRole role : PackRole.values()) {
+                    for (PackRole role : ROLES) {
                         if (role == PackRole.DAMAGED || role == PackRole.GLINT
                                 || role == PackRole.PARTICLES_TRANSLUCENT || role == PackRole.PARTICLES_FLATTEN
                                 || role == PackRole.PARTICLES_HANDOFF) continue;
@@ -947,17 +954,16 @@ public final class GuestPipelines {
                     }
                 }
                 // Only materials whose models take that route.
-                boolean singleRecord = singleRecordParticles(pipeline);
+                var particleRoles = singleRecordParticles(pipeline) ? PARTICLE_HANDOFF : PARTICLE_NATIVE;
                 for (Material material : particles) {
-                    for (PackRole role : singleRecord ? List.of(PackRole.PARTICLES_FLATTEN, PackRole.PARTICLES_HANDOFF)
-                            : List.of(PackRole.PARTICLES_TRANSLUCENT)) {
+                    for (PackRole role : particleRoles) {
                         warmRole(pipeline, batch, pending, requested, indirect, shadows, type, material, role);
                     }
                 }
             }
             // Crumbling takes the draw material's shaders and state, for any instance type on either tier.
             SimpleMaterial.Builder crumbling = SimpleMaterial.builder();
-            for (InstanceType<?> type : ShaderWarmupRegistry.types()) {
+            for (InstanceType<?> type : drawn) {
                 for (Material material : materials) {
                     CommonCrumbling.applyCrumblingProperties(crumbling, material);
                     RenderPipeline draw = crumblingDescriptor(crumbling, type, indirect);
@@ -1014,8 +1020,8 @@ public final class GuestPipelines {
                 .source())) return;
         // Light capture links one program per depth test and depth write class (GuestShaders.capture), and any
         // material of the variant may draw any class; the classes' programs dedupe on LinkKey.
-        for (Material state : GuestShaders.depthStates(material)) {
-            warmRoleState(pipeline, batch, pending, requested, indirect, type, state, role);
+        for (var state : GuestShaders.depthStates(material)) {
+            warmRoleState(pipeline, batch, pending, requested, indirect, type, state.apply(material), role);
         }
     }
 
@@ -1023,7 +1029,8 @@ public final class GuestPipelines {
                                       Map<LinkKey, List<RenderPipeline>> pending, Set<RenderPipeline> requested,
                                       boolean indirect, @Nullable InstanceType<?> type, Material material,
                                       PackRole role) {
-        for (boolean embedded : new boolean[]{false, true}) {
+        for (int embedding = 0; embedding < 2; embedding++) {
+            boolean embedded = embedding != 0;
             RenderPipeline draw = indirect ? indirectDescriptor(role, material, null, embedded)
                     : instancingDescriptor(role, material, type, embedded);
             ProgramKey key = PROGRAM_KEYS.get(draw);
@@ -1058,7 +1065,7 @@ public final class GuestPipelines {
             prepare(indirect ? indirectDepthFillDescriptor(role, material, embedded)
                             : instancingDepthFillDescriptor(role, material, type, embedded), pipeline, batch, pending,
                     requested);
-            for (OitPass pass : OitPass.values()) {
+            for (OitPass pass : OitPass.VALUES) {
                 prepare(indirect ? indirectOitDescriptor(role, pass, material, embedded)
                                 : instancingOitDescriptor(role, pass, material, type, embedded), pipeline, batch, pending,
                         requested);
@@ -1198,7 +1205,7 @@ public final class GuestPipelines {
                                            ProgramSource source, AlphaTest alpha, int[] drawBuffers, int oitPass,
                                            boolean mesh, List<Identifier> overlays) {
         ContractProperties properties = Objects.requireNonNull(oitProperties(pipeline, false));
-        OitPass pass = OitPass.values()[oitPass];
+        OitPass pass = OitPass.VALUES[oitPass];
         int[] oitBuffers = drawBuffers(Objects.requireNonNull(oitSource(pipeline, false)), false);
         GuestShaders.OitSpec spec = new GuestShaders.OitSpec(pass, properties.oit(false), oitBuffers, false);
         String label = "flywheel:iris/" + source.getName() + "/terrain_oit_" + pass.name().toLowerCase(Locale.ROOT)
@@ -1576,9 +1583,9 @@ public final class GuestPipelines {
     }
 
     private static int[] drawBuffers(ProgramSource source, boolean shadow) {
-        return shadow && source.getDirectives()
-                               .hasUnknownDrawBuffers() ? new int[]{0, 1} : source.getDirectives()
-                                                                                  .getDrawBuffers();
+        var directives = source.getDirectives();
+        return shadow && directives.hasUnknownDrawBuffers()
+                ? GuestProgramResolver.DEFAULT_SHADOW_BUFFERS : directives.getDrawBuffers();
     }
 
     /**
@@ -1717,7 +1724,7 @@ public final class GuestPipelines {
         var state = GuestProgramResolver.state(pipeline, key, contract, source);
         AlphaTest alpha = state.alpha();
         boolean shadow = key.role().shadow;
-        int[] drawBuffers = key.sortedBlendPass() == SortedBlendPass.FAST ? new int[]{19} : drawBuffers(source, shadow);
+        int[] drawBuffers = key.sortedBlendPass() == SortedBlendPass.FAST ? FAST_BLEND_BUFFERS : drawBuffers(source, shadow);
         OitPass pass = key.oit();
         GuestShaders.OitSpec oit = pass == null ? null : new GuestShaders.OitSpec(pass,
                 Objects.requireNonNull(oitProperties(pipeline, shadow)).oit(shadow), drawBuffers, shadow);

@@ -23,7 +23,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 
 /**
  * Copies functions from another preprocessed stage of the same pack into a target unit, with every donor function
@@ -38,21 +38,20 @@ final class PackFunctions {
      * function, struct and non-interface global so same-named target definitions cannot shadow them. {@code early}:
      * target code before the appended copies calls them, so prototypes and globals go to the top; otherwise copied
      * types and globals are appended first, then prototypes and definitions.
-     * {@code extension} may pull further donor statements through the importer.
+     * {@code extension} may import further donor statements and return a result to the caller.
      */
-    static void copy(TranslationUnit target, Root root, ASTParser parser, String source, List<String> functions,
-                     Map<String, String> renames, @Nullable String namespace, boolean early,
-                     BiConsumer<TranslationUnit, Importer> extension) {
-        var libraryParser = GuestShaders.versionedTransformer();
-        libraryParser.setTransformation((library, _) -> {
-            renames.forEach(library.getRoot()::rename);
-            var names = namespace == null ? Map.<String, String>of() : DeferredSources.namespace(library, namespace);
-            var importer = new Importer(target, root, parser, library, early);
-            functions.forEach(name -> importer.function(names.getOrDefault(name, name)));
-            extension.accept(library, importer);
-            importer.finish();
-        });
-        libraryParser.transform(source);
+    static <T extends @Nullable Object> T copy(TranslationUnit target, Root root, ASTParser parser, String source,
+                                              List<String> functions, Map<String, String> renames,
+                                              @Nullable String namespace, boolean early,
+                                              BiFunction<TranslationUnit, Importer, T> extension) {
+        var library = GuestShaders.versionedTransformer().parseSeparateTranslationUnit(source);
+        renames.forEach(library.getRoot()::rename);
+        var names = namespace == null ? Map.<String, String>of() : DeferredSources.namespace(library, namespace);
+        var importer = new Importer(target, root, parser, library, early);
+        functions.forEach(name -> importer.function(names.getOrDefault(name, name)));
+        T result = extension.apply(library, importer);
+        importer.finish();
+        return result;
     }
 
     static final class Importer {

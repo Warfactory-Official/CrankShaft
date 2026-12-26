@@ -11,28 +11,9 @@ base {
 
 tenon.symbols.set(listOf("MC=$minecraftVersion", "FABRIC", "!NEOFORGE"))
 
-val commonMainJava: Configuration =
-    configurations.create("commonMainJava") { isCanBeResolved = true; isCanBeConsumed = false }
-val commonApiJava: Configuration =
-    configurations.create("commonApiJava") { isCanBeResolved = true; isCanBeConsumed = false }
-val commonLibJava: Configuration =
-    configurations.create("commonLibJava") { isCanBeResolved = true; isCanBeConsumed = false }
-val commonBackendJava: Configuration =
-    configurations.create("commonBackendJava") { isCanBeResolved = true; isCanBeConsumed = false }
-
-dependencies {
-    commonMainJava(project(path = siblingProjectPath("common"), configuration = "commonMainJava"))
-    commonApiJava(project(path = siblingProjectPath("common"), configuration = "commonApiJava"))
-    commonLibJava(project(path = siblingProjectPath("common"), configuration = "commonLibJava"))
-    commonBackendJava(project(path = siblingProjectPath("common"), configuration = "commonBackendJava"))
-}
-
 sourceSets {
     named("main") {
-        compileClasspath += commonMainJava
-        compileClasspath += commonApiJava
-        compileClasspath += commonLibJava
-        compileClasspath += commonBackendJava
+        compileClasspath += engineClasses("fabric")
     }
 }
 
@@ -55,7 +36,7 @@ dependencies {
     compileOnly("net.fabricmc:fabric-loader:${fabricLoaderVersion}")
 }
 
-// Shared Mixin bytecode follows the same version-specific NeoForge runtime as the common module.
+// Both loaders' variants follow the version's NeoForge Mixin runtime.
 configurations.named("compileClasspath") {
     resolutionStrategy.eachDependency {
         if (requested.group == "net.fabricmc" && requested.name == "sponge-mixin") {
@@ -65,8 +46,8 @@ configurations.named("compileClasspath") {
 }
 
 loom {
-    // Compile-time only: Iris's own AW/AT widens these at runtime, and this module is inert without Iris.
-    accessWidenerPath.set(versionedModuleFile("iris.accesswidener"))
+    // These rules are compile-time only. Iris exposes the same members at runtime.
+    accessWidenerPath.set(versionedModuleFile("iris.classtweaker"))
 
     mixin {
         useLegacyMixinAp = false

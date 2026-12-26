@@ -20,7 +20,11 @@ struct _FlwCullData {
     uint useMin;
 };
 
+#ifdef _FLW_FRAME_UNIFORMS_BINDING
+layout(std140, binding = _FLW_FRAME_UNIFORMS_BINDING) uniform _FlwFrameUniforms {
+#else
 layout(std140) uniform _FlwFrameUniforms {
+#endif
     FrustumPlanes flw_frustumPlanes;
 
     _FlwCullData _flw_cullData;
@@ -64,6 +68,13 @@ layout(std140) uniform _FlwFrameUniforms {
     uint _flw_debugMode;
 
     float _flw_oitNoise;
+
+    uint flw_gameMillis;
+    uint flw_gameMillisPrev;
+
+    #ifdef _FLW_FRAME_UNIFORMS_TAIL
+    _FLW_FRAME_UNIFORMS_TAIL
+    #endif
 };
 
 #define flw_renderOrigin (_flw_renderOrigin.xyz)

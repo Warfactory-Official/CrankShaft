@@ -78,13 +78,39 @@ public final class VkUniformBlock {
         if (offset != null) MemoryUtil.memPutFloat(address + offset, value);
     }
 
-    public void putInts(long address, String member, int... values) {
+    public void putInts(long address, String member, int x, int y, int z) {
+        Integer offset = offsets.get(member);
+        if (offset == null) return;
+        long dst = address + offset;
+        MemoryUtil.memPutInt(dst, x);
+        MemoryUtil.memPutInt(dst + 4, y);
+        MemoryUtil.memPutInt(dst + 8, z);
+    }
+
+    public void putInts(long address, String member, int[] values) {
         Integer offset = offsets.get(member);
         if (offset == null) return;
         for (int i = 0; i < values.length; i++) MemoryUtil.memPutInt(address + offset + i * 4L, values[i]);
     }
 
-    public void putFloats(long address, String member, float... values) {
+    public void putFloats(long address, String member, float x, float y) {
+        Integer offset = offsets.get(member);
+        if (offset == null) return;
+        long dst = address + offset;
+        MemoryUtil.memPutFloat(dst, x);
+        MemoryUtil.memPutFloat(dst + 4, y);
+    }
+
+    public void putFloats(long address, String member, float x, float y, float z) {
+        Integer offset = offsets.get(member);
+        if (offset == null) return;
+        long dst = address + offset;
+        MemoryUtil.memPutFloat(dst, x);
+        MemoryUtil.memPutFloat(dst + 4, y);
+        MemoryUtil.memPutFloat(dst + 8, z);
+    }
+
+    public void putFloats(long address, String member, float[] values) {
         Integer offset = offsets.get(member);
         if (offset == null) return;
         for (int i = 0; i < values.length; i++) MemoryUtil.memPutFloat(address + offset + i * 4L, values[i]);

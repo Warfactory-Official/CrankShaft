@@ -6,6 +6,14 @@ import dev.engine_room.flywheel.api.backend.BackendImplemented;
 public interface InstanceHandle {
     void setChanged();
 
+    /**
+     * Publish a change of render coordinates that leaves the world-space pose unchanged.
+     * Use {@link #setChanged()} for actual motion, including motion on the same frame.
+     */
+    default void setRebased() {
+        setChanged();
+    }
+
     void setDeleted();
 
     boolean isVisible();

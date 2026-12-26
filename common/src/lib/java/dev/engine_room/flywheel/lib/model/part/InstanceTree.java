@@ -6,6 +6,7 @@ import dev.engine_room.flywheel.api.instance.InstancerProvider;
 import dev.engine_room.flywheel.api.model.Model;
 import dev.engine_room.flywheel.lib.instance.InstanceTypes;
 import dev.engine_room.flywheel.lib.instance.TransformedInstance;
+import dev.engine_room.flywheel.lib.instance.UvTransformedInstance;
 import dev.engine_room.flywheel.lib.transform.Affine;
 import dev.engine_room.flywheel.lib.transform.TransformStack;
 import net.minecraft.client.model.geom.ModelPart;
@@ -197,6 +198,45 @@ public final class InstanceTree {
     }
 
     /**
+     * Update an animated entity's pose and appearance together, after setting this frame's visibility.
+     * The visual's frame task owns the whole tree for the duration of the update.
+     */
+    @ApiStatus.Internal
+    public void updateInstances(Matrix4fc initialPose, int light, int overlay, int color) {
+        updateInstances(initialPose, light, overlay, color, false, 0.0F, 0.0F);
+    }
+
+    /**
+     * As above, with a scrolling UV offset for trees created with {@link InstanceTypes#UV_TRANSFORMED}.
+     */
+    @ApiStatus.Internal
+    public void updateInstances(Matrix4fc initialPose, int light, int overlay, int color,
+                                boolean scrolls, float offU, float offV) {
+        if (!visible) {
+            return;
+        }
+
+        // Even a skipped or cube-less part contributes to the pose inherited by its children.
+        poseMatrix.set(initialPose);
+        translateAndRotate(poseMatrix);
+        if (instance != null && !skipDraw) {
+            instance.setTransform(poseMatrix);
+            instance.light(light);
+            instance.overlay(overlay);
+            instance.colorArgb(color);
+            if (scrolls) {
+                ((UvTransformedInstance) instance).uvRegion(offU, offV, 1.0F, 1.0F);
+            }
+            instance.setChanged();
+        }
+
+        for (InstanceTree child : children) {
+            child.updateInstances(poseMatrix, light, overlay, color, scrolls, offU, offV);
+        }
+        changed = false;
+    }
+
+    /**
      * Update the instances in this tree, assuming initialPose doesn't change between invocations.
      *
      * <p>This is the preferred method for block entity visuals.
@@ -214,7 +254,18 @@ public final class InstanceTree {
      * @param force       Whether to force the update even if this node's transformations haven't changed.
      */
     public void propagateAnimation(Matrix4fc initialPose, boolean force) {
+        propagateAnimation(initialPose, force, false);
+    }
+
+    /** Rebuild the same world-space pose relative to a new origin, preserving occlusion and light state. */
+    public void rebase(Matrix4fc initialPose) {
+        propagateAnimation(initialPose, true, true);
+    }
+
+    private void propagateAnimation(Matrix4fc initialPose, boolean force, boolean rebase) {
         if (!visible) {
+            // Port: a reveal marks drawn nodes only, and their poses build on this one.
+            changed |= force;
             return;
         }
 
@@ -224,13 +275,17 @@ public final class InstanceTree {
             force = true;
 
             if (instance != null) {
-                instance.setTransform(poseMatrix)
-                        .setChanged();
+                instance.setTransform(poseMatrix);
+                if (rebase) {
+                    instance.handle().setRebased();
+                } else {
+                    instance.setChanged();
+                }
             }
         }
 
         for (InstanceTree child : children) {
-            child.propagateAnimation(poseMatrix, force);
+            child.propagateAnimation(poseMatrix, force, rebase);
         }
 
         changed = false;
@@ -242,9 +297,12 @@ public final class InstanceTree {
      * @param visible Whether to make this tree visible.
      */
     public void visible(boolean visible) {
-        this.visible = visible;
-
-        updateVisible();
+        if (this.visible != visible) {
+            this.visible = visible;
+            if (!skipDraw) {
+                updateVisible();
+            }
+        }
 
         // I think you'll get weird behavior if you mark a parent invisible and then mark its child visible.
         // Not sure if there's a good way to solve that, though.
@@ -259,14 +317,21 @@ public final class InstanceTree {
      * @param skipDraw Whether this node should skip rendering.
      */
     public void skipDraw(boolean skipDraw) {
-        this.skipDraw = skipDraw;
-
-        updateVisible();
+        if (this.skipDraw != skipDraw) {
+            this.skipDraw = skipDraw;
+            if (visible) {
+                updateVisible();
+            }
+        }
     }
 
     private void updateVisible() {
         if (instance != null) {
-            instance.setVisible(visible && !skipDraw);
+            boolean show = visible && !skipDraw;
+            instance.setVisible(show);
+            if (show) {
+                setChanged();
+            }
         }
     }
 

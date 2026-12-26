@@ -70,12 +70,8 @@ public record NativeLayerSource(String label, String vertex, String fragment, Sh
             offsets[i] = read.get(i).offset();
         }
         Map<String, Integer> bindings = new LinkedHashMap<>();
-        for (String stage : new String[]{vertex, fragment}) {
-            for (Matcher resource = RESOURCE.matcher(stage); resource.find(); ) {
-                String name = resource.group(1) != null ? resource.group(1) : resource.group(2);
-                if (!bindings.containsKey(name)) bindings.put(name, bindings.size());
-            }
-        }
+        addBindings(bindings, vertex);
+        addBindings(bindings, fragment);
         var depth = Objects.requireNonNull(pipeline.getDepthStencilState(), label + " has no depth test");
         return new NativeLayerSource(label, vertex, fragment, pipeline.getShaderDefines(),
                 new VkGraphicsPipeline.VertexLayout(format.getVertexSize(), locations, formats, offsets), bindings,
@@ -86,6 +82,13 @@ public record NativeLayerSource(String label, String vertex, String fragment, Sh
                 #else
                 blend(pipeline.getColorTargetState()));
                 #endif
+    }
+
+    private static void addBindings(Map<String, Integer> bindings, String stage) {
+        for (Matcher resource = RESOURCE.matcher(stage); resource.find(); ) {
+            String name = resource.group(1) != null ? resource.group(1) : resource.group(2);
+            bindings.putIfAbsent(name, bindings.size());
+        }
     }
 
     private static VkGraphicsPipeline.Blend blend(ColorTargetState state) {

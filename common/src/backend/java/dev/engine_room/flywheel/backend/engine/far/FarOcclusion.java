@@ -29,7 +29,7 @@ interface FarOcclusion {
      * Borrows the device state a capture outside any far device scope touches; close restores it.
      */
     static FarGpu.Scope borrowState() {
-        return VkContext.isVulkanHost() ? NO_STATE : FarGlOcclusion.borrowState()::close;
+        return VkContext.isVulkanHost() ? NO_STATE : FarGlOcclusion.borrowState();
     }
 
     /**

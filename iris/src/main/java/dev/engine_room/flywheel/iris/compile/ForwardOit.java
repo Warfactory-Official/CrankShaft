@@ -31,6 +31,8 @@ public final class ForwardOit {
     public final ContractProperties properties;
     public final InternalTextureFormat format;
     private final int[] waterBuffers;
+    private final int[] drawBuffers;
+    private final int[] resolveBuffers;
     private final BlendModeOverride waterBlend;
     private final List<BufferBlendInformation> waterBufferBlends;
     private final Map<String, ProgramSource> sources = new HashMap<>();
@@ -39,6 +41,8 @@ public final class ForwardOit {
 
     public ForwardOit(DeferredOitProfile profile, ProgramSet programs) {
         this.profile = profile;
+        drawBuffers = new int[]{target(), 14};
+        resolveBuffers = new int[]{target()};
         var water = programs.get(ProgramId.Water).orElseThrow().getDirectives();
         waterBuffers = water.getDrawBuffers();
         waterBlend = water.getBlendModeOverride().orElseGet(() -> new BlendModeOverride(
@@ -98,11 +102,11 @@ public final class ForwardOit {
     }
 
     public int[] drawBuffers() {
-        return new int[]{target(), 14};
+        return drawBuffers;
     }
 
     public int[] resolveBuffers() {
-        return new int[]{target()};
+        return resolveBuffers;
     }
 
     public int[] waterBuffers() {

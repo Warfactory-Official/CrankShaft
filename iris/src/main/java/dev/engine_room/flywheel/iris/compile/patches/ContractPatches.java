@@ -16,6 +16,8 @@ import java.util.regex.Pattern;
  * In-memory contract adapters. Context-checked patches commit atomically; shared composition is the fallback.
  */
 public final class ContractPatches {
+    private static final String[] PROGRAM_STAGES = {".vsh", ".fsh", ".gsh", ".tcs", ".tes"};
+    static final String[] WRAPPER_STAGES = {".vsh", ".fsh"};
     public static final String NATIVE_TRANSLUCENT = "_flw_nativeTranslucent";
     public static final String NATIVE_SHADOW_TRANSLUCENT = "_flw_nativeShadowTranslucent";
     public static final String NATIVE_ADDITIVE = "_flw_nativeAdditive";
@@ -85,9 +87,10 @@ public final class ContractPatches {
                 if (recipe.deferred() != null) {
                     String nativeProperties = staged(root, AbsolutePackPath.fromAbsolutePath("/shaders.properties"),
                             overrides);
-                    boolean legacyImages = recipe.deferred().profile().equals("ITERATION")
-                            && IterationImageAbi.matches(nativeProperties);
+                    boolean iteration = recipe.deferred().profile().equals("ITERATION");
+                    boolean legacyImages = iteration && IterationImageAbi.matches(nativeProperties);
                     if ((deferredRequested || legacyImages) && recipe.deferred().sources().accepts(root, present)) {
+                        if (iteration) IterationImageAbi.stageBloom(root, overrides);
                         shadersProperties = nativeProperties;
                         iterationImageAbi = legacyImages;
                         if (deferredRequested) {
@@ -182,6 +185,11 @@ public final class ContractPatches {
                 return false;
             }
         }
+        if (!recipe.nativeDepth().applyEdit(root, staged)) {
+            FlwBackend.LOGGER.info("Shaderpack {} keeps forward depth: {} does not match", recipe.name(),
+                    recipe.nativeDepth().edit());
+            return false;
+        }
         String unported = NativeDepthAudit.unported(root, present, staged, recipe.nativeDepth().depthLines());
         if (unported != null) {
             FlwBackend.LOGGER.info("Shaderpack {} keeps forward depth: unported depth use at {}", recipe.name(),
@@ -206,7 +214,7 @@ public final class ContractPatches {
      */
     private static void nativeWrapper(Path root, String dir, String nativeProgram, Target target, String marker,
                                       Map<Path, String> overrides, List<AbsolutePackPath> added) {
-        for (String stage : List.of(".vsh", ".fsh", ".gsh", ".tcs", ".tes")) {
+        for (String stage : PROGRAM_STAGES) {
             String source = staged(root, AbsolutePackPath.fromAbsolutePath(dir + nativeProgram + stage), overrides);
             if (source == null) continue;
             AbsolutePackPath virtual = AbsolutePackPath.fromAbsolutePath(dir + target.virtualProgram + stage);
@@ -368,7 +376,7 @@ public final class ContractPatches {
                 || staged(root, AbsolutePackPath.fromAbsolutePath(dir + nativeProgram + ".fsh"), overrides) == null)) {
             nativeProgram = "shadow";
         }
-        for (String stage : List.of(".vsh", ".fsh")) {
+        for (String stage : WRAPPER_STAGES) {
             String contract = staged(root, AbsolutePackPath.fromAbsolutePath(dir + base(target) + stage), overrides);
             String source = staged(root, AbsolutePackPath.fromAbsolutePath(dir + nativeProgram + stage), overrides);
             String result = contract == null || source == null ? null : build.apply(contract, source);

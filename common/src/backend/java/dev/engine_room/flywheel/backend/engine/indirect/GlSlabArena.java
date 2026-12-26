@@ -68,19 +68,13 @@ final class GlSlabArena implements SlabPageCopier {
     }
 
     @Override
-    public void copyPage(Slab source, long srcByteOffset, long dstByteOffset, long byteSize) {
-        enqueue(source, srcByteOffset, dstByteOffset, byteSize, dstVbo);
+    public void copyPage(long sourceAddress, long dstByteOffset, long byteSize) {
+        enqueue(sourceAddress, dstByteOffset, byteSize, dstVbo);
         if (history != null) history.record(dstByteOffset, byteSize);
     }
 
-    void enqueue(Slab source, long srcByteOffset, long dstByteOffset, long byteSize, int dstVbo) {
-        ArenaSlab slab = (ArenaSlab) source;
-        long pageBytes = slab.pageBytes;
-        int page = (int) (srcByteOffset / pageBytes);
-        long slot = slab.slots[page];
-        Chunk chunk = chunks.get(chunkIndex(slot));
-        long src = offset(slot) + srcByteOffset - page * pageBytes;
-        stagingBuffer.enqueueBatchedCopy(chunk.ptr + src, byteSize, dstVbo, dstByteOffset);
+    void enqueue(long sourceAddress, long dstByteOffset, long byteSize, int dstVbo) {
+        stagingBuffer.enqueueBatchedCopy(sourceAddress, byteSize, dstVbo, dstByteOffset);
     }
 
     void delete() {

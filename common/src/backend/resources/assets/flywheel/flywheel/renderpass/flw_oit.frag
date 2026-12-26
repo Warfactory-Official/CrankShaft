@@ -44,6 +44,11 @@ uniform sampler2D Sampler2; // lightmap
 #endif
 
 void main() {
+    #ifdef _FLW_SORTED_PRODUCER
+    if (_flw_sortedCovered()) {
+        discard;
+    }
+    #endif
     float linearDepth = -flw_oitViewZ;
 
     #if defined(_FLW_DEPTH_RANGE) && !defined(_FLW_DEPTH_RANGE_DISCARD)
@@ -124,6 +129,10 @@ void main() {
 
     #ifdef _FLW_DEPTH_RANGE
     _flw_writeDepthRange(linearDepth, gl_FragCoord.z);
+    #elif defined(_FLW_SORTED_PRODUCER)
+    _flw_sortedEmit(color, gl_FragCoord.z, linearDepth);
+    #elif defined(_FLW_SORTED_EMISSION)
+    _flw_mlabEmit(color.rgb * color.a * _flw_sortedAdditiveTransmittance(linearDepth), gl_FragCoord.z);
     #elif defined(_FLW_MLAB_EMISSION)
     _flw_mlabEmit(color.rgb * color.a, gl_FragCoord.z);
     #elif defined(_FLW_OIT_EMISSION)

@@ -20,13 +20,16 @@ abstract class MinecraftMixin extends ReentrantBlockableEventLoop<Runnable> {
     }
 
     @Inject(method = "onResourceLoadFinished", at = @At("HEAD"))
-    private void flywheel$warmVisualShaders(CallbackInfo _) {
+    private void flywheel$warmVisuals(CallbackInfo _) {
         try {
-            ShaderWarmupSplash.run(() -> BackendManagerImpl.warmWithRecovery(ShaderWarmup::warm));
+            ShaderWarmupSplash.run(() -> {
+                BackendManagerImpl.warmModels();
+                BackendManagerImpl.warmWithRecovery(ShaderWarmup::warm);
+            });
         } catch (ShaderWarmupSplash.CancellationException cancelled) {
             FlwBackend.LOGGER.info(cancelled.getMessage());
         } catch (Throwable e) {
-            delayCrash(CrashReport.forThrowable(e, "Warming CrankShaft shaders"));
+            delayCrash(CrashReport.forThrowable(e, "Warming CrankShaft models and shaders"));
         } finally {
             ShaderWarmup.reloaded();
         }

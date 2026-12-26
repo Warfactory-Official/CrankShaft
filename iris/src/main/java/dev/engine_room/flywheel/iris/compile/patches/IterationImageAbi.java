@@ -8,10 +8,13 @@ import io.github.douira.glsl_transformer.ast.node.external_declaration.Declarati
 import io.github.douira.glsl_transformer.ast.node.external_declaration.FunctionDefinition;
 import io.github.douira.glsl_transformer.ast.print.ASTPrinter;
 import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
+import net.irisshaders.iris.shaderpack.include.AbsolutePackPath;
 import net.irisshaders.iris.shaderpack.parsing.ConstDirectiveParser;
 
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -21,6 +24,8 @@ import java.util.regex.Pattern;
  * Makes the legacy pack's integer image views explicit without changing its voxel or depth encodings.
  */
 public final class IterationImageAbi {
+    private static final Pattern BLOOM_FORMAT = Pattern.compile(
+            "(\\blayout\\s*\\(\\s*)rgba16(?=\\s*\\)[^;]*\\bimage2D\\s+FBIMG_ALT_OUTPUT\\b)");
     private static final Map<String, Pattern> PROPERTIES = Map.of(
             "voxelColor3D", property("voxelColor3D", "RGBA\\h+RGBA8\\h+UNSIGNED_BYTE"),
             "waterDepth2D", property("waterDepth2D", "RED\\h+R32F\\h+FLOAT"),
@@ -34,6 +39,15 @@ public final class IterationImageAbi {
     private static final String VOXEL_FETCH = "_flw_iterationVoxelFetch";
 
     private IterationImageAbi() {
+    }
+
+    // Bloom writes colortex8. Its image layout must agree with the RGBA16F target even for write-only stores.
+    static void stageBloom(Path root, Map<Path, String> overrides) {
+        for (String file : List.of("/Lib/IndividualFunctions/BloomCS_SIG.glsl", "/Lib/Programs/Composite/Bloom_CS.glsl")) {
+            var path = AbsolutePackPath.fromAbsolutePath(file);
+            String source = ContractPatches.staged(root, path, overrides);
+            overrides.put(path.resolved(root), BLOOM_FORMAT.matcher(source).replaceAll("$1rgba16f"));
+        }
     }
 
     private static Pattern property(String name, String format) {

@@ -51,6 +51,7 @@ import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Far visuals on the GPU. Rows (an instance preceded by its part slot) live in 32-row pages per instancer key in one
@@ -257,7 +258,7 @@ public final class FarStore {
         far.ensure(FAR_BYTES);
         impostorCommand.ensure(32);
         noLight.ensure(16);
-        noLight.write(0, new int[4], 4);
+        noLight.writeInts(0, 0, 0, 0, 0);
     }
 
     /**
@@ -505,8 +506,13 @@ public final class FarStore {
     /**
      * This frame's projection, dynamic transform, fog and lighting blocks, in that order.
      */
-    GpuBufferSlice[] frameBlocks() {
-        return new GpuBufferSlice[]{projectionSlice, transformSlice, fogSlice, lightingSlice};
+    GpuBufferSlice frameBlock(int index) {
+        return switch (index) {
+            case 0 -> projectionSlice;
+            case 1 -> transformSlice;
+            case 2 -> fogSlice;
+            default -> lightingSlice;
+        };
     }
 
     /**
@@ -522,10 +528,13 @@ public final class FarStore {
     }
 
     /**
-     * Visits authored translucent materials before GPU preparation, for async producer preflight.
+     * Requests all authored translucent materials on the render thread, even while some are still compiling.
+     * Returns whether the whole group was ready.
      */
-    public void forEachTranslucentMaterial(Consumer<Material> consumer) {
-        translucentMaterials.keySet().forEach(consumer);
+    public boolean prepareTranslucentMaterials(Predicate<Material> prepare) {
+        boolean ready = true;
+        for (var material : translucentMaterials.keySet()) ready &= prepare.test(material);
+        return ready;
     }
 
     /**
@@ -1116,8 +1125,8 @@ public final class FarStore {
     // A part's read-back rest-pose bounds: up to BRICK_BLOCKS its box is its one brick, at texels per block from its
     // mesh switch within the face limit; past it, a grid waits for the brick pass. Empty bounds bake nothing.
     private void box(Part part, ByteBuffer bounds, int offset) {
-        float[] lo = new float[3];
-        float[] hi = new float[3];
+        float[] lo = part.boundsLo;
+        float[] hi = part.boundsHi;
         float size = 0;
         for (int a = 0; a < 3; a++) {
             lo[a] = unsortable(bounds.getInt(offset + a * 4));
@@ -1127,8 +1136,6 @@ public final class FarStore {
             }
             size = Math.max(size, hi[a] - lo[a]);
         }
-        System.arraycopy(lo, 0, part.boundsLo, 0, 3);
-        System.arraycopy(hi, 0, part.boundsHi, 0, 3);
         part.hasBounds = true;
         extendReach(part, lo, hi);
         if (part.meshOnly) return;
@@ -1304,7 +1311,7 @@ public final class FarStore {
         }
         part.others = Arrays.copyOfRange(bricks, 1, bricks.length);
         part.unbaked = bricks.length;
-        bakeQueue.addAll(Arrays.asList(bricks));
+        for (var brick : bricks) bakeQueue.addLast(brick);
         coarsen(part.entry, density);
     }
 
@@ -1323,11 +1330,12 @@ public final class FarStore {
     private static long texels(List<float[]> los, List<float[]> his, float density) {
         long texels = 0;
         for (int k = 0; k < los.size(); k++) {
-            int[] e = new int[3];
-            for (int a = 0; a < 3; a++) {
-                e[a] = extent(his.get(k)[a] - los.get(k)[a], density);
-            }
-            texels += 2L * (e[0] * e[1] + e[1] * e[2] + e[2] * e[0]);
+            float[] lo = los.get(k);
+            float[] hi = his.get(k);
+            int x = extent(hi[0] - lo[0], density);
+            int y = extent(hi[1] - lo[1], density);
+            int z = extent(hi[2] - lo[2], density);
+            texels += 2L * (x * y + y * z + z * x);
         }
         return texels;
     }
@@ -1431,7 +1439,7 @@ public final class FarStore {
                 MemoryUtil.memPutInt(at + 28, 0);
                 writeInt(parts, (long) brick.slot * PART_BYTES + 60,
                         PART_LIVE | brick.ownedMax << PART_OWNED_MAX_SHIFT);
-                writeInts(parts, (long) brick.slot * PART_BYTES + 64, Float.floatToRawIntBits(brick.boxMin[0]),
+                parts.writeInts((long) brick.slot * PART_BYTES + 64, Float.floatToRawIntBits(brick.boxMin[0]),
                         Float.floatToRawIntBits(brick.boxMin[1]), Float.floatToRawIntBits(brick.boxMin[2]));
             }
             jobs.write(0, jobPtr, jobBytes);
@@ -1558,8 +1566,8 @@ public final class FarStore {
         bake.indices.ensure(Math.max(items.length * 4L, 4));
         if (items.length != 0) bake.indices.write(0, items, items.length);
         bake.jobs.ensure(JOB_BYTES);
-        bake.jobs.write(0, new int[]{brick.layerScratch[0], brick.layerScratch[1], brick.layerScratch[2], brick.slot,
-                job.tile.slot, 0, 0, 0}, 8);
+        bake.jobs.writeInts(0, brick.layerScratch[0], brick.layerScratch[1], brick.layerScratch[2], brick.slot,
+                job.tile.slot, 0, 0, 0);
         writeDraws(bake.commands, counts, bases);
         int[] metadata = new int[Math.max(drawList.size(), 1) * 4];
         for (int i = 0; i < drawList.size(); i++) {
@@ -1675,17 +1683,20 @@ public final class FarStore {
         next.key = new Appearance(next.part.batchIndices, next.extent, next.part.density, 0, SINGLE_GRID);
         parts.ensure((long) partSlots * PART_BYTES);
         parts.copy((long) brick.slot * PART_BYTES, parts, (long) next.slot * PART_BYTES, PART_BYTES);
-        for (var child : List.of(brick, next)) {
-            writeInts(parts, (long) child.slot * PART_BYTES + 64,
-                    Float.floatToRawIntBits(child.boxMin[0]), Float.floatToRawIntBits(child.boxMin[1]),
-                    Float.floatToRawIntBits(child.boxMin[2]), -1);
-            writeInt(parts, (long) child.slot * PART_BYTES + 60,
-                    PART_LIVE | child.ownedMax << PART_OWNED_MAX_SHIFT);
-            bakeQueue.addLast(child);
-        }
+        enqueueSplit(brick);
+        enqueueSplit(next);
         brick.part.others = Arrays.copyOf(brick.part.others, brick.part.others.length + 1);
         brick.part.others[brick.part.others.length - 1] = next;
         brick.part.unbaked++;
+    }
+
+    private void enqueueSplit(Brick child) {
+        parts.writeInts((long) child.slot * PART_BYTES + 64,
+                Float.floatToRawIntBits(child.boxMin[0]), Float.floatToRawIntBits(child.boxMin[1]),
+                Float.floatToRawIntBits(child.boxMin[2]), -1);
+        writeInt(parts, (long) child.slot * PART_BYTES + 60,
+                PART_LIVE | child.ownedMax << PART_OWNED_MAX_SHIFT);
+        bakeQueue.addLast(child);
     }
 
     private void bindScratch() {
@@ -1856,9 +1867,15 @@ public final class FarStore {
         appearances.computeIfAbsent(brick.key, _ -> new ArrayList<>()).add(tile);
         int one = Float.floatToRawIntBits(1);
         tiles.ensure((long) tileSlots * TILE_BYTES);
-        writeInts(tiles, (long) tile.slot * TILE_BYTES, rects[0].packed(), rects[1].packed(), rects[2].packed(),
-                Float.floatToRawIntBits(brick.part.density), brick.extent[0], brick.extent[1], brick.extent[2], 0,
-                one, one, one, one, one, one, 0, 0);
+        try (var stack = MemoryStack.stackPush()) {
+            var words = stack.mallocInt(TILE_BYTES / Integer.BYTES);
+            words.put(rects[0].packed()).put(rects[1].packed()).put(rects[2].packed());
+            words.put(Float.floatToRawIntBits(brick.part.density));
+            words.put(brick.extent).put(0);
+            for (int face = 0; face < 6; face++) words.put(one);
+            words.put(0).put(0);
+            tiles.write((long) tile.slot * TILE_BYTES, MemoryUtil.memAddress0(words), TILE_BYTES);
+        }
         return tile;
     }
 
@@ -2149,10 +2166,6 @@ public final class FarStore {
 
     private static void writeInt(FarGpu.Buffer buffer, long offset, int value) {
         buffer.writeInts(offset, value);
-    }
-
-    private static void writeInts(FarGpu.Buffer buffer, long offset, int... values) {
-        buffer.writeInts(offset, values);
     }
 
     private static boolean textureDiffers(Material a, Material b) {

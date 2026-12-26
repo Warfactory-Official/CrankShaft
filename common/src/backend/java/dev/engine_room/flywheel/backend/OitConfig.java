@@ -12,7 +12,9 @@ import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.util.StringRepresentable;
 import org.jspecify.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.function.BooleanSupplier;
 
@@ -23,6 +25,7 @@ public final class OitConfig {
     public static final int MAX_LAYERS = 32;
     private static final int[] PRESET = {0, 0, 4, 8, 16};
     private static final int[] layers = new int[Path.values().length];
+    private static final List<Runnable> STORAGE = new ArrayList<>();
     private static volatile Path path = Path.AUTO;
     private static ShaderpackMode shaderpackMode = ShaderpackMode.DEFERRED;
     private static BooleanSupplier shaderpackAvailable = () -> false;
@@ -53,7 +56,7 @@ public final class OitConfig {
     }
 
     private static void applyState(Path p, int kbuffer, int mlab, int abuffer) {
-        path = p;
+        select(p);
         layers[Path.KBUFFER.ordinal()] = clampLayers(kbuffer);
         layers[Path.MLAB.ordinal()] = clampLayers(mlab);
         layers[Path.ABUFFER.ordinal()] = clampLayers(abuffer);
@@ -111,9 +114,28 @@ public final class OitConfig {
 
     public static void setPath(Path p) {
         ShaderWarmup.configure(() -> {
-            path = p;
+            select(p);
             saver.run();
         });
+    }
+
+    private static void select(Path p) {
+        // The state may load before the device that resolving asks; nothing holds storage then.
+        boolean replaced = !STORAGE.isEmpty() && resolvePath(p) != resolvePath();
+        path = p;
+        if (replaced) STORAGE.forEach(Runnable::run);
+    }
+
+    /**
+     * {@code release} frees an owner's targets and buffers of every path; it runs when another path replaces the
+     * current one, and the owner's next frame allocates those it draws with. Render thread, outside any frame.
+     */
+    public static void registerStorage(Runnable release) {
+        STORAGE.add(release);
+    }
+
+    public static void unregisterStorage(Runnable release) {
+        STORAGE.remove(release);
     }
 
     private static boolean hostSupportsInterlock() {
@@ -220,7 +242,7 @@ public final class OitConfig {
         if (resolved != path)
             result.append(Component.translatable("command.flywheel.oit.resolved", resolved.getSerializedName()));
         var budgets = Component.empty();
-        for (OitInsertMode mode : OitInsertMode.values()) {
+        for (OitInsertMode mode : OitInsertMode.VALUES) {
             if (!budgets.getSiblings().isEmpty()) budgets.append(", ");
             budgets.append(Component.translatable("command.flywheel.oit.layer_budget",
                     mode.name().toLowerCase(Locale.ROOT), layersFor(mode)));
@@ -242,7 +264,7 @@ public final class OitConfig {
             sb.append(" (-> ").append(resolved.getSerializedName()).append(')');
         }
         sb.append(" | layers:");
-        for (OitInsertMode m : OitInsertMode.values()) {
+        for (OitInsertMode m : OitInsertMode.VALUES) {
             int raw = layers[pathOf(m).ordinal()];
             sb.append(' ').append(m.name().toLowerCase(Locale.ROOT)).append('=').append(layersFor(m));
             if (raw == 0) {

@@ -10,6 +10,7 @@ import dev.engine_room.flywheel.backend.NoiseTextures;
 import dev.engine_room.flywheel.backend.engine.FabulousCaptures;
 import dev.engine_room.flywheel.backend.engine.FabulousLayerTargets;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDispatchers;
+import dev.engine_room.flywheel.compat.main.LoaderLevelEffects;
 import dev.engine_room.flywheel.impl.compat.SodiumCompat;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
@@ -20,7 +21,8 @@ import net.minecraft.util.ARGB;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Improved Transparency reroute: clouds + weather are captured at the OIT seam and suppressed once composited.
+ * Captures clouds and weather before OIT writes translucent depth. Improved Transparency also redirects the
+ * item and particle targets and defers the composite until those layers are ready.
  */
 public final class FabulousReroute {
     private static final FabulousCaptures CAPTURES = new FabulousCaptures();
@@ -62,22 +64,30 @@ public final class FabulousReroute {
         return active;
     }
 
+    /**
+     * At the level's translucent pass, ordinary rendering needs the sky layers only when translucent visuals
+     * share the terrain composite. Drawing clouds and weather later would depth-test them against those visuals.
+     */
     @Nullable
-    public static FabulousCaptures capture(RenderContext context) {
+    public static FabulousCaptures capture(RenderContext context, boolean captureSky) {
         suppressClouds = false;
         suppressWeather = false;
         CAPTURES.clear();
-        if (!active()) {
+        if (!active() && !captureSky) {
             return null;
         }
 
         Minecraft mc = Minecraft.getInstance();
         GameRenderState gameState = mc.gameRenderer.gameRenderState();
+        if (!active() && gameState.useShaderTransparency()) {
+            return null;
+        }
+        CAPTURES.classic = !active();
         LevelRenderState levelState = gameState.levelRenderState;
         OptionsRenderState optionsState = gameState.optionsRenderState;
 
         CloudStatus cloudStatus = optionsState.cloudStatus;
-        if (FlwImplXplat.INSTANCE.vanillaOwnsClouds() && cloudStatus != CloudStatus.OFF
+        if (LoaderLevelEffects.vanillaOwnsClouds() && cloudStatus != CloudStatus.OFF
                 && ARGB.alpha(levelState.cloudColor) > 0) {
             capturing = true;
             try {
@@ -90,7 +100,7 @@ public final class FabulousReroute {
             }
         }
 
-        if (FlwImplXplat.INSTANCE.vanillaOwnsWeather()) {
+        if (LoaderLevelEffects.vanillaOwnsWeather()) {
             capturing = true;
             try {
                 mc.levelRenderer.weatherEffectRenderer()
@@ -100,10 +110,12 @@ public final class FabulousReroute {
             }
         }
 
-        CAPTURES.itemLayerColor = FabulousLayerTargets.itemColorView();
-        CAPTURES.itemLayerDepth = FabulousLayerTargets.itemDepthView();
-        CAPTURES.particleLayerColor = FabulousLayerTargets.particleColorView();
-        CAPTURES.particleLayerDepth = FabulousLayerTargets.particleDepthView();
+        if (active()) {
+            CAPTURES.itemLayerColor = FabulousLayerTargets.itemColorView();
+            CAPTURES.itemLayerDepth = FabulousLayerTargets.itemDepthView();
+            CAPTURES.particleLayerColor = FabulousLayerTargets.particleColorView();
+            CAPTURES.particleLayerDepth = FabulousLayerTargets.particleDepthView();
+        }
 
         if (!CAPTURES.hasAny()) {
             return null;

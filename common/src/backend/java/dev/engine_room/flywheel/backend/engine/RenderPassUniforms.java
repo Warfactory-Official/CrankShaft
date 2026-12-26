@@ -1,5 +1,7 @@
 package dev.engine_room.flywheel.backend.engine;
 
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
 import dev.engine_room.flywheel.compat.backend.UniformData;
@@ -8,6 +10,7 @@ import dev.engine_room.flywheel.compat.backend.UniformStorageOps;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.Vec3i;
+import net.minecraft.util.Mth;
 import net.minecraft.util.Util;
 import org.joml.Matrix3fc;
 import org.joml.Matrix4f;
@@ -22,8 +25,8 @@ import java.util.Map;
 /**
  * Per-frame UBO rings for RenderPass producers: per-draw-group packed material ({@code _FlwInstanceDraw}), render
  * origin ({@code _FlwRenderOrigin}), embedded-environment per-draw UBOs ({@code _FlwEmbed} / {@code _FlwEmbedDraw}).
- * Slices written before the pass, bound per draw via {@code pass.setUniform}, valid until the next
- * {@link #beginFrame}. One instance per draw manager.
+ * Frame data is valid until the next {@link #beginFrame}. Indirect draw offsets are immutable and
+ * shared across frames. One instance per draw manager.
  */
 public final class RenderPassUniforms {
     // The uniform storage rounds the block to the device's min uniform-offset alignment,
@@ -37,7 +40,10 @@ public final class RenderPassUniforms {
     private final UniformStorage<EmbedUniform> embed = UniformStorageOps.create("flywheel:embed", 128, 16);
     private final UniformStorage<EmbedUniform> embedHistory = UniformStorageOps.create("flywheel:embed_history",
             192, 16);
-    private final UniformStorage<EmbedDrawUniform> embedDraw = UniformStorageOps.create("flywheel:embed_draw", 4, 16);
+    private static final int DRAW_OFFSETS_PER_PAGE = 64;
+    private final Int2ObjectOpenHashMap<GpuBuffer> drawOffsetPages = new Int2ObjectOpenHashMap<>();
+    private final int drawOffsetStride = Mth.roundToward(Integer.BYTES,
+            RenderSystem.getDevice().getDeviceInfo().limits().minUniformOffsetAlignment());
     private final UniformStorage<LineFrameUniform> lineFrame = UniformStorageOps.create(
             "flywheel:line_frame", FrameUniforms.size(), 2);
 
@@ -47,8 +53,13 @@ public final class RenderPassUniforms {
     private final Int2ObjectOpenHashMap<GpuBufferSlice> embedDrawSlices = new Int2ObjectOpenHashMap<>();
     // Inner maps outlive the frame: few distinct guest tags.
     private final Map<DrawTags, Int2ObjectOpenHashMap<GpuBufferSlice>> taggedMaterialSlices = new HashMap<>();
+    private @Nullable Matrix4f transformSnapshot;
+    private @Nullable GpuBufferSlice transformSlice;
     private GpuBufferSlice renderOriginSlice;
+    private @Nullable RenderOriginUniform staticOrigin;
     private GpuBufferSlice lineFrameSlice;
+    private boolean usedEmbed;
+    private boolean usedEmbedHistory;
     // Frame-constant glint/time inputs the material and instance vertex shaders read; written into every
     // _FlwInstanceDraw slice (the RenderPass port has no flywheel frame/options UBO -- see header.vsh).
     private float frameGlintSpeedOption;
@@ -62,21 +73,26 @@ public final class RenderPassUniforms {
      * pass.
      */
     public void beginFrame(Vec3i origin, boolean constantAmbientLight) {
-        material.endFrame();
-        renderOrigin.endFrame();
-        embed.endFrame();
-        embedHistory.endFrame();
-        embedDraw.endFrame();
-        lineFrame.endFrame();
-        lineFrameSlice = null;
-        materialSlices.clear();
-        embedDrawSlices.clear();
-        taggedMaterialSlices.values()
-                            .forEach(Int2ObjectOpenHashMap::clear);
-        DynamicLights.collect(Minecraft.getInstance().gameRenderer.mainCamera().position());
-        renderOriginSlice = renderOrigin.writeUniform(
-                new RenderOriginUniform(origin, Minecraft.getInstance().options.ambientOcclusion().get() ? 1 : 0,
-                        constantAmbientLight ? 1 : 0));
+        transformSlice = null;
+        // Rotating a mapped ring records a fence. Only retire slots we actually wrote.
+        if (!materialSlices.isEmpty() || !taggedMaterialSlices.isEmpty()) {
+            material.endFrame();
+            materialSlices.clear();
+            taggedMaterialSlices.values().forEach(Int2ObjectOpenHashMap::clear);
+        }
+        if (usedEmbed) {
+            embed.endFrame();
+            usedEmbed = false;
+        }
+        if (usedEmbedHistory) {
+            embedHistory.endFrame();
+            usedEmbedHistory = false;
+        }
+        if (lineFrameSlice != null) {
+            lineFrame.endFrame();
+            lineFrameSlice = null;
+        }
+        updateOrigin(origin, constantAmbientLight);
         // Glint animation inputs, constant across the frame (upstream FrameUniforms.writeTime +
         // OptionsUniforms parity: Util.getMillis()/1000 + the glintSpeed accessibility option).
         frameGlintSpeedOption = Minecraft.getInstance().options.glintSpeed().get().floatValue();
@@ -85,6 +101,39 @@ public final class RenderPassUniforms {
                 FrameUniforms.renderTicks(), FrameUniforms.renderSeconds(), FrameUniforms.gameMillis());
         previousFrameTime = frameTime == null ? time : frameTime;
         frameTime = time;
+    }
+
+    public GpuBufferSlice dynamicTransforms(Matrix4fc modelView) {
+        // Vanilla retains the matrix for its last-write comparison. Keep the snapshot immutable
+        // even when switching from a shadow pass to the main view in the same frame.
+        if (transformSnapshot == null || !transformSnapshot.equals(modelView)) {
+            transformSnapshot = new Matrix4f(modelView);
+            transformSlice = null;
+        }
+        if (transformSlice == null) {
+            transformSlice = RenderSystem.getDynamicUniforms().writeTransform(transformSnapshot);
+        }
+        return transformSlice;
+    }
+
+    private void updateOrigin(Vec3i origin, boolean constantAmbientLight) {
+        var mc = Minecraft.getInstance();
+        DynamicLights.collect(mc.gameRenderer.mainCamera().position());
+        int ao = mc.options.ambientOcclusion().get() ? 1 : 0;
+        int ambient = constantAmbientLight ? 1 : 0;
+        boolean fixed = DynamicLights.isEmpty();
+        if (fixed && staticOrigin != null && staticOrigin.ambientOcclusion == ao
+                && staticOrigin.constantAmbientLight == ambient && staticOrigin.origin.equals(origin)) {
+            return;
+        }
+        // Repeated draws can read the same slot until the last use is fenced, before the next write.
+        renderOrigin.endFrame();
+        if (fixed) {
+            origin = new Vec3i(origin.getX(), origin.getY(), origin.getZ());
+        }
+        var uniform = new RenderOriginUniform(origin, ao, ambient);
+        staticOrigin = fixed ? uniform : null;
+        renderOriginSlice = renderOrigin.writeUniform(uniform);
     }
 
     public GpuBufferSlice renderOriginSlice() {
@@ -124,6 +173,7 @@ public final class RenderPassUniforms {
      * Instancing embed: the composed pose/normal for one embedded draw ({@code _FlwEmbed}).
      */
     public GpuBufferSlice embed(Matrix4fc pose, Matrix3fc normal) {
+        usedEmbed = true;
         return embed.writeUniform(new EmbedUniform(new Matrix4f(pose), new Matrix4f(normal), null));
     }
 
@@ -131,6 +181,7 @@ public final class RenderPassUniforms {
      * {@link #embed} followed by {@code previousPose} ({@code _flw_embedPosePrev}, shaderpack motion vectors).
      */
     public GpuBufferSlice embed(Matrix4fc pose, Matrix3fc normal, Matrix4fc previousPose) {
+        usedEmbedHistory = true;
         return embedHistory.writeUniform(new EmbedUniform(new Matrix4f(pose), new Matrix4f(normal),
                 new Matrix4f(previousPose)));
     }
@@ -139,8 +190,28 @@ public final class RenderPassUniforms {
      * Indirect embed: the MultiDraw's start offset into the draw-command buffer ({@code _FlwEmbedDraw}).
      */
     public GpuBufferSlice embedDraw(int baseDraw) {
-        return embedDrawSlices.computeIfAbsent(baseDraw,
-                value -> embedDraw.writeUniform(new EmbedDrawUniform(value)));
+        var slice = embedDrawSlices.get(baseDraw);
+        if (slice != null) {
+            return slice;
+        }
+
+        int first = baseDraw & -DRAW_OFFSETS_PER_PAGE;
+        var page = drawOffsetPages.get(first);
+        if (page == null) {
+            // Initialize a complete aligned page once. No mapping or rewriting of in-flight uniforms.
+            page = RenderSystem.getDevice().createBuffer(() -> "flywheel:embed_draw",
+                    GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, (long) DRAW_OFFSETS_PER_PAGE * drawOffsetStride);
+            try (var mapped = page.map(false, true)) {
+                var data = mapped.data();
+                for (int i = 0; i < DRAW_OFFSETS_PER_PAGE; i++) {
+                    data.putInt(i * drawOffsetStride, first + i);
+                }
+            }
+            drawOffsetPages.put(first, page);
+        }
+        slice = page.slice((long) (baseDraw - first) * drawOffsetStride, drawOffsetStride);
+        embedDrawSlices.put(baseDraw, slice);
+        return slice;
     }
 
     public void delete() {
@@ -148,7 +219,9 @@ public final class RenderPassUniforms {
         renderOrigin.close();
         embed.close();
         embedHistory.close();
-        embedDraw.close();
+        drawOffsetPages.values().forEach(BufferRetirement::retire);
+        drawOffsetPages.clear();
+        embedDrawSlices.clear();
         lineFrame.close();
     }
 
@@ -211,13 +284,6 @@ public final class RenderPassUniforms {
             if (previousPose != null) {
                 previousPose.get(128, buf); // mat4 _flw_embedPosePrev
             }
-        }
-    }
-
-    private record EmbedDrawUniform(int baseDraw) implements UniformData {
-        @Override
-        public void write(ByteBuffer buf) {
-            buf.putInt(baseDraw); // uint _flw_baseDraw
         }
     }
 

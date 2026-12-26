@@ -1,42 +1,29 @@
+#include "flywheel:internal/compute/sort.glsl"
+
 layout(local_size_x = 16) in;
 
-layout(std430, binding = 2) readonly buffer FlwSortControl {
-    uint flw_sortControl[];
-};
-
-layout(std430, binding = 3) readonly buffer FlwSortHistogram {
-    uint flw_sortHistogram[];
-};
-
-layout(std430, binding = 4) writeonly buffer FlwSortPrefix {
-    uint flw_sortPrefix[];
-};
-
-shared uint flw_bucketTotals[16];
+shared uint _flw_bucketTotals[16];
 
 void main() {
-    uint count = flw_sortControl[0];
-    if (flw_sortControl[2] == 0u) {
+    if (!_flw_sortNeeded()) {
         return;
     }
-
-    uint groupCount = (count + 127u) / 128u;
+    // The count kernel leaves the histograms of groups past the count unwritten.
+    uint groups = (_flw_sortCount() + _FLW_SORT_GROUP - 1u) / _FLW_SORT_GROUP;
     uint bucket = gl_LocalInvocationID.x;
     uint total = 0u;
-    for (uint group = 0u; group < groupCount; ++group) {
-        total += flw_sortHistogram[group * 16u + bucket];
+    for (uint group = 0u; group < groups; ++group) {
+        total += flw_heap[_flw_sortHistogram(group) + bucket];
     }
-    flw_bucketTotals[bucket] = total;
+    _flw_bucketTotals[bucket] = total;
     barrier();
 
     uint offset = 0u;
     for (uint lowerBucket = 0u; lowerBucket < bucket; ++lowerBucket) {
-        offset += flw_bucketTotals[lowerBucket];
+        offset += _flw_bucketTotals[lowerBucket];
     }
-
-    for (uint group = 0u; group < groupCount; ++group) {
-        uint histogramIndex = group * 16u + bucket;
-        flw_sortPrefix[histogramIndex] = offset;
-        offset += flw_sortHistogram[histogramIndex];
+    for (uint group = 0u; group < groups; ++group) {
+        flw_heap[_flw_sortPrefix(group) + bucket] = offset;
+        offset += flw_heap[_flw_sortHistogram(group) + bucket];
     }
 }

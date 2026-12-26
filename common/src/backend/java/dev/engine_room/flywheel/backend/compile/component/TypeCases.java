@@ -1,5 +1,6 @@
 package dev.engine_room.flywheel.backend.compile.component;
 
+import dev.engine_room.flywheel.api.compute.StructType;
 import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.layout.Layout;
 import net.minecraft.resources.Identifier;
@@ -18,25 +19,31 @@ final class TypeCases {
     }
 
     /**
-     * Per type index, the index of the first type with its layout and {@code shader}.
+     * Per type index, the index of the first type with its layout, structs and {@code shader}. Without {@code structs},
+     * -1 for types reading any.
      */
-    static int[] of(List<InstanceType<?>> types, Function<InstanceType<?>, Identifier> shader) {
+    static int[] of(List<InstanceType<?>> types, Function<InstanceType<?>, Identifier> shader, boolean structs) {
         var first = new HashMap<Key, Integer>();
         int[] cases = new int[types.size()];
         for (int i = 0; i < cases.length; i++) {
             InstanceType<?> type = types.get(i);
-            Integer earlier = first.putIfAbsent(new Key(type.layout(), shader.apply(type)), i);
+            if (!structs && !type.structs().isEmpty()) {
+                cases[i] = -1;
+                continue;
+            }
+            Integer earlier = first.putIfAbsent(new Key(type.layout(), type.structs(), shader.apply(type)), i);
             cases[i] = earlier == null ? i : earlier;
         }
         return cases;
     }
 
     /**
-     * {@code switch (typeId)} over every type index, one labelled block per case, as {@code body} spells it.
+     * {@code switch (typeId)} over every type index with a case, one labelled block per case, as {@code body} spells it.
      */
     static void appendSwitch(StringBuilder sb, int[] cases, CaseBody body) {
         var labels = new LinkedHashMap<String, StringBuilder>();
         for (int i = 0; i < cases.length; i++) {
+            if (cases[i] < 0) continue;
             labels.computeIfAbsent(body.apply(i, cases[i]), _ -> new StringBuilder())
                   .append("    case ").append(i).append("u:\n");
         }
@@ -51,6 +58,6 @@ final class TypeCases {
         String apply(int type, int typeCase);
     }
 
-    private record Key(Layout layout, Identifier shader) {
+    private record Key(Layout layout, List<StructType> structs, Identifier shader) {
     }
 }

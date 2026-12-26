@@ -6,6 +6,7 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainResidentBuffer;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainResidentBuffers;
 import net.irisshaders.iris.Iris;
+import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
@@ -19,6 +20,10 @@ import java.util.List;
  */
 final class GuestTerrainBuffers implements TerrainResidentBuffers {
     private final List<Buffer> buffers = new ArrayList<>();
+
+    static void retire(@Nullable GpuBuffer buffer) {
+        if (buffer != null) Iris.getRenderBackend().retire(buffer::close);
+    }
 
     @Override
     public TerrainResidentBuffer createMirror(long stride) {

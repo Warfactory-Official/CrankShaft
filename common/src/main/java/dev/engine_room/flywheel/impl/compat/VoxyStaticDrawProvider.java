@@ -20,15 +20,16 @@ import java.util.List;
 /**
  * Native material shading of static captures selected by Voxy's section command generation.
  */
-public final class VoxyStaticDrawProvider implements VoxyStaticVisuals.DrawProvider {
+public final class VoxyStaticDrawProvider {
     private @Nullable FarStaticDraw draw;
 
-    @Override
-    public boolean available(AbstractRenderPipeline pipeline) {
+    /**
+     * Pack pipelines draw no captures.
+     */
+    public boolean available(@Nullable AbstractRenderPipeline pipeline) {
         return pipeline instanceof NormalRenderPipeline && GlCompat.SUPPORTS_INDIRECT;
     }
 
-    @Override
     public void draw(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, GpuBuffer mappingBuffer,
                      GpuBuffer clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport) {
         if (draw == null) draw = new FarStaticDraw(false);
@@ -40,10 +41,8 @@ public final class VoxyStaticDrawProvider implements VoxyStaticVisuals.DrawProvi
         for (var batch : batches) draw.nativeBatch(meshes, batch);
     }
 
-    @Override
     public void drawMain(FarStaticMeshes meshes, List<FarStaticDraw.DrawBatch> batches, GpuBuffer mappingBuffer,
-                         GpuBuffer clipBuffer, AbstractRenderPipeline pipeline, MDICViewport viewport,
-                         RenderContext context) {
+                         GpuBuffer clipBuffer, AbstractRenderPipeline pipeline, RenderContext context) {
         if (draw == null) draw = new FarStaticDraw(false);
         var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
         draw.target(target.getColorTextureView(), target.getDepthTextureView(), target.width, target.height);
@@ -58,8 +57,7 @@ public final class VoxyStaticDrawProvider implements VoxyStaticVisuals.DrawProvi
         for (var batch : batches) draw.nativeBatch(meshes, batch);
     }
 
-    @Override
-    public void close(AbstractRenderPipeline pipeline) {
+    public void close() {
         if (draw != null) draw.close();
         draw = null;
     }

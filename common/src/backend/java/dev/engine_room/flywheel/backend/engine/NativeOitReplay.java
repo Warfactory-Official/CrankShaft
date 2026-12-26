@@ -59,8 +59,6 @@ public interface NativeOitReplay {
     #elif MC >= 26.3
     VkNativeOitPass.Targets vulkanTargets(OitFramebuffer framebuffer, boolean insert);
 
-    VkNativeOitPass.BackendFactory vulkanBackendFactory();
-
     /**
      * One actual category/subpass; the owner advances only after every borrowed facade has closed.
      * {@code insertMode}: the insert graph's, also for the emission pass after it; null on the wavelet route.

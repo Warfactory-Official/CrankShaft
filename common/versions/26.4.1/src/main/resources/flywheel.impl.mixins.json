@@ -1,0 +1,26 @@
+{
+  "client": [
+    "-GlyphStitcherMixin",
+    "FontTextureMixin",
+    "AttachmentListMixin",
+    "GlFramebufferBindingMixin",
+    "GlPipelineRecompilerMixin",
+    "GlStateManagerTextureUnitsMixin",
+    "ChunkSectionInfoMixin",
+    "LevelRendererSectionDrawMixin",
+    "RenderSectionDrawMixin",
+    "SectionCommandStorageMixin",
+    "SectionInfoStorageMixin",
+    "RenderPassLayoutSubpassMixin",
+    "-VulkanDepthlessPipelineMixin",
+    "-VulkanPipelineDestroyMixin",
+    "VulkanDescriptorPoolMixin",
+    "VulkanFeatureSetsMixin",
+    "VulkanFramebufferMixin",
+    "-BufferBuilderReceiverMixin",
+    "SectionBufferBuilderReceiverMixin",
+    "-FrontendCommandEncoderDescriptorMixin",
+    "-OitRenderPassProviderMixin",
+    "-RenderPipelineDepthBoundsMixin"
+  ]
+}

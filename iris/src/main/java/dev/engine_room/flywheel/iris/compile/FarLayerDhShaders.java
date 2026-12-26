@@ -7,6 +7,7 @@ import io.github.douira.glsl_transformer.ast.node.declaration.TypeAndInitDeclara
 import dev.engine_room.flywheel.api.material.Transparency;
 import io.github.douira.glsl_transformer.ast.node.expression.unary.FunctionCallExpression;
 import io.github.douira.glsl_transformer.ast.node.external_declaration.DeclarationExternalDeclaration;
+import io.github.douira.glsl_transformer.ast.print.ASTPrinter;
 import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
 
 import java.util.Set;
@@ -63,59 +64,56 @@ public final class FarLayerDhShaders {
     }
 
     public static Stages patch(String vertex, String fragment) {
-        boolean[] materialMaps = {false};
-        return new Stages(vertex(vertex), fragment(fragment, materialMaps), materialMaps[0]);
-    }
-
-    private static String fragment(String source, boolean[] materialMaps) {
+        String patchedVertex = vertex(vertex);
         var parser = GuestShaders.versionedTransformer();
-        parser.setTransformation((tree, root) -> {
-            GuestShaders.requireFarVersion(tree);
-            var library = new Compilation();
-            library.version(ShaderAssembly.glslVersion());
-            FarVoxyNormals.patchDhGeometry(parser, tree);
-            materialMaps[0] = FarMaterialTextures.redirect(parser, tree, root, "_flw_farLayerUv");
-            library.appendComponent(new RawSource("far layer coverage", """
-                    flat in vec3 _flw_staticNormal;
-                    flat in vec4 _flw_farLayerTangent;
-                    flat in vec2 _flw_farLayerUv;
-                    vec4 _flw_staticTangent() { return _flw_farLayerTangent; }
-                    flat in vec3 _flw_farLayerCenter;
-                    flat in uint _flw_farLayerFlags;
-                    uniform bool _flw_farLayerShadow;
-                    uniform bool _flw_farLayerOpaqueTest;
-                    uniform sampler2D _flw_farLayerHostOpaque;
-                    uniform sampler2D _flw_farLayerMainOpaque;
-                    uniform mat4 _flw_farLayerHostClip;
-                    uniform mat4 _flw_farLayerMainClip;
-                    uniform bool _flw_farLayerHostZeroToOne;
-                    uniform float _flw_farLayerRasterScale;
-                    bool _flw_farLayerHidden(sampler2D depth,mat4 projection,bool zeroToOne) {
-                        vec4 clip=projection*vec4(_flw_farLayerCenter,1.0);
-                        vec2 uv=clip.xy/clip.w*0.5+0.5;
-                        if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0)))) return false;
-                        float z=clip.z/clip.w;
-                        if(!zeroToOne) z=z*0.5+0.5;
-                        float opaque=texture(depth,uv*_flw_farLayerRasterScale).r;
-                        return opaque!=0.0 && opaque>z;
-                    }
-                    uniform float _flw_farLayerRadius;
-                    uniform bool _flw_farLayerMain;
-                    """));
-            var declarations = parser.parseTranslationUnit(root, library.assembledSource());
-            tree.injectNodes(ASTInjectionPoint.BEFORE_DECLARATIONS,
-                    declarations.getChildren().stream().map(node -> node.cloneInto(root)).toList());
-            declarations.detachAndDelete();
-            tree.prependMainFunctionBody(parser,
-                    "if (_flw_farLayerOpaqueTest && (_flw_farLayerHidden(_flw_farLayerHostOpaque,_flw_farLayerHostClip,_flw_farLayerHostZeroToOne)"
-                            + " || _flw_farLayerHidden(_flw_farLayerMainOpaque,_flw_farLayerMainClip,true))) discard;",
-                    "if (!_flw_farLayerShadow && (length(_flw_farLayerCenter.xz) <= _flw_farLayerRadius) != _flw_farLayerMain) discard;",
-                    "if (_flw_farLayerShadow) { uint transparency = (_flw_farLayerFlags >> 8u) & 255u;\n"
-                            + "if ((_flw_farLayerFlags & 65536u) == 0u || transparency == " + Transparency.ADDITIVE.ordinal()
-                            + "u || transparency == " + Transparency.LIGHTNING.ordinal() + "u || transparency == "
-                            + Transparency.ORDER_INDEPENDENT_ADDITIVE.ordinal() + "u) discard; }");
-        });
-        return parser.transform(GuestShaders.shiftBufferBindings(FarDhShaders.fragment(source)));
+        var tree = parser.parseSeparateTranslationUnit(
+                GuestShaders.shiftBufferBindings(FarDhShaders.fragment(fragment)));
+        var root = tree.getRoot();
+        GuestShaders.requireFarVersion(tree);
+        var library = new Compilation();
+        library.version(ShaderAssembly.glslVersion());
+        FarVoxyNormals.patchDhGeometry(parser, tree);
+        boolean materialMaps = FarMaterialTextures.redirect(parser, tree, root, "_flw_farLayerUv");
+        library.appendComponent(new RawSource("far layer coverage", """
+                flat in vec3 _flw_staticNormal;
+                flat in vec4 _flw_farLayerTangent;
+                flat in vec2 _flw_farLayerUv;
+                vec4 _flw_staticTangent() { return _flw_farLayerTangent; }
+                flat in vec3 _flw_farLayerCenter;
+                flat in uint _flw_farLayerFlags;
+                uniform bool _flw_farLayerShadow;
+                uniform bool _flw_farLayerOpaqueTest;
+                uniform sampler2D _flw_farLayerHostOpaque;
+                uniform sampler2D _flw_farLayerMainOpaque;
+                uniform mat4 _flw_farLayerHostClip;
+                uniform mat4 _flw_farLayerMainClip;
+                uniform bool _flw_farLayerHostZeroToOne;
+                uniform float _flw_farLayerRasterScale;
+                bool _flw_farLayerHidden(sampler2D depth,mat4 projection,bool zeroToOne) {
+                    vec4 clip=projection*vec4(_flw_farLayerCenter,1.0);
+                    vec2 uv=clip.xy/clip.w*0.5+0.5;
+                    if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0)))) return false;
+                    float z=clip.z/clip.w;
+                    if(!zeroToOne) z=z*0.5+0.5;
+                    float opaque=texture(depth,uv*_flw_farLayerRasterScale).r;
+                    return opaque!=0.0 && opaque>z;
+                }
+                uniform float _flw_farLayerRadius;
+                uniform bool _flw_farLayerMain;
+                """));
+        var declarations = parser.parseTranslationUnit(root, library.assembledSource());
+        tree.injectNodes(ASTInjectionPoint.BEFORE_DECLARATIONS,
+                declarations.getChildren().stream().map(node -> node.cloneInto(root)).toList());
+        declarations.detachAndDelete();
+        tree.prependMainFunctionBody(parser,
+                "if (_flw_farLayerOpaqueTest && (_flw_farLayerHidden(_flw_farLayerHostOpaque,_flw_farLayerHostClip,_flw_farLayerHostZeroToOne)"
+                        + " || _flw_farLayerHidden(_flw_farLayerMainOpaque,_flw_farLayerMainClip,true))) discard;",
+                "if (!_flw_farLayerShadow && (length(_flw_farLayerCenter.xz) <= _flw_farLayerRadius) != _flw_farLayerMain) discard;",
+                "if (_flw_farLayerShadow) { uint transparency = (_flw_farLayerFlags >> 8u) & 255u;\n"
+                        + "if ((_flw_farLayerFlags & 65536u) == 0u || transparency == " + Transparency.ADDITIVE.ordinal()
+                        + "u || transparency == " + Transparency.LIGHTNING.ordinal() + "u || transparency == "
+                        + Transparency.ORDER_INDEPENDENT_ADDITIVE.ordinal() + "u) discard; }");
+        return new Stages(patchedVertex, ASTPrinter.print(parser.getPrintType(), tree), materialMaps);
     }
 
     private static final String INPUTS = """

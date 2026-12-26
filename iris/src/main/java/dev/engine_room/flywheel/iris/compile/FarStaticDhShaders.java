@@ -135,99 +135,100 @@ public final class FarStaticDhShaders {
         String patchedVertex = vertex.transform(GuestShaders.shiftBufferBindings(vertexSource));
         if (colors.isEmpty())
             throw new IllegalStateException("DH terrain has no colour varying derived from _vert_color");
-        boolean[] maps = {false, false};
         var fragment = GuestShaders.versionedTransformer();
-        fragment.setTransformation((tree, root) -> {
-            GuestShaders.requireFarVersion(tree);
-            FarVoxyNormals.patchDhGeometry(fragment, tree);
-            var reachable = GlslScopes.reachable(root, "main");
-            var samplers = new HashSet<String>();
-            for (var member : root.nodeIndex.getStream(DeclarationMember.class).toList()) {
-                if (!member.hasAncestor(FunctionDefinition.class) && MATERIAL_SAMPLERS.containsKey(
-                        member.getName().getName())
-                        && ASTPrinter.printSimple(member.getAncestor(TypeAndInitDeclaration.class)
-                                                        .getType().getTypeSpecifier()).strip().equals("sampler2D"))
-                    samplers.add(member.getName().getName());
-            }
-            boolean albedoSample = false;
-            for (var reference : root.nodeIndex.getStream(ReferenceExpression.class).toList()) {
-                String name = reference.getIdentifier().getName();
-                if (!samplers.contains(name) || !reachable.contains(reference.getAncestor(FunctionDefinition.class))
-                        || !GlslScopes.global(reference)) continue;
-                int channel = MATERIAL_SAMPLERS.get(name);
-                String sampler = FarMaterialTextures.sampler(root, reference, channel);
-                if (sampler == null) {
-                    maps[1] = true;
-                    continue;
-                }
-                var call = reference.getAncestor(FunctionCallExpression.class);
-                if (call != null && call.getFunctionName() != null
-                        && Set.of("texture", "textureLod", "textureGrad", "textureOffset", "textureLodOffset",
-                        "textureGradOffset").contains(call.getFunctionName().getName()) && call.getParameters()
-                                                                                               .size() >= 2
-                        && (reference == call.getParameters().getFirst()
-                        || reference.hasAncestor(call.getParameters().getFirst()))) {
-                    call.getParameters().get(1).replaceByAndDelete(fragment.parseExpression(root, "_flw_staticUv"));
-                    if (call.getFunctionName().getName().startsWith("textureGrad")) {
-                        call.getParameters().get(2)
-                            .replaceByAndDelete(fragment.parseExpression(root, "dFdx(_flw_staticUv)"));
-                        call.getParameters().get(3)
-                            .replaceByAndDelete(fragment.parseExpression(root, "dFdy(_flw_staticUv)"));
-                    }
-                }
-                reference.replaceByAndDelete(fragment.parseExpression(root, sampler));
-                maps[0] = true;
-                albedoSample |= channel == 0;
-            }
-            StringBuilder initialize = new StringBuilder(
-                    "_flw_staticClip();\nif (_flw_staticTerrainOccluded()) discard;\n");
-            var library = new Compilation();
-            library.appendComponent(new RawSource("captured DH appearance", FarStaticDraw.FRAGMENT));
-            library.appendComponent(new RawSource("opaque DH terrain depth", FarStaticDraw.TERRAIN_DEPTH_FRAGMENT));
-            int colorInputs = 0;
-            for (var external : List.copyOf(tree.getChildren())) {
-                if (!(external instanceof DeclarationExternalDeclaration declaration)
-                        || !(declaration.getDeclaration() instanceof TypeAndInitDeclaration typed)) continue;
-                for (var member : typed.getMembers()) {
-                    String name = member.getName().getName();
-                    if (!colors.containsKey(name)) continue;
-                    var qualifier = typed.getType().getTypeQualifier();
-                    if (qualifier == null || qualifier.getParts().stream().noneMatch(part ->
-                            part instanceof StorageQualifier storage
-                                    && storage.storageType == StorageQualifier.StorageType.IN)) continue;
-                    String type = colors.get(name);
-                    String mutable = "_flw_staticLit_" + name;
-                    for (var reference : root.nodeIndex.getStream(ReferenceExpression.class).toList()) {
-                        if (reference.getIdentifier().getName().equals(name) && GlslScopes.global(reference))
-                            reference.getIdentifier().setName(mutable);
-                    }
-                    library.appendComponent(new RawSource("mutable DH colour " + name, type + " " + mutable + ";"));
-                    String input = type.equals("vec3") ? "vec4(" + name + ", _flw_staticColor.a)" : name;
-                    String color = albedoSample ? input : "_flw_staticSampleColor(" + input + ")";
-                    if (type.equals("vec3")) color += ".rgb";
-                    initialize.append(mutable).append(" = ").append(color).append(";\n");
-                    colorInputs++;
-                }
-            }
-            if (colorInputs == 0)
-                throw new IllegalStateException("DH fragment does not consume its vertex colour varying");
-            if (maps[0]) FarMaterialTextures.declare(fragment, tree, library);
-            root.rename("main", "_flw_staticNativeMain");
-            inject(fragment, tree, ASTInjectionPoint.BEFORE_DECLARATIONS, library);
-            var entry = new Compilation();
-            entry.appendComponent(new RawSource("captured DH entry", "void main() {\n"
-                    + initialize + "_flw_staticNativeMain();\n}"));
-            inject(fragment, tree, ASTInjectionPoint.END, entry);
-        });
-        String patchedFragment = fragment.transform(
+        var tree = fragment.parseSeparateTranslationUnit(
                 GuestShaders.shiftBufferBindings(FarDhShaders.fragment(fragmentSource)));
+        var root = tree.getRoot();
+        GuestShaders.requireFarVersion(tree);
+        FarVoxyNormals.patchDhGeometry(fragment, tree);
+        var reachable = GlslScopes.reachable(root, "main");
+        var samplers = new HashSet<String>();
+        for (var member : root.nodeIndex.getStream(DeclarationMember.class).toList()) {
+            if (!member.hasAncestor(FunctionDefinition.class) && MATERIAL_SAMPLERS.containsKey(
+                    member.getName().getName())
+                    && ASTPrinter.printSimple(member.getAncestor(TypeAndInitDeclaration.class)
+                                                    .getType().getTypeSpecifier()).strip().equals("sampler2D"))
+                samplers.add(member.getName().getName());
+        }
+        boolean materialMaps = false;
+        boolean unredirected = false;
+        boolean albedoSample = false;
+        for (var reference : root.nodeIndex.getStream(ReferenceExpression.class).toList()) {
+            String name = reference.getIdentifier().getName();
+            if (!samplers.contains(name) || !reachable.contains(reference.getAncestor(FunctionDefinition.class))
+                    || !GlslScopes.global(reference)) continue;
+            int channel = MATERIAL_SAMPLERS.get(name);
+            String sampler = FarMaterialTextures.sampler(root, reference, channel);
+            if (sampler == null) {
+                unredirected = true;
+                continue;
+            }
+            var call = reference.getAncestor(FunctionCallExpression.class);
+            if (call != null && call.getFunctionName() != null
+                    && Set.of("texture", "textureLod", "textureGrad", "textureOffset", "textureLodOffset",
+                    "textureGradOffset").contains(call.getFunctionName().getName()) && call.getParameters()
+                                                                                           .size() >= 2
+                    && (reference == call.getParameters().getFirst()
+                    || reference.hasAncestor(call.getParameters().getFirst()))) {
+                call.getParameters().get(1).replaceByAndDelete(fragment.parseExpression(root, "_flw_staticUv"));
+                if (call.getFunctionName().getName().startsWith("textureGrad")) {
+                    call.getParameters().get(2)
+                        .replaceByAndDelete(fragment.parseExpression(root, "dFdx(_flw_staticUv)"));
+                    call.getParameters().get(3)
+                        .replaceByAndDelete(fragment.parseExpression(root, "dFdy(_flw_staticUv)"));
+                }
+            }
+            reference.replaceByAndDelete(fragment.parseExpression(root, sampler));
+            materialMaps = true;
+            albedoSample |= channel == 0;
+        }
+        StringBuilder initialize = new StringBuilder(
+                "_flw_staticClip();\nif (_flw_staticTerrainOccluded()) discard;\n");
+        var library = new Compilation();
+        library.appendComponent(new RawSource("captured DH appearance", FarStaticDraw.FRAGMENT));
+        library.appendComponent(new RawSource("opaque DH terrain depth", FarStaticDraw.TERRAIN_DEPTH_FRAGMENT));
+        int colorInputs = 0;
+        for (var external : List.copyOf(tree.getChildren())) {
+            if (!(external instanceof DeclarationExternalDeclaration declaration)
+                    || !(declaration.getDeclaration() instanceof TypeAndInitDeclaration typed)) continue;
+            for (var member : typed.getMembers()) {
+                String name = member.getName().getName();
+                if (!colors.containsKey(name)) continue;
+                var qualifier = typed.getType().getTypeQualifier();
+                if (qualifier == null || qualifier.getParts().stream().noneMatch(part ->
+                        part instanceof StorageQualifier storage
+                                && storage.storageType == StorageQualifier.StorageType.IN)) continue;
+                String type = colors.get(name);
+                String mutable = "_flw_staticLit_" + name;
+                for (var reference : root.nodeIndex.getStream(ReferenceExpression.class).toList()) {
+                    if (reference.getIdentifier().getName().equals(name) && GlslScopes.global(reference))
+                        reference.getIdentifier().setName(mutable);
+                }
+                library.appendComponent(new RawSource("mutable DH colour " + name, type + " " + mutable + ";"));
+                String input = type.equals("vec3") ? "vec4(" + name + ", _flw_staticColor.a)" : name;
+                String color = albedoSample ? input : "_flw_staticSampleColor(" + input + ")";
+                if (type.equals("vec3")) color += ".rgb";
+                initialize.append(mutable).append(" = ").append(color).append(";\n");
+                colorInputs++;
+            }
+        }
+        if (colorInputs == 0)
+            throw new IllegalStateException("DH fragment does not consume its vertex colour varying");
+        if (materialMaps) FarMaterialTextures.declare(fragment, tree, library);
+        root.rename("main", "_flw_staticNativeMain");
+        inject(fragment, tree, ASTInjectionPoint.BEFORE_DECLARATIONS, library);
+        var entry = new Compilation();
+        entry.appendComponent(new RawSource("captured DH entry", "void main() {\n"
+                + initialize + "_flw_staticNativeMain();\n}"));
+        inject(fragment, tree, ASTInjectionPoint.END, entry);
+        String patchedFragment = ASTPrinter.print(fragment.getPrintType(), tree);
         if (Compilation.DUMP_SHADER_SOURCE) {
             GuestShaders.dump("flywheel:iris/dh_static_input",
                     new GuestShaders.Stages(vertexSource, null, null, null, fragmentSource));
             GuestShaders.dump("flywheel:iris/dh_static",
                     new GuestShaders.Stages(patchedVertex, null, null, null, patchedFragment));
         }
-        return new Stages(patchedVertex, patchedFragment, maps[0], maps[1]);
+        return new Stages(patchedVertex, patchedFragment, materialMaps, unredirected);
     }
 
     private static boolean references(ASTNode node, Set<String> names) {

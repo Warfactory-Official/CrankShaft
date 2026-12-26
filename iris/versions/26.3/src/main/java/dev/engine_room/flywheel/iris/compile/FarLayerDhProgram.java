@@ -120,7 +120,7 @@ public final class FarLayerDhProgram {
         var oit = GuestOit.get(parent, GuestOit.Slot.DH);
         if (oit == null) return null;
         var layers = new FarLayerDhProgram(parent, null, null);
-        for (var pass : OitPass.values()) {
+        for (var pass : OitPass.VALUES) {
             if (pass == OitPass.COEFFICIENTS && !oit.hasCoefficients()) continue;
             var variant = layers.new Variant(source, oit.spec(pass), -1);
             layers.passes.put(pass, new Pass(variant.build(compat, parent, source, translucent), variant.host,

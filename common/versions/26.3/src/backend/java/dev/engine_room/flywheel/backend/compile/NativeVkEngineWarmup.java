@@ -79,7 +79,8 @@ public final class NativeVkEngineWarmup {
                 if (!OitTransparency.orderIndependent(material) || OitTransparency.additive(material) != additive) {
                     continue;
                 }
-                for (boolean embedded : new boolean[]{false, true}) {
+                for (int embedding = 0; embedding < 2; embedding++) {
+                    boolean embedded = embedding != 0;
                     if (mesh) {
                         for (InstanceType<?> type : types) {
                             var selection = insert == null

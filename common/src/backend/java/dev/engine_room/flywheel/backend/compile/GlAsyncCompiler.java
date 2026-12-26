@@ -14,6 +14,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 /**
@@ -54,11 +55,26 @@ public final class GlAsyncCompiler {
     public static Pending submit(String label, int[] types, String[] sources, String[] stageLabels,
                                  String[] attributes, ProgramAvailability.@Nullable Feature owner,
                                  @Nullable IntConsumer beforeLink, IntConsumer publish, @Nullable Runnable onFailure) {
+        return submit(label, types, sources, stageLabels, attributes, owner, beforeLink, publish, onFailure, null);
+    }
+
+    /**
+     * A program whose failure {@code isolated} receives instead of the poll's caller.
+     */
+    static Pending submit(String label, int[] types, String[] sources, String[] stageLabels, String[] attributes,
+                          IntConsumer publish, Consumer<BackendUnavailableException> isolated) {
+        return submit(label, types, sources, stageLabels, attributes, null, null, publish, null, isolated);
+    }
+
+    private static Pending submit(String label, int[] types, String[] sources, String[] stageLabels,
+                                  String[] attributes, ProgramAvailability.@Nullable Feature owner,
+                                  @Nullable IntConsumer beforeLink, IntConsumer publish, @Nullable Runnable onFailure,
+                                  @Nullable Consumer<BackendUnavailableException> isolated) {
         RenderSystem.assertOnRenderThread();
         String key = GlProgramBinaryCache.key(types, sources, attributes);
         int handle = GlStateManager.glCreateProgram();
         if (handle == 0) throw new IllegalStateException("Could not create program " + label);
-        Program program = new Program(label, handle, key, owner, publish, onFailure);
+        Program program = new Program(label, handle, key, owner, publish, onFailure, isolated);
         PROGRAMS.add(program);
         try {
             if (key != null && GlProgramBinaryCache.load(key, handle)) {
@@ -129,6 +145,10 @@ public final class GlAsyncCompiler {
             try {
                 finish(program);
             } catch (RuntimeException | Error failure) {
+                if (program.isolated != null && failure instanceof BackendUnavailableException unavailable) {
+                    program.isolated.accept(unavailable);
+                    continue;
+                }
                 if (program.onFailure != null) program.onFailure.run();
                 if (PROGRAMS.isEmpty()) restoreThreads();
                 throw failure;
@@ -217,17 +237,20 @@ public final class GlAsyncCompiler {
         private final ProgramAvailability.@Nullable Feature owner;
         private final IntConsumer publish;
         private final @Nullable Runnable onFailure;
+        private final @Nullable Consumer<BackendUnavailableException> isolated;
         private Stage @Nullable [] stages;
         private boolean loaded;
 
         private Program(String label, int handle, @Nullable String key, ProgramAvailability.@Nullable Feature owner,
-                        IntConsumer publish, @Nullable Runnable onFailure) {
+                        IntConsumer publish, @Nullable Runnable onFailure,
+                        @Nullable Consumer<BackendUnavailableException> isolated) {
             this.label = label;
             this.handle = handle;
             this.key = key;
             this.owner = owner;
             this.publish = publish;
             this.onFailure = onFailure;
+            this.isolated = isolated;
         }
 
         @Override

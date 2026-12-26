@@ -18,7 +18,6 @@ import dev.engine_room.flywheel.lib.model.SingleMeshModel;
 import dev.engine_room.flywheel.lib.util.OverlayTexture;
 import dev.engine_room.flywheel.lib.util.RendererReloadCache;
 import dev.engine_room.flywheel.lib.util.ShaderWarmupRegistry;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
@@ -32,7 +31,7 @@ import org.joml.Vector4fc;
 /**
  * Instanced experience-orb visual mirroring {@code ExperienceOrbRenderer}: one BILLBOARD sprite per orb, the icon in a per-instance {@code uvRegion}.
  */
-public class ExperienceOrbVisual extends AbstractEntityVisual<ExperienceOrb> implements SimpleDynamicVisual {
+public class ExperienceOrbVisual extends VanillinEntityVisual<ExperienceOrb> implements SimpleDynamicVisual {
     private static final Identifier TEXTURE = Identifier.withDefaultNamespace(
             "textures/entity/experience/experience_orb.png");
     private static final float ICON = 16.0F / 64.0F;
@@ -90,11 +89,20 @@ public class ExperienceOrbVisual extends AbstractEntityVisual<ExperienceOrb> imp
             instance.delete();
             return;
         }
-        if (!isVisible(context.frustum())) {
+        if (!shouldUpdate(context.frustum())) {
             return;
         }
         updateIcon();
         animate(context.partialTick());
+    }
+
+    @Override
+    protected void setCameraVisible(boolean visible) {
+        instance.setVisible(visible);
+        if (visible) {
+            instance.size(SIZE);
+            currentIcon = -1;
+        }
     }
 
     private void updateIcon() {

@@ -29,6 +29,7 @@ import java.util.regex.Pattern;
 import static dev.engine_room.flywheel.iris.compile.patches.DeferredSources.*;
 
 final class SundialDeferredPatch {
+    private static final String[] OUTPUTS = {"gbufferData0", "gbufferData1", "gbufferData2"};
     private static final Pattern REFRACTED_READ = Pattern.compile("texelFetch\\(colortex5,\\s*(.+),\\s*0\\)\\.rgb");
 
     private SundialDeferredPatch() {
@@ -37,12 +38,12 @@ final class SundialDeferredPatch {
     static String capture(String source, int snapshotBinding) {
         var parser = GuestShaders.versionedTransformer();
         parser.setTransformation((tree, root) -> {
-            for (String output : List.of("gbufferData0", "gbufferData1", "gbufferData2")) {
+            for (String output : OUTPUTS) {
                 if (!root.identifierIndex.has(output)) throw unsupported("missing output " + output);
             }
             tree.getVersionStatement().version = Version.fromNumber(450);
             root.rename("main", "_flw_layerMain");
-            inject(tree, parser, DeferredOitProfile.resource("layer_capture.glsl")
+            inject(tree, parser, DeferredOitProfile.independentNodes("layer_capture.glsl")
                                                    .replace("_FLW_CAPTURE_SNAPSHOT",
                                                            DeferredOitProfile.snapshot(snapshotBinding)),
                     ASTInjectionPoint.END);
@@ -90,7 +91,7 @@ final class SundialDeferredPatch {
 
     // Rear layers resolve back to front: material lists run farthest first.
     static String materialSort() {
-        String sort = DeferredOitProfile.resource("layer_sort.glsl");
+        String sort = RearReflectionTiles.SUNDIAL.collect(DeferredOitProfile.resource("layer_sort.glsl"));
         String store = "flw_nodes[flw_node * 2u + 1u].w = floatBitsToUint(transparentDensity);";
         String order = "flw_layerBefore(flw_left, flw_right)";
         if (sort.indexOf(store) < 0 || sort.indexOf(store) != sort.lastIndexOf(store)
@@ -115,7 +116,7 @@ final class SundialDeferredPatch {
                     ASTInjectionPoint.BEFORE_DECLARATIONS, "uniform sampler2D depthtex1;");
             boolean additive = !root.identifierIndex.has("guestUnlit");
             boolean interlock = additive && !early && DeferredLightDemand.simpleInterlock();
-            inject(tree, parser, DeferredOitProfile.resource("layer_storage.glsl")
+            inject(tree, parser, DeferredOitProfile.independentNodes("layer_storage.glsl")
                             + DeferredOitProfile.resource("layer_light.glsl").replace("buffer FlwLightHeads",
                             interlock ? "coherent buffer FlwLightHeads" : "buffer FlwLightHeads"),
                     ASTInjectionPoint.BEFORE_DECLARATIONS);
@@ -144,7 +145,7 @@ final class SundialDeferredPatch {
             switch (index) {
                 case 0 -> sort(tree, root, parser, statements);
                 case 1 -> resolve(tree, root, parser, statements, reflectionStage, reversed);
-                case 6 -> frontLight(tree, root, parser, statements);
+                case 5, 6 -> frontLight(tree, root, parser, statements);
                 default -> throw new IllegalArgumentException("Sundial deferred stage composite" + index);
             }
         });
@@ -156,20 +157,16 @@ final class SundialDeferredPatch {
         if (first < 0 || last <= first) throw unsupported("cloud visibility range");
         String visibility = print(statements.subList(first, last));
         var block = (CompoundStatement) parser.parseStatement(root, "{" + visibility + "}");
-        int[] replaced = {0};
-        block.getRoot().nodeIndex.getStream(DeclarationMember.class)
-                                 .filter(member -> member.getName().getName()
-                                                         .equals("waterDepth") && member.hasAncestor(block))
-                                 .toList().forEach(member -> {
-                 if (!(member.getInitializer() instanceof ExpressionInitializer initializer))
-                     throw unsupported("cloud depth initializer");
-                 initializer.setExpression(parser.parseExpression(root, "uintBitsToFloat(flw_nodes[flw_node].y)"));
-                 replaced[0]++;
-             });
-        if (replaced[0] != 1) throw unsupported("cloud layer depth input");
+        var depths = block.getRoot().nodeIndex.getStream(DeclarationMember.class)
+                          .filter(member -> member.getName().getName().equals("waterDepth") && member.hasAncestor(block))
+                          .toList();
+        if (depths.size() != 1) throw unsupported("cloud layer depth input");
+        if (!(depths.getFirst().getInitializer() instanceof ExpressionInitializer initializer))
+            throw unsupported("cloud depth initializer");
+        initializer.setExpression(parser.parseExpression(root, "uintBitsToFloat(flw_nodes[flw_node].y)"));
         String perLayer = print(block.getStatements());
         block.detachAndDelete();
-        inject(tree, parser, DeferredOitProfile.resource("layer_storage.glsl")
+        inject(tree, parser, DeferredOitProfile.independentNodes("layer_storage.glsl")
                 + DeferredOitProfile.resource("layer_light.glsl"), ASTInjectionPoint.BEFORE_DECLARATIONS);
         statements.add(last, parser.parseStatement(root, materialSort().replace("_FLW_VISIBILITY_BODY", perLayer)
                                                                        .replace(" * 2u", "")
@@ -186,10 +183,14 @@ final class SundialDeferredPatch {
      */
     private static void resolve(TranslationUnit tree, Root root, ASTParser parser, List<Statement> statements,
                                 String reflectionStage, boolean reversed) {
+        // Alpha shades the camera-to-surface segment here. Beta writes the material immediately and
+        // applies that segment in a later pass. Neither operation belongs in the rear-layer walk.
+        int materialEnd = declaration(statements, "absorption");
+        if (materialEnd < 0) materialEnd = assignment(statements, "texBuffer5");
         if (declaration(statements, "texel") != 0 || declaration(statements, "waterDepth") < 0
                 || declaration(statements, "waterDepth") > declaration(statements, "solidDepth")
                 || declaration(statements, "solidColor") < 0
-                || declaration(statements, "absorption") <= declaration(statements, "solidColor"))
+                || materialEnd <= declaration(statements, "solidColor"))
             throw unsupported("material body");
         var main = function(root, "main");
         if (!(member(main, root, "volumetricLight").getInitializer() instanceof ExpressionInitializer radiance)
@@ -206,7 +207,7 @@ final class SundialDeferredPatch {
                     "if (!flw_layerUnlit) { " + ASTPrinter.printSimple(statement) + " }"));
         }
 
-        inject(tree, parser, DeferredOitProfile.resource("layer_storage.glsl")
+        inject(tree, parser, DeferredOitProfile.independentNodes("layer_storage.glsl")
                 + DeferredOitProfile.resource("layer_light.glsl"), ASTInjectionPoint.BEFORE_DECLARATIONS);
         tree.parseAndInjectNodes(parser, ASTInjectionPoint.BEFORE_DECLARATIONS,
                 "vec3 flw_resolveRefractedLight(vec3 background, vec2 coord, float back, vec4 plane);",
@@ -217,7 +218,7 @@ final class SundialDeferredPatch {
                 "vec3 _flw_farLayer(uint flw_farNode, ivec2 texel, vec2 texcoord, vec3 flw_farBackground, float flw_farBack) {}");
         var far = (FunctionDefinition) tree.getChildren().getLast();
         far.getBody().replaceByAndDelete(main.getBody().cloneInto(root));
-        farLayer(tree, far, reflects, reversed, root, parser);
+        farLayer(tree, far, materialEnd, reflects, reversed, root, parser);
         tree.parseAndInjectNode(parser, ASTInjectionPoint.END, "vec2 _flw_farRefraction(uint flw_farNode, ivec2 texel, "
                 + "vec2 texcoord, float flw_farBack, out vec4 flw_farPlane) {}");
         var refraction = (FunctionDefinition) tree.getChildren().getLast();
@@ -227,15 +228,13 @@ final class SundialDeferredPatch {
                 DeferredLodDepth.opaque(root, "pixel"));
         pathWalker(tree, parser, "vec3", DeferredLodDepth.opaque(root, "pixel"), "texelFetch(colortex5, pixel, 0).rgb");
         tree.parseAndInjectNode(parser, ASTInjectionPoint.BEFORE_DECLARATIONS,
-                "bool flw_farUnlit(ivec2 pixel, float front);");
+                "bool flw_farFront(ivec2 pixel, float front, inout float solid);");
         inject(tree, parser, DeferredOitProfile.resource("layer_deferred_unlit.glsl")
                 + DeferredOitProfile.resource("layer_refracted_light.glsl"), ASTInjectionPoint.END);
 
         int solid = declaration(statements, "solidDepth");
         statements.addAll(solid + 1, List.of(
-                parser.parseStatement(root,
-                        "solidDepth = flw_farDepth(texel, waterDepth, vec4(0.0), false, solidDepth);"),
-                parser.parseStatement(root, "bool flw_layerUnlit = flw_farUnlit(texel, waterDepth);"),
+                parser.parseStatement(root, "bool flw_layerUnlit = flw_farFront(texel, waterDepth, solidDepth);"),
                 parser.parseStatement(root, "ivec2 flw_farPixel = texel;"),
                 parser.parseStatement(root, "bool flw_farPlanar = false;"),
                 parser.parseStatement(root, "vec4 flw_farPlane = vec4(0.0);")));
@@ -265,11 +264,13 @@ final class SundialDeferredPatch {
         var statement = member(main, root, "waterDistance").getAncestor(DeclarationStatement.class);
         var block = (CompoundStatement) statement.getParent();
         block.getStatements().add(block.getStatements().indexOf(statement), parser.parseStatement(root, """
-                solidColor.rgb = flw_farPlanar
-                        ? flw_resolveRefractedLight(flw_farPath(flw_farPixel, waterDepth, flw_farPlane, true, solidColor.rgb),
-                                (vec2(flw_farPixel) + 0.5) / screenSize, solidDepth, flw_farPlane)
-                        : flw_resolveLight(flw_farPath(texel, waterDepth, flw_farPlane, false, solidColor.rgb),
-                                texel, waterDepth, solidDepth, uvec2(screenSize));
+                {
+                    vec3 flw_rearBackground = flw_farPath(flw_farPixel, waterDepth, flw_farPlane, flw_farPlanar, solidColor.rgb);
+                    solidColor.rgb = flw_farPlanar
+                            ? flw_resolveRefractedLight(flw_rearBackground, (vec2(flw_farPixel) + 0.5) / screenSize,
+                                    solidDepth, flw_farPlane)
+                            : flw_resolveLight(flw_rearBackground, texel, waterDepth, solidDepth, uvec2(screenSize));
+                }
                 """));
     }
 
@@ -293,10 +294,8 @@ final class SundialDeferredPatch {
      * Whether the pack's options keep the reflection stage's surface reflection.
      */
     static boolean reflects(String reflectionStage) {
-        boolean[] found = {false};
-        transform(reflectionStage,
-                (_, root, _) -> found[0] = !calls(function(root, "main"), root, "reflection").isEmpty());
-        return found[0];
+        var root = GuestShaders.versionedTransformer().parseSeparateTranslationUnit(reflectionStage).getRoot();
+        return !calls(function(root, "main"), root, "reflection").isEmpty();
     }
 
     /**
@@ -304,13 +303,12 @@ final class SundialDeferredPatch {
      * when the pack's options disable reflections. Screen position reads become the rear surface's.
      */
     static @Nullable Statement reflection(TranslationUnit tree, Root root, ASTParser parser, String source) {
-        Statement[] guard = {null};
-        PackFunctions.copy(tree, root, parser, source, List.of(),
+        return PackFunctions.copy(tree, root, parser, source, List.of(),
                 Map.of("texcoord", "_flw_farTexcoord", "gl_FragCoord", "_flw_farFragCoord"), null, false,
                 (library, importer) -> {
                     var main = function(library.getRoot(), "main");
                     var calls = calls(main, library.getRoot(), "reflection");
-                    if (calls.isEmpty()) return;
+                    if (calls.isEmpty()) return null;
                     var selection = calls.getFirst().getAncestor(SelectionStatement.class);
                     if (calls.size() != 1 || selection == null || !selection.hasAncestor(main))
                         throw unsupported("surface reflection call");
@@ -319,20 +317,19 @@ final class SundialDeferredPatch {
                         if (statement.hasAncestor(selection) && outputs.contains(written(statement)))
                             statement.detachAndDelete();
                     importer.dependencies(selection);
-                    guard[0] = selection.cloneInto(root);
+                    return selection.cloneInto(root);
                 });
-        return guard[0];
     }
 
     /**
      * This pass's body for one rear surface: no outputs, camera-side fog or refraction offset. Its reflection comes
      * from {@link SundialRearReflection}: mirror light and weight, and the filtered rough reflection.
      */
-    private static void farLayer(TranslationUnit tree, FunctionDefinition far, boolean reflects, boolean reversed,
+    private static void farLayer(TranslationUnit tree, FunctionDefinition far, int materialEnd,
+                                 boolean reflects, boolean reversed,
                                  Root root, ASTParser parser) {
         List<Statement> statements = far.getBody().getStatements();
-        for (Statement statement : List.copyOf(statements.subList(declaration(statements, "absorption"),
-                statements.size())))
+        for (Statement statement : List.copyOf(statements.subList(materialEnd, statements.size())))
             statement.detachAndDelete();
         statements.getFirst().detachAndDelete();
         initialize(far, root, parser, "gbufferData", "_flw_farGbuffer(texel, texcoord, flw_farNode, flw_farBack)");
@@ -409,7 +406,7 @@ final class SundialDeferredPatch {
      * Light-only surfaces in front of the nearest material surface; resolve composes those behind it.
      */
     private static void frontLight(TranslationUnit tree, Root root, ASTParser parser, List<Statement> statements) {
-        inject(tree, parser, DeferredOitProfile.resource("layer_storage.glsl")
+        inject(tree, parser, DeferredOitProfile.independentNodes("layer_storage.glsl")
                 + DeferredOitProfile.resource("layer_light.glsl"), ASTInjectionPoint.BEFORE_DECLARATIONS);
         int first = declaration(statements, "_flw_guestLight");
         if (first < 0 || assignment(statements, "texBuffer5") <= first) throw unsupported("guest light range");
@@ -419,7 +416,7 @@ final class SundialDeferredPatch {
         nativeLight.forEach(Statement::detachAndDelete);
         statements.add(first + 1, parser.parseStatement(root,
                 "if (!flw_oitActive || flw_overflow != 0u || !flw_ownLightSplit(texel, uvec2(screenSize))) {" + nativeMerge + "} else {"
-                        + "solidColor = flw_resolveLight(solidColor, texel, _FLW_REVERSED_DEPTH ? 1.0 : 0.0, waterDepth,"
+                        + "solidColor.rgb = flw_resolveLight(solidColor.rgb, texel, _FLW_REVERSED_DEPTH ? 1.0 : 0.0, waterDepth,"
                         + " uvec2(screenSize)); }"));
     }
 

@@ -26,8 +26,6 @@ import java.util.function.Consumer;
 
 public final class OitDemoVisual extends AbstractBlockEntityVisual<TileEntityOitDemo>
         implements ShaderLightVisual, SimpleDynamicVisual {
-    private static final Direction[] DIRECTIONS = Direction.values();
-
     private final BlockState renderedState;
     private TransformedInstance instance;
     private int cullMask;
@@ -91,7 +89,7 @@ public final class OitDemoVisual extends AbstractBlockEntityVisual<TileEntityOit
 
     private int computeCullMask() {
         int mask = 0;
-        for (Direction dir : DIRECTIONS) {
+        for (Direction dir : Direction.VALUES) {
             BlockState neighbour = effectiveGlassState(level.getBlockState(pos.relative(dir)));
             if (!Block.shouldRenderFace(renderedState, neighbour, dir)) {
                 mask |= 1 << dir.ordinal();

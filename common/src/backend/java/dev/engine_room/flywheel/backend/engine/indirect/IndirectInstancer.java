@@ -10,22 +10,42 @@ import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
-import java.util.BitSet;
+import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static dev.engine_room.flywheel.backend.engine.EngineConstants.*;
 
 public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> {
+    private static final InstancePage<?>[] EMPTY_PAGES = new InstancePage<?>[0];
+    private static final VarHandle INSTANCE_COUNT;
+    private static final VarHandle VALID;
+    private static final VarHandle FRESH;
+    private static final VarHandle CHANGED;
+
+    static {
+        var lookup = MethodHandles.lookup();
+        try {
+            INSTANCE_COUNT = lookup.findVarHandle(IndirectInstancer.class, "instanceCount", int.class);
+            VALID = lookup.findVarHandle(InstancePage.class, "valid", int.class);
+            FRESH = lookup.findVarHandle(InstancePage.class, "fresh", int.class);
+            CHANGED = lookup.findVarHandle(InstancePage.class, "changed", int.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     private final long instanceStride;
     private final List<IndirectDraw> associatedDraws = new ArrayList<>();
     private final Vector4fc boundingSphere;
     private final boolean noOcclusionCull;
     private final int modelVertexCount;
-    private final AtomicReference<InstancePage<I>[]> pages = new AtomicReference<>(pageArray(0));
-    private final AtomicInteger instanceCount = new AtomicInteger(0);
+    // Only the published prefix owns pages. Growing the table preserves that prefix until clear or delete.
+    private volatile InstancePage<I>[] pages = emptyPages();
+    private volatile int pageCount;
+    private volatile int instanceCount;
     /**
      * The set of pages whose count changed and thus need their descriptor re-uploaded.
      */
@@ -34,6 +54,10 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
      * The set of pages whose content changed and thus need their instances re-uploaded.
      * Note that we don't re-upload for deletions, as the memory becomes invalid and masked out by the validity bits.
      */
+    // Page zero is the entire instancer for small models. Workers only raise the flag,
+    // and the render thread clears it after their join. Higher pages share a sparse set.
+    private boolean firstPageChanged;
+    private boolean carryFirstPage;
     private final AtomicBitSet contentsChanged = new AtomicBitSet();
     /**
      * The set of pages that are entirely full.
@@ -46,19 +70,24 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
      * but we also don't want to waste work merging into pages that are already empty.
      */
     private final AtomicBitSet mergeablePages = new AtomicBitSet();
-    private final BitSet carriedPages = new BitSet();
-    private final BitSet carryScratch = new BitSet();
+    private final AtomicBitSet carriedPages = new AtomicBitSet();
     private final SlabFactory slabFactory;
-    public ObjectMapping mapping;
+    public AbstractObjectStorage.Mapping mapping;
     /**
-     * Whether a draw blends in submission order: the cull then keeps visible instances in page order.
+     * Whether the culls keep visible instances in page order, for draws that blend in submission order, or
+     * {@link #reversed}.
      */
     boolean ordered;
+    /**
+     * With {@link #ordered}: from the last slot to the first.
+     */
+    boolean reversed;
     int orderedPageOffset = -1;
     int orderedPageVersion = -1;
     private int modelIndex = -1;
     private int baseInstance = -1;
     private @Nullable Slab slabBuffer;
+    private int slabPages;
     // Whether InstancePage#setChanged records indices; set at each upload for the next frame.
     private boolean tracksMoves;
 
@@ -82,8 +111,8 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
     }
 
     @SuppressWarnings("unchecked")
-    private static <I extends Instance> InstancePage<I>[] pageArray(int length) {
-        return new InstancePage[length];
+    private static <I extends Instance> InstancePage<I>[] emptyPages() {
+        return (InstancePage<I>[]) EMPTY_PAGES;
     }
 
     @SuppressWarnings("unchecked")
@@ -124,6 +153,20 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
         return associatedDraws;
     }
 
+    /**
+     * After the last {@link #addDraw}: a block sorted by view depth lists its slots from near to far for the
+     * order-independent insert, unless a draw needs submission order.
+     */
+    void listNearFirst() {
+        if (ordered) return;
+        for (var draw : associatedDraws) reversed |= draw.sortedOrderIndependent();
+        ordered = reversed;
+    }
+
+    void map(AbstractObjectStorage storage) {
+        mapping = storage.createMapping(type);
+    }
+
     public void update(int modelIndex, int baseInstance) {
         this.baseInstance = baseInstance;
 
@@ -134,18 +177,19 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
 
         this.modelIndex = modelIndex;
 
-        var pages = this.pages.get();
-        mapping.updateCount(pages.length);
+        int count = pageCount;
+        var pages = this.pages;
+        mapping.updateCount(count);
 
         if (sameModelIndex) {
-            for (int page = validityChanged.nextSetBit(0); page >= 0 && page < pages.length;
+            for (int page = validityChanged.nextSetBit(0); page >= 0 && page < count;
                  page = validityChanged.nextSetBit(page + 1)) {
-                mapping.updatePage(page, modelIndex, pages[page].valid.get());
+                mapping.updatePage(page, modelIndex, pages[page].valid);
             }
         } else {
             // Need to update all pages since the model index changed.
-            for (int i = 0; i < pages.length; i++) {
-                mapping.updatePage(i, modelIndex, pages[i].valid.get());
+            for (int i = 0; i < count; i++) {
+                mapping.updatePage(i, modelIndex, pages[i].valid);
             }
         }
 
@@ -175,7 +219,7 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
     /**
      * {@code history}: receives this upload's fresh and moved instances; {@code null} drops them.
      */
-    void uploadInstances(SlabPageCopier copier, @Nullable History history) {
+    void uploadInstances(SlabPageCopier copier, @Nullable ObjectHistory history) {
         uploadInstances(copier, false, history);
     }
 
@@ -183,108 +227,139 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
         uploadInstances(copier, carry, null);
     }
 
-    private void uploadInstances(SlabPageCopier copier, boolean carry, @Nullable History history) {
-        // Untracked writes (before history was kept) are unknown: every uploaded instance then counts as moved.
-        boolean tracked = tracksMoves;
-        tracksMoves = history != null;
-        if (carry) {
-            carryScratch.clear();
-            for (int page = contentsChanged.nextSetBit(0); page >= 0; page = contentsChanged.nextSetBit(page + 1)) {
-                carryScratch.set(page);
+    private void markPageChanged(int page) {
+        if (page == 0) {
+            if (!firstPageChanged) {
+                firstPageChanged = true;
             }
-            for (int page = carriedPages.nextSetBit(0); page >= 0; page = carriedPages.nextSetBit(page + 1)) {
-                contentsChanged.set(page);
-            }
-            carriedPages.clear();
-            carriedPages.or(carryScratch);
-        }
-        if (contentsChanged.isEmpty()) {
-            return;
-        }
-
-        var pages = this.pages.get();
-        int lastPage = pages.length - 1;
-
-        prepareUpload(pages);
-
-        long pageBytes = PAGE_SIZE * instanceStride;
-
-        int mappedCount = mapping.pageCount();
-        boolean deferredAny = false;
-
-        int spanStart = contentsChanged.nextSetBit(0);
-        while (spanStart >= 0 && spanStart <= lastPage) {
-            int spanEnd = Math.min(contentsChanged.nextClearBit(spanStart) - 1, lastPage);
-            long srcOff = (long) spanStart * pageBytes;
-            slabBuffer.flushRange(srcOff, (long) (spanEnd - spanStart + 1) * pageBytes);
-
-            for (int page = spanStart; page <= spanEnd; page++) {
-                if (page >= mappedCount) {
-                    deferredAny = true;
-                    continue;
-                }
-                long baseByte = mapping.page2ByteOffset(page);
-                int valid = pages[page].valid.get();
-                int fresh = pages[page].fresh.getAndSet(0) & valid;
-                int moved = history == null ? 0 : (tracked ? pages[page].changed.getAndSet(0) : -1) & valid & ~fresh;
-                if (baseByte < 0 || valid == 0) {
-                    continue;
-                }
-                // Port: culling consumes only valid slots; snapshots need the enclosing live range.
-                int first = Integer.numberOfTrailingZeros(valid);
-                int end = Integer.SIZE - Integer.numberOfLeadingZeros(valid);
-                long offset = first * instanceStride;
-                copier.copyPage(slabBuffer, (long) page * pageBytes + offset, baseByte + offset,
-                        (end - first) * instanceStride);
-                while (history != null && fresh != 0) {
-                    int start = Integer.numberOfTrailingZeros(fresh);
-                    int run = Integer.numberOfTrailingZeros(~(fresh >>> start));
-                    long runOffset = start * instanceStride;
-                    history.fresh(slabBuffer, (long) page * pageBytes + runOffset, baseByte + runOffset,
-                            run * instanceStride);
-                    fresh &= ~(int) (((1L << run) - 1) << start);
-                }
-                if (moved != 0) {
-                    history.moved(baseByte, (int) (instanceStride >> 2), moved);
-                }
-            }
-            spanStart = contentsChanged.nextSetBit(spanEnd + 1);
-        }
-
-        contentsChanged.clear();
-
-        if (deferredAny) {
-            contentsChanged.set(Math.max(mappedCount, 0), pages.length);
+        } else {
+            contentsChanged.set(page);
         }
     }
 
-    private void prepareUpload(InstancePage<I>[] pages) {
+    private void uploadInstances(SlabPageCopier copier, boolean carry, @Nullable ObjectHistory history) {
+        // Writes before history was kept have no per-instance tracking.
+        boolean tracked = tracksMoves;
+        boolean keepHistory = history != null;
+        if (tracked != keepHistory) {
+            tracksMoves = keepHistory;
+        }
+        boolean first = firstPageChanged;
+        if (carry) {
+            first |= carryFirstPage;
+            carryFirstPage = firstPageChanged;
+        }
+        int count = pageCount;
+        if (count > 1 && carry) {
+            contentsChanged.includePrevious(carriedPages);
+        }
+        if (!first && count == 1) {
+            return;
+        }
+        int next = first ? 0 : contentsChanged.nextSetBit(1);
+        if (next < 0) {
+            return;
+        }
+
+        var pages = this.pages;
+        prepareUpload(pages, count);
+        int mapped = mapping.pageCount();
+        if (first && mapped > 0) {
+            firstPageChanged = false;
+            uploadPage(pages[0], copier, history, tracked);
+            if (count == 1) {
+                return;
+            }
+            next = contentsChanged.nextSetBit(1);
+        }
+
+        // Pages added after the mapping update stay dirty until they get a slot.
+        while (next >= 0 && next < mapped) {
+            uploadPage(pages[next], copier, history, tracked);
+            next = contentsChanged.nextSetBit(next + 1);
+        }
+        if (next < 0) {
+            contentsChanged.clear();
+        } else {
+            contentsChanged.clear(0, mapped);
+        }
+    }
+
+    private void uploadPage(InstancePage<I> page, SlabPageCopier copier, @Nullable ObjectHistory history, boolean tracked) {
+        long baseByte = mapping.page2ByteOffset(page.pageNo);
+        // Visual updates and page merges have joined. Plain clears avoid draining the
+        // write-combining buffers between successive mapped uploads.
+        int valid = page.valid;
+        int fresh = page.fresh & valid;
+        page.fresh = 0;
+        int moved = 0;
+        if (history != null) {
+            int changed = tracked ? page.changed : -1;
+            moved = changed & valid & ~fresh;
+            page.changed = 0;
+        }
+        if (baseByte < 0 || valid == 0) {
+            return;
+        }
+        // Port: culling consumes only valid slots; snapshots need the enclosing live range.
+        int first = Integer.numberOfTrailingZeros(valid);
+        int end = Integer.SIZE - Integer.numberOfLeadingZeros(valid);
+        long offset = first * instanceStride;
+        long source = page.slabPtr;
+        copier.copyPage(source + offset, baseByte + offset, (end - first) * instanceStride);
+        if (history == null) return;
+        for (int left = fresh; left != 0; ) {
+            int start = Integer.numberOfTrailingZeros(left);
+            int run = Integer.numberOfTrailingZeros(~(left >>> start));
+            long runOffset = start * instanceStride;
+            history.fresh(source + runOffset, baseByte + runOffset, run * instanceStride);
+            left &= ~(int) (((1L << run) - 1) << start);
+        }
+        if ((moved | fresh) != 0) history.mark(baseByte, (int) (instanceStride >> 2), moved, fresh);
+    }
+
+    private void prepareUpload(InstancePage<I>[] pages, int count) {
         if (slabBuffer == null) {
             slabBuffer = slabFactory.create((long) PAGE_SIZE * instanceStride, INITIAL_BUFFER_PAGES);
         }
         slabBuffer.releaseRetired();
-        boolean grew = slabBuffer.ensureCapacity(pages.length);
-        long pageBytes = (long) PAGE_SIZE * instanceStride;
-        for (InstancePage<I> page : pages) {
-            if (page.transient_) {
-                long mappedPtr = slabBuffer.ptrForPage(page.pageNo);
-                MemoryUtil.memCopy(page.slabPtr, mappedPtr, pageBytes);
-                FlwMemoryTracker.free(page.slabPtr);
-                FlwMemoryTracker._freeCpuMemory(pageBytes);
-                page.slabPtr = mappedPtr;
-                page.transient_ = false;
-            } else if (grew) {
-                page.slabPtr = slabBuffer.ptrForPage(page.pageNo);
+        // Pages only append between clears. Existing pointers change only when the slab moves.
+        if (slabPages == count) {
+            return;
+        }
+        if (slabBuffer.ensureCapacity(count)) {
+            for (int i = 0; i < slabPages; i++) {
+                pages[i].slabPtr = slabBuffer.ptrForPage(i);
             }
+        }
+        long pageBytes = (long) PAGE_SIZE * instanceStride;
+        for (int i = slabPages; i < count; i++) {
+            InstancePage<I> page = pages[i];
+            long mappedPtr = slabBuffer.ptrForPage(i);
+            MemoryUtil.memCopy(page.slabPtr, mappedPtr, pageBytes);
+            FlwMemoryTracker.free(page.slabPtr);
+            FlwMemoryTracker._freeCpuMemory(pageBytes);
+            page.slabPtr = mappedPtr;
+            page.transient_ = false;
+        }
+        slabPages = count;
+    }
+
+    @Override
+    public void resetMotionHistory() {
+        for (int i = 0; i < pageCount; i++) {
+            var page = pages[i];
+            page.fresh = page.valid;
         }
     }
 
     @Override
     public void parallelUpdate() {
-        var pages = this.pages.get();
+        int count = pageCount;
+        var pages = this.pages;
 
         // Clear the tail so we don't have to worry about out of bounds access.
-        mergeablePages.clear(pages.length, mergeablePages.currentCapacity());
+        mergeablePages.clear(count, mergeablePages.currentCapacity());
 
         int page = 0;
         while (mergeablePages.cardinality() > 1) {
@@ -310,10 +385,7 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
             draw.delete();
         }
 
-        for (InstancePage<I> page : pages.getAndSet(pageArray(0))) {
-            page.dispose();
-        }
-
+        disposePages();
         freeGlResources();
 
         if (mapping != null) {
@@ -399,95 +471,71 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
     }
 
     private void addInner(I instance, InstanceHandleImpl<I> handle, long source) {
-        // Outer loop:
-        // - try to find an empty space
-        // - or grow the page array if we can't
-        // - add the instance to the new page, or try again
         while (true) {
-            var pages = this.pages.get();
+            // Read the count first. A newer table also contains every page in this snapshot.
+            int count = pageCount;
+            var pages = this.pages;
 
             // First, try to find a page with space.
-            for (int i = fullPages.nextClearBit(0); i < pages.length; i = fullPages.nextClearBit(i + 1)) {
+            for (int i = fullPages.nextClearBit(0); i < count; i = fullPages.nextClearBit(i + 1)) {
                 // It may have been filled in while we were searching, but hopefully not.
                 if (pages[i].add(instance, handle, source)) {
                     return;
                 }
             }
 
-            // If we're here, all other pages are full
-            // If we hit this on the second iteration of the outer loop then `pages` is once again full.
-            var desiredLength = pages.length + 1;
-
-            // Inner loop: grow the page array. This is very similar to the logic in AtomicBitSet.
-            while (pages.length < desiredLength) {
-                // Thread safety: segments contains all pages from the currently visible pages, plus extra.
-                // all pages in the currently visible pages are canonical and will not change.
-                // Can't just `new InstancePage[]` because it has a generic parameter.
-                InstancePage<I>[] newPages = pageArray(desiredLength);
-
-                System.arraycopy(pages, 0, newPages, 0, pages.length);
-                InstancePage<I> appended = new InstancePage<>(this, pages.length);
-                newPages[pages.length] = appended;
-
-                // because we are using a compareAndSet, if this thread "wins the race" and successfully sets this variable, then the new page becomes canonical.
-                if (this.pages.compareAndSet(pages, newPages)) {
-                    pages = newPages;
-                } else {
-                    appended.dispose();
-                    // If we "lose the race" and are growing the AtomicBitset segments larger,
-                    // then we will gather the new canonical pages from the update which we missed on the next iteration of this loop.
-                    // The new page will be discarded and never seen again.
-                    pages = this.pages.get();
-                }
-            }
-
-            // Shortcut: try to add the instance to the last page.
-            // Technically we could just let the outer loop go again, but that
-            // involves a good bit of work just to likely get back here.
-            if (pages[pages.length - 1].add(instance, handle, source)) {
+            if (growPages(count).add(instance, handle, source)) {
                 return;
             }
-            // It may be the case that many other instances were added in the same instant.
-            // We can still lose this race, though it is very unlikely.
         }
+    }
+
+    // Serialize only growth so workers racing to append share one allocation, including its native storage.
+    private synchronized InstancePage<I> growPages(int observedCount) {
+        int count = pageCount;
+        if (count != observedCount) {
+            return pages[count - 1];
+        }
+        var table = pages;
+        if (count == table.length) {
+            table = Arrays.copyOf(table, Math.max(1, count * 2));
+            pages = table;
+        }
+        var page = new InstancePage<>(this, count);
+        table[count] = page;
+        pageCount = count + 1;
+        return page;
     }
 
     public int modelVertexCount() {
         return modelVertexCount;
     }
 
-    int strideUints() {
+    public int strideUints() {
         return (int) (instanceStride >> 2);
     }
 
     @Override
     public int instanceCount() {
-        return instanceCount.get();
+        return instanceCount;
     }
 
-    /**
-     * The previous frame's objects (shaderpack motion vectors), fed during {@link #uploadInstances}.
-     */
-    interface History {
-        /**
-         * Instances new at their object offset since their page's last upload (added, revealed, stolen, merged):
-         * their previous-frame data is this frame's.
-         */
-        void fresh(Slab slab, long srcByteOffset, long dstByteOffset, long byteSize);
-
-        /**
-         * {@code mask}: the instances of the page at {@code pageByteOffset} written since last frame at an unchanged
-         * offset.
-         */
-        void moved(long pageByteOffset, int strideUints, int mask);
+    private void disposePages() {
+        int count = pageCount;
+        var retired = pages;
+        pageCount = 0;
+        pages = emptyPages();
+        for (int i = 0; i < count; i++) {
+            retired[i].dispose();
+        }
+        slabPages = 0;
+        firstPageChanged = false;
+        carryFirstPage = false;
     }
 
     @Override
     public void clear() {
-        InstancePage<I>[] old = pages.getAndSet(pageArray(0));
-        for (InstancePage<I> page : old) {
-            page.dispose();
-        }
+        disposePages();
         contentsChanged.clear();
         validityChanged.clear();
         fullPages.clear();
@@ -511,15 +559,15 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
         /**
          * A bitset describing which indices in the instances/handles arrays contain live instances.
          */
-        private final AtomicInteger valid;
+        private volatile int valid;
         /**
          * Indices whose occupant changed since the page's last upload.
          */
-        private final AtomicInteger fresh = new AtomicInteger();
+        private int fresh;
         /**
          * Indices passed to {@link #setChanged} since the page's last upload, while {@link #tracksMoves}.
          */
-        private final AtomicInteger changed = new AtomicInteger();
+        private int changed;
         long slabPtr;
         boolean transient_;
 
@@ -531,7 +579,6 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
             transient_ = true;
             instances = instanceArray();
             handles = handleArray();
-            valid = new AtomicInteger(0);
         }
 
         private void dispose() {
@@ -553,7 +600,7 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
             // Thread safety: we loop until we either win the race and add the given instance, or we
             // run out of space because other threads trying to add at the same time.
             while (true) {
-                int currentValue = valid.get();
+                int currentValue = valid;
                 if (isFull(currentValue)) {
                     // The page is full, must search elsewhere
                     return false;
@@ -565,19 +612,19 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
                 int newValue = currentValue | (1 << index);
 
                 // if no other thread has modified the value since we read it, we won the race and we are done.
-                if (valid.compareAndSet(currentValue, newValue)) {
+                if (VALID.compareAndSet(this, currentValue, newValue)) {
                     instances[index] = instance;
                     handles[index] = handle;
                     long destination = slabPtr + (long) index * parent.instanceStride;
                     if (source == 0) parent.type.seed().accept(destination);
                     else MemoryUtil.memCopy(source, destination, parent.type.layout().byteSize());
-                    fresh.accumulateAndGet(1 << index, (bits, bit) -> bits | bit);
+                    FRESH.getAndBitwiseOr(this, 1 << index);
 
                     handle.state = this;
                     // Handle index is unique amongst all pages of this instancer.
                     handle.index = local2HandleIndex(index);
 
-                    parent.contentsChanged.set(pageNo);
+                    parent.markPageChanged(pageNo);
                     parent.validityChanged.set(pageNo);
                     // The page is now full, mark it so in the bitset.
                     // This is safe because only one bit position changes at a time.
@@ -586,9 +633,13 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
                     }
                     if (isMergeable(newValue)) {
                         parent.mergeablePages.set(pageNo);
+                        if (parent.pageCount > 1) {
+                            parent.requestCompaction();
+                        }
                     }
 
-                    parent.instanceCount.incrementAndGet();
+                    INSTANCE_COUNT.getAndAdd(parent, 1);
+                    parent.recreate.drawManager().instancePagesChanged();
                     return true;
                 }
             }
@@ -601,9 +652,9 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
         @Override
         public InstanceHandleImpl.State<I> setChanged(int index) {
             if (parent.tracksMoves) {
-                changed.accumulateAndGet(1 << (index & PAGE_MASK), (bits, bit) -> bits | bit);
+                CHANGED.getAndBitwiseOr(this, 1 << (index & PAGE_MASK));
             }
-            parent.contentsChanged.set(pageNo);
+            parent.markPageChanged(pageNo);
             return this;
         }
 
@@ -642,17 +693,23 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
             handles[localIndex] = null;
 
             while (true) {
-                int currentValue = valid.get();
+                int currentValue = valid;
                 int newValue = currentValue & ~(1 << localIndex);
 
-                if (valid.compareAndSet(currentValue, newValue)) {
+                if (VALID.compareAndSet(this, currentValue, newValue)) {
                     parent.validityChanged.set(pageNo);
                     if (isMergeable(newValue)) {
                         parent.mergeablePages.set(pageNo);
+                        if (parent.pageCount > 1) {
+                            parent.requestCompaction();
+                        }
                     }
                     // Set full page last so that other threads don't race to set the other bitsets.
                     parent.fullPages.clear(pageNo);
-                    parent.instanceCount.decrementAndGet();
+                    parent.recreate.drawManager().instancePagesChanged();
+                    if ((int) INSTANCE_COUNT.getAndAdd(parent, -1) == 1) {
+                        parent.recreate.drawManager().instancerEmptied();
+                    }
                     break;
                 }
             }
@@ -666,7 +723,7 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
         private void takeFrom(InstancePage<I> other) {
             // Fill the holes in this page with instances from the other page.
 
-            int valid = this.valid.get();
+            int valid = this.valid;
 
             if (isFull(valid)) {
                 // We got filled after being marked mergeable, nothing to do
@@ -674,7 +731,7 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
                 return;
             }
 
-            int otherValid = other.valid.get();
+            int otherValid = other.valid;
 
             for (int i = 0; i < PAGE_SIZE; i++) {
                 int mask = 1 << i;
@@ -695,7 +752,7 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
                 MemoryUtil.memCopy(other.slabPtr + (long) i * parent.instanceStride,
                         slabPtr + (long) writePos * parent.instanceStride,
                         parent.instanceStride);
-                fresh.accumulateAndGet(1 << writePos, (bits, bit) -> bits | bit);
+                FRESH.getAndBitwiseOr(this, 1 << writePos);
 
                 // Clear out the other page.
                 otherValid &= ~mask;
@@ -711,20 +768,21 @@ public class IndirectInstancer<I extends Instance> extends AbstractInstancer<I> 
                 }
             }
 
-            this.valid.set(valid);
-            other.valid.set(otherValid);
+            this.valid = valid;
+            other.valid = otherValid;
 
             // If the other page was quite empty we may still be mergeable.
             parent.mergeablePages.set(pageNo, isMergeable(valid));
 
             // We definitely changed the contents and validity of this page.
-            parent.contentsChanged.set(pageNo);
+            parent.markPageChanged(pageNo);
             parent.validityChanged.set(pageNo);
 
             // The other page will end up empty, so the validity changes and it's no longer mergeable.
             // Also clear the changed bit so we don't re-upload the instances.
             parent.contentsChanged.clear(other.pageNo);
             parent.validityChanged.set(other.pageNo);
+            parent.recreate.drawManager().instancePagesChanged();
             parent.mergeablePages.clear(other.pageNo);
 
             if (isFull(valid)) {

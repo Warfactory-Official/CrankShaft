@@ -13,6 +13,9 @@ layout(std430, binding = 5) coherent buffer FlwLightHeads { uint flw_lightHeads[
 layout(std430, binding = _FLW_SNAPSHOT_BINDING) buffer FlwCaptureDepth { float flw_captureDepth[]; };
 
 void main() {
+#ifndef FLW_LAYER_NO_LIGHTS
+    _FLW_REAR_CLEAR
+#endif
     if (!flw_oitActive) return;
     uvec2 pixel = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(pixel, uvec2(screenSize)))) return;

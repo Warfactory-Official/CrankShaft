@@ -1,0 +1,12 @@
+{
+  "client": [
+    "ExtendedShaderMixin",
+    "FallbackVisibleChunkCollectorMixin",
+    "GlLooseUniformBindingsMixin",
+    "RenderBackendMixin",
+    "ShadowForestScopeMixin",
+    "ShadowQueuedSectionStorageAccessor",
+    "ShadowRenderRegionAccessor",
+    "ShadowSectionTreeMixin"
+  ]
+}

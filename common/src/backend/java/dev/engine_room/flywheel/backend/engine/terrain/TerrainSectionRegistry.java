@@ -7,9 +7,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.lib.memory.MemoryBlock;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
-import it.unimi.dsi.fastutil.longs.Long2LongMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
-import it.unimi.dsi.fastutil.longs.LongIterator;
 import net.caffeinemc.mods.sodium.client.render.chunk.data.SectionRenderDataUnsafe;
 import net.caffeinemc.mods.sodium.client.render.chunk.region.RenderRegion;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
@@ -20,7 +18,11 @@ import org.lwjgl.system.MemoryUtil;
 import java.util.Arrays;
 import java.util.function.IntConsumer;
 
-public final class TerrainSectionRegistry implements TerrainSectionListener {
+public final class TerrainSectionRegistry {
+    private static volatile @Nullable TerrainSectionRegistry published;
+    // Region frees must reach the registry while the takeover is unpublished.
+    private static volatile @Nullable TerrainSectionRegistry attached;
+
     static final int SECTION_DATA_STRIDE = 48;
     static final int REGION_SIZE = RenderRegion.REGION_SIZE;
     static final int GEOMETRY_MASK_WORDS = REGION_SIZE / Integer.SIZE;
@@ -31,6 +33,8 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
     private static final int PENDING_WORDS = REGION_SIZE / Long.SIZE;
     private static final int METADATA_REGION_ID_CAP = 65_536;
     private static final int FLOAT_ONE_BITS = Float.floatToRawIntBits(1.0f);
+    // Milliseconds; the chunk fade option ends at two seconds.
+    private static final int FADE_DURATION_BITS = 16;
     private final TerrainResidentBuffers buffers;
     /**
      * Persistent region-id-keyed SectionRenderData mirror (indexed {@code regionId * REGION_SIZE + s}), bound at
@@ -45,10 +49,10 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
     private final TerrainResidentBuffer translucentVisBuffer;
 
     /**
-     * ACTIVE mid-fade sections only (key {@code regionId<<8 | s} == the vis buffer index).
+     * ACTIVE mid-fade sections only (key {@code regionId<<8 | s} == the vis buffer index). The value is the start time
+     * above {@link #FADE_DURATION_BITS} bits of duration, never zero: only positive durations are seeded.
      */
-    private final Long2LongMap activeFadeFirstSeen = new Long2LongOpenHashMap();
-    private final Long2LongMap activeFadeDuration = new Long2LongOpenHashMap();
+    private final Long2LongOpenHashMap activeFades = new Long2LongOpenHashMap();
     private final MemoryBlock visScratch = MemoryBlock.malloc(Float.BYTES);
     private final MemoryBlock slotScratch = MemoryBlock.malloc(Integer.BYTES);
     private final int[][] presentMaskShadow = {new int[0], new int[0]};
@@ -80,14 +84,22 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
     private IntConsumer regionFreedListener;
 
     public TerrainSectionRegistry(TerrainResidentBuffers buffers) {
+        this(buffers, 0);
+    }
+
+    public TerrainSectionRegistry(TerrainResidentBuffers buffers, int initialRegions) {
         this.buffers = buffers;
         sectionDataMirrors = new TerrainResidentBuffer[]{buffers.createMirror(
                 SECTION_DATA_STRIDE), buffers.createMirror(SECTION_DATA_STRIDE)};
         presentMaskBuffers = new TerrainResidentBuffer[]{buffers.createDynamic(), buffers.createDynamic()};
-        sectionVisBuffers = new TerrainResidentBuffer[]{buffers.createDynamic(), buffers.createDynamic()};
+        sectionVisBufferSize = (long) initialRegions * REGION_SIZE * VISIBILITY_STRIDE;
+        sectionVisBuffers = new TerrainResidentBuffer[]{buffers.createDynamic(sectionVisBufferSize),
+                buffers.createDynamic(sectionVisBufferSize)};
         translucentSectionDataMirror = buffers.createMirror(SECTION_DATA_STRIDE);
-        translucentVisBuffer = buffers.createDynamic();
-        TerrainSectionListener.attach(this);
+        translucentVisBufferSize = (long) initialRegions * REGION_SIZE * Float.BYTES;
+        translucentVisBuffer = buffers.createDynamic(translucentVisBufferSize);
+        if (initialRegions > 0) translucentVisBuffer.clearRange(0, translucentVisBufferSize, FLOAT_ONE_BITS);
+        attached = this;
     }
 
     private static boolean anyWordSet(int[] shadow, int base) {
@@ -148,16 +160,25 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
         return grown;
     }
 
+    public static @Nullable TerrainSectionRegistry published() {
+        return published;
+    }
+
+    public static @Nullable TerrainSectionRegistry attached() {
+        return attached;
+    }
+
     /**
-     * Publish as the live {@link TerrainSectionListener#published()} handle the Sodium lifecycle hooks gate on;
-     * idempotent.
+     * Publish as the live {@link #published()} handle the Sodium lifecycle hooks gate on; idempotent.
      */
     public void publish() {
-        TerrainSectionListener.publish(this);
+        published = this;
     }
 
     public void unpublish() {
-        TerrainSectionListener.unpublish(this);
+        if (published == this) {
+            published = null;
+        }
     }
 
     public void setRegionFreedListener(IntConsumer listener) {
@@ -218,14 +239,12 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
         return word < shadow.length && (shadow[word] & (1 << (s & 31))) != 0;
     }
 
-    @Override
     public void markSection(RenderRegion region, int localIndex) {
         // pend() may grow pendingSections: index first.
         int base = pend(region);
         pendingSections[base + (localIndex >>> 6)] |= 1L << localIndex;
     }
 
-    @Override
     public void markRegion(RenderRegion region) {
         int base = pend(region);
         Arrays.fill(pendingSections, base, base + PENDING_WORDS, -1L);
@@ -431,6 +450,10 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
         return translucentRegionIndexCountSum[regionId];
     }
 
+    int translucentPresentWord(int regionId, int word) {
+        return translucentPresentMaskShadow[regionId * GEOMETRY_MASK_WORDS + word];
+    }
+
     public int translucentSectionDataHandle() {
         return translucentSectionDataMirror.handle();
     }
@@ -459,35 +482,31 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
      * Whether any translucent section is mid-fade (skips the whole fading MDI stream otherwise).
      */
     public boolean hasActiveFades() {
-        return !activeFadeFirstSeen.isEmpty();
+        return !activeFades.isEmpty();
     }
 
     public float sectionFadeVisibility(int regionId, int s, long now) {
-        long key = ((long) regionId << 8) | (s & 0xFFL);
-        if (!activeFadeFirstSeen.containsKey(key)) {
-            return 1.0f;
-        }
-        long fadeMs = activeFadeDuration.get(key);
-        return fadeMs <= 0L ? 1.0f : Math.clamp((float) (now - activeFadeFirstSeen.get(key)) / (float) fadeMs, 0.0f,
-                1.0f);
+        long fade = activeFades.get(((long) regionId << 8) | (s & 0xFFL));
+        return fade == 0L ? 1.0f : fadeVisibility(fade, now);
+    }
+
+    private static float fadeVisibility(long fade, long now) {
+        long start = fade >> FADE_DURATION_BITS;
+        long duration = fade & (1L << FADE_DURATION_BITS) - 1L;
+        return Math.clamp((float) (now - start) / (float) duration, 0.0f, 1.0f);
     }
 
     public void updateTranslucentFades(long now) {
-        if (activeFadeFirstSeen.isEmpty()) {
+        if (activeFades.isEmpty()) {
             return;
         }
-        LongIterator it = activeFadeFirstSeen.keySet().iterator();
-        while (it.hasNext()) {
-            long key = it.nextLong();
-            long firstSeen = activeFadeFirstSeen.get(key);
-            long fadeMs = activeFadeDuration.get(key);
-            int regionId = (int) (key >>> 8);
-            int s = (int) (key & 0xFFL);
-            float vis = fadeMs <= 0L ? 1.0f : Math.clamp((float) (now - firstSeen) / (float) fadeMs, 0.0f, 1.0f);
-            writeTranslucentVis(regionId, s, vis);
+        for (var it = activeFades.long2LongEntrySet().fastIterator(); it.hasNext(); ) {
+            var fade = it.next();
+            long key = fade.getLongKey();
+            float vis = fadeVisibility(fade.getLongValue(), now);
+            writeTranslucentVis((int) (key >>> 8), (int) (key & 0xFFL), vis);
             if (vis >= 1.0f) {
                 it.remove();
-                activeFadeDuration.remove(key);
             }
         }
     }
@@ -652,26 +671,20 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
         if (fadeMs <= 0L) {
             return;
         }
-        long key = ((long) regionId << 8) | (s & 0xFFL);
-        activeFadeFirstSeen.put(key, Util.getMillis());
-        activeFadeDuration.put(key, fadeMs);
+        activeFades.put(((long) regionId << 8) | (s & 0xFFL), Util.getMillis() << FADE_DURATION_BITS | fadeMs);
     }
 
     private void dropActiveFade(int regionId, int s) {
-        long key = ((long) regionId << 8) | (s & 0xFFL);
-        activeFadeFirstSeen.remove(key);
-        activeFadeDuration.remove(key);
+        activeFades.remove(((long) regionId << 8) | (s & 0xFFL));
     }
 
     private void pruneActiveFadeRegion(int regionId) {
-        if (activeFadeFirstSeen.isEmpty()) {
+        if (activeFades.isEmpty()) {
             return;
         }
         long base = (long) regionId << 8;
         for (int s = 0; s < REGION_SIZE; s++) {
-            long key = base | s;
-            activeFadeFirstSeen.remove(key);
-            activeFadeDuration.remove(key);
+            activeFades.remove(base | s);
         }
     }
 
@@ -766,8 +779,10 @@ public final class TerrainSectionRegistry implements TerrainSectionListener {
     }
 
     public void delete() {
-        TerrainSectionListener.unpublish(this);
-        TerrainSectionListener.detach(this);
+        unpublish();
+        if (attached == this) {
+            attached = null;
+        }
         for (TerrainResidentBuffer mirror : sectionDataMirrors) {
             mirror.delete();
         }

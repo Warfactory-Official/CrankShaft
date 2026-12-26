@@ -2,7 +2,6 @@ package dev.engine_room.vanillin.visuals;
 
 import dev.engine_room.flywheel.api.instance.Instance;
 import dev.engine_room.flywheel.api.material.Material;
-import dev.engine_room.flywheel.api.visual.FarVisual;
 import dev.engine_room.flywheel.api.visual.FarVisualState;
 import dev.engine_room.flywheel.api.visualization.VisualizationContext;
 import dev.engine_room.flywheel.lib.material.CutoutShaders;
@@ -10,9 +9,8 @@ import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.lib.model.part.InstanceTree;
 import dev.engine_room.flywheel.lib.model.part.ModelTree;
 import dev.engine_room.flywheel.lib.model.part.ModelTrees;
-import dev.engine_room.flywheel.lib.visual.AbstractBlockEntityVisual;
 import dev.engine_room.flywheel.lib.visual.FarVisualStates;
-import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
+import dev.engine_room.flywheel.lib.visual.TickInterpolatedVisual;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.geom.ModelLayers;
 import net.minecraft.client.renderer.Sheets;
@@ -21,12 +19,11 @@ import net.minecraft.client.resources.model.sprite.SpriteId;
 import net.minecraft.util.Mth;
 import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
-import org.joml.Matrix4f;
 
 import java.util.Set;
 import java.util.function.Consumer;
 
-public class ShulkerBoxVisual extends AbstractBlockEntityVisual<ShulkerBoxBlockEntity> implements SimpleDynamicVisual, FarVisual {
+public class ShulkerBoxVisual extends ModelTreeBlockEntityVisual<ShulkerBoxBlockEntity> implements TickInterpolatedVisual {
     private static final Material MATERIAL = SimpleMaterial.builder()
                                                            .cutout(CutoutShaders.ONE_TENTH)
                                                            .texture(Sheets.SHULKER_SHEET)
@@ -38,8 +35,6 @@ public class ShulkerBoxVisual extends AbstractBlockEntityVisual<ShulkerBoxBlockE
     private final ModelTree model;
     private final InstanceTree instances;
     private final InstanceTree lid;
-
-    private final Matrix4f initialPose;
 
     private float lastProgress = Float.NaN;
     private int packedLight;
@@ -62,10 +57,21 @@ public class ShulkerBoxVisual extends AbstractBlockEntityVisual<ShulkerBoxBlockE
         instances = InstanceTree.create(instancerProvider(), model);
         lid = instances.childOrThrow("lid");
 
-        initialPose = ContainerVisualModels.shulkerPose(blockState, getVisualPosition());
+        ContainerVisualModels.shulkerPose(blockState, visualPos, initialPose);
         applyTransform(partialTick);
     }
 
+    @Override
+    protected void rebaseModel(float partialTick) {
+        ContainerVisualModels.shulkerPose(blockState, visualPos, initialPose);
+        instances.rebase(initialPose);
+        applyTransform(partialTick);
+    }
+
+    @Override
+    public boolean needsFrame() {
+        return lastProgress != blockEntity.getProgress(0f) || lastProgress != blockEntity.getProgress(1f);
+    }
 
     @Override
     public void beginFrame(Context context) {

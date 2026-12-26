@@ -36,6 +36,7 @@
     "VkMipmapHeapMixin",
     "VkShaderBindingsMixin",
     "VkShaderCacheMixin",
+    "VkStorageBufferUsageMixin",
     "VkStorageHeapMixin",
     "VkTextureTableLayoutMixin"
   ]

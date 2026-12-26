@@ -6,6 +6,7 @@ import dev.engine_room.flywheel.backend.gl.buffer.GlBuffer;
 import dev.engine_room.flywheel.backend.lighting.LightDataCollector;
 import dev.engine_room.flywheel.backend.lighting.LightLut;
 import dev.engine_room.flywheel.backend.lighting.LightPacking;
+import dev.engine_room.flywheel.lib.task.ConditionalPlan;
 import dev.engine_room.flywheel.lib.task.SimplePlan;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.Long2IntMap;
@@ -47,7 +48,7 @@ public class LightStorage {
         arena = new CpuArena(SECTION_SIZE_BYTES, DEFAULT_ARENA_CAPACITY_SECTIONS);
         section2ArenaIndex = new Long2IntOpenHashMap();
         section2ArenaIndex.defaultReturnValue(INVALID_SECTION);
-        collector = LightDataCollector.of(level);
+        collector = new LightDataCollector(level);
     }
 
     public LevelAccessor level() {
@@ -69,47 +70,46 @@ public class LightStorage {
     }
 
     public <C> Plan<C> createFramePlan() {
-        return SimplePlan.of(() -> {
-            if (updatedSections.isEmpty() && requestedSections == null) {
-                return;
-            }
+        return ConditionalPlan.<C>on(() -> requestedSections != null || !updatedSections.isEmpty())
+                              .then(SimplePlan.of(this::collectUpdates));
+    }
 
-            removeUnusedSections();
+    private void collectUpdates() {
+        removeUnusedSections();
 
-            // Start building the set of sections we need to collect this frame.
-            LongSet sectionsToCollect;
-            if (requestedSections == null) {
-                // If none were requested, then we need to collect all sections that received updates.
-                sectionsToCollect = new LongOpenHashSet();
-            } else {
-                // If we did receive a new set of requested sections, we only
-                // need to collect the sections that weren't yet tracked.
-                sectionsToCollect = new LongOpenHashSet(requestedSections);
-                sectionsToCollect.removeAll(section2ArenaIndex.keySet());
-            }
+        // Start building the set of sections we need to collect this frame.
+        LongSet sectionsToCollect;
+        if (requestedSections == null) {
+            // If none were requested, then we need to collect all sections that received updates.
+            sectionsToCollect = new LongOpenHashSet();
+        } else {
+            // If we did receive a new set of requested sections, we only
+            // need to collect the sections that weren't yet tracked.
+            sectionsToCollect = new LongOpenHashSet(requestedSections);
+            sectionsToCollect.removeAll(section2ArenaIndex.keySet());
+        }
 
-            // updatedSections contains all sections that received light updates,
-            // but we only care about its intersection with our tracked sections.
-            for (long updatedSection : updatedSections) {
-                // Since sections contain the border light of their neighbors, we need to collect the neighbors as well.
-                for (int x = -1; x <= 1; x++) {
-                    for (int y = -1; y <= 1; y++) {
-                        for (int z = -1; z <= 1; z++) {
-                            long section = SectionPos.offset(updatedSection, x, y, z);
-                            if (section2ArenaIndex.containsKey(section)) {
-                                sectionsToCollect.add(section);
-                            }
+        // updatedSections contains all sections that received light updates,
+        // but we only care about its intersection with our tracked sections.
+        for (long updatedSection : updatedSections) {
+            // Since sections contain the border light of their neighbors, we need to collect the neighbors as well.
+            for (int x = -1; x <= 1; x++) {
+                for (int y = -1; y <= 1; y++) {
+                    for (int z = -1; z <= 1; z++) {
+                        long section = SectionPos.offset(updatedSection, x, y, z);
+                        if (section2ArenaIndex.containsKey(section)) {
+                            sectionsToCollect.add(section);
                         }
                     }
                 }
             }
+        }
 
-            // Now actually do the collection.
-            sectionsToCollect.forEach(this::collectSection);
+        // Now actually do the collection.
+        sectionsToCollect.forEach(this::collectSection);
 
-            updatedSections.clear();
-            requestedSections = null;
-        });
+        updatedSections.clear();
+        requestedSections = null;
     }
 
     private void removeUnusedSections() {

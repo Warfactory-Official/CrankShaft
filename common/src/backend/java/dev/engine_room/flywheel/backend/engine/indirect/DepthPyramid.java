@@ -14,6 +14,7 @@ import org.lwjgl.opengl.*;
 
 public class DepthPyramid {
     private static final long PLACEHOLDER_BYTES = 4L;
+    private static final float[] PLACEHOLDER_DEPTH = {0.0f};
     private final IndirectPrograms programs;
     public int pyramidTextureId = -1;
     private int placeholderTextureId = -1;
@@ -144,7 +145,7 @@ public class DepthPyramid {
             GL45.glTextureStorage2D(placeholderTextureId, 1, GL30.GL_R32F, 1, 1);
             FlwMemoryTracker._allocGpuMemory(PLACEHOLDER_BYTES);
             GL45.glTextureSubImage2D(placeholderTextureId, 0, 0, 0, 1, 1,
-                    GL11.GL_RED, GL11.GL_FLOAT, new float[]{0.0f});
+                    GL11.GL_RED, GL11.GL_FLOAT, PLACEHOLDER_DEPTH);
             GL45.glTextureParameteri(placeholderTextureId, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
             GL45.glTextureParameteri(placeholderTextureId, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
             GL45.glTextureParameteri(placeholderTextureId, GL14.GL_TEXTURE_COMPARE_MODE, GL11.GL_NONE);

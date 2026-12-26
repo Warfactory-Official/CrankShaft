@@ -33,11 +33,11 @@ public final class BlockModelBuilder {
     }
 
     public static Model build(BlockState state, int cullMask, long seed, BlockMaterialFunction materialFunc) {
-        EnumMap<ChunkSectionLayer, BakedMesh> meshes = BakedModelBufferer.INSTANCE.bufferBlock(state, cullMask, seed);
+        EnumMap<ChunkSectionLayer, BakedMesh> meshes = BakedModelBufferer.bufferBlock(state, cullMask, seed);
         return ModelUtil.buildModel(meshes, materialFunc);
     }
 
     public static Model buildMovingBlock(MovingBlockRenderState renderState) {
-        return ModelUtil.buildModel(BakedModelBufferer.INSTANCE.bufferMovingBlock(renderState), ModelUtil::getMaterial);
+        return ModelUtil.buildModel(BakedModelBufferer.bufferMovingBlock(renderState), ModelUtil::getMaterial);
     }
 }

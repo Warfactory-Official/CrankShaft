@@ -8,6 +8,7 @@ import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 
 import static dev.engine_room.flywheel.backend.engine.EngineConstants.*;
 
@@ -25,10 +26,12 @@ public abstract class BaseInstancer<I extends Instance> extends AbstractInstance
     protected int freshFrom = Integer.MAX_VALUE;
 
     protected final long instanceStride;
-    // Set on worker threads at allocation time, cleared on the render thread after migration.
+    private static final long[] EMPTY_BLOCKS = new long[0];
+    // Only the active prefix owns native storage. Workers append under lock and publish
+    // the table before handing the instance to its visual.
     protected final AtomicBitSet transientPages = new AtomicBitSet();
-    // Volatile so worker-thread setters see grow events without needing the lock.
-    protected volatile long[] slabBlocks = new long[0];
+    protected volatile long[] slabBlocks = EMPTY_BLOCKS;
+    private int slabBlockCount;
     // Plain (non-volatile) on purpose: written only by the render thread, read by workers in ensureSlabBlock --
     // the executor queue publishes the write happens-before. Out-of-plan callers must make this volatile.
     protected @Nullable HostSlab slabBuffer;
@@ -44,61 +47,53 @@ public abstract class BaseInstancer<I extends Instance> extends AbstractInstance
     }
 
     protected final void ensureSlabBlock(int index) {
-        int pageIdx = index >>> LOG_2_PAGE_SIZE;
-        long[] cur = slabBlocks;
-        if (pageIdx < cur.length) {
+        int page = index >>> LOG_2_PAGE_SIZE;
+        if (page < slabBlockCount) {
             return;
         }
-        long[] next = new long[pageIdx + 1];
-        System.arraycopy(cur, 0, next, 0, cur.length);
+
+        long[] blocks = slabBlocks;
+        if (page >= blocks.length) {
+            blocks = Arrays.copyOf(blocks, Math.max(page + 1, blocks.length * 2));
+        }
         HostSlab buf = slabBuffer;
         long pageBytes = (long) PAGE_SIZE * instanceStride;
-        for (int p = cur.length; p <= pageIdx; p++) {
+        for (int p = slabBlockCount; p <= page; p++) {
             if (buf != null && p < buf.pageCapacity()) {
-                next[p] = buf.ptrForPage(p);
+                blocks[p] = buf.ptrForPage(p);
             } else {
-                next[p] = FlwMemoryTracker.calloc(PAGE_SIZE, instanceStride);
+                blocks[p] = FlwMemoryTracker.calloc(PAGE_SIZE, instanceStride);
                 FlwMemoryTracker._allocCpuMemory(pageBytes);
                 transientPages.set(p);
             }
         }
-        slabBlocks = next;
+        slabBlockCount = page + 1;
+        slabBlocks = blocks;
     }
 
     protected final @Nullable HostSlab prepareUpload() {
-        long[] cur = slabBlocks;
-        if (cur.length == 0) {
+        if (slabBlockCount == 0) {
             return slabBuffer;
         }
         ensureSlabBufferInitialized();
         HostSlab buf = slabBuffer;
-        // Safe: GPU and workers from the resize frame are done.
+        // Workers have joined. Remap the existing table before the next frame can use it.
         buf.releaseRetired();
-        boolean grew = buf.ensureCapacity(cur.length);
-        long pageBytes = (long) PAGE_SIZE * instanceStride;
-
-        long[] updated = grew ? cur.clone() : null;
-        boolean anyTransient = !transientPages.isEmpty();
-        if (grew || anyTransient) {
-            for (int p = 0; p < cur.length; p++) {
+        boolean grew = buf.ensureCapacity(slabBlockCount);
+        if (grew || !transientPages.isEmpty()) {
+            long[] blocks = slabBlocks;
+            long pageBytes = (long) PAGE_SIZE * instanceStride;
+            for (int p = 0; p < slabBlockCount; p++) {
                 long mappedPtr = buf.ptrForPage(p);
                 if (transientPages.get(p)) {
-                    long heapPtr = cur[p];
+                    long heapPtr = blocks[p];
                     MemoryUtil.memCopy(heapPtr, mappedPtr, pageBytes);
                     FlwMemoryTracker.free(heapPtr);
                     FlwMemoryTracker._freeCpuMemory(pageBytes);
-                    transientPages.clear(p);
-                    if (updated == null) {
-                        updated = cur.clone();
-                    }
-                    updated[p] = mappedPtr;
-                } else if (grew) {
-                    updated[p] = mappedPtr;
                 }
+                blocks[p] = mappedPtr;
             }
-            if (updated != null) {
-                slabBlocks = updated;
-            }
+            transientPages.clear();
         }
         return buf;
     }
@@ -249,20 +244,22 @@ public abstract class BaseInstancer<I extends Instance> extends AbstractInstance
             return;
         }
         deleted.set(index);
+        requestCompaction();
     }
 
     @Override
     public void clear() {
         long[] blocks = slabBlocks;
         long pageBytes = (long) PAGE_SIZE * instanceStride;
-        for (int p = 0; p < blocks.length; p++) {
+        for (int p = 0; p < slabBlockCount; p++) {
             if (transientPages.get(p)) {
                 FlwMemoryTracker.free(blocks[p]);
                 FlwMemoryTracker._freeCpuMemory(pageBytes);
             }
         }
         transientPages.clear();
-        slabBlocks = new long[0];
+        slabBlockCount = 0;
+        slabBlocks = EMPTY_BLOCKS;
         for (InstanceHandleImpl<I> handle : handles) {
             // Only clear instances that belong to this instancer.
             // If one of these handles was stolen by another instancer,

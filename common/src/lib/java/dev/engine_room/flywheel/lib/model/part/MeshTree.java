@@ -53,8 +53,7 @@ public final class MeshTree {
     }
 
     private static MeshTree convert(ModelPart modelPart, ThreadLocalObjects objects) {
-        // ModelPart.children is private vanilla state, exposed to common via the AT/accesswidener
-        // (neoforge accesstransformer.cfg + crankshaft.accesswidener) instead of a FlwLibLink seam.
+        // Both loaders expose ModelPart.children to common code.
         Map<String, ModelPart> modelPartChildren = modelPart.children;
 
         String[] childNames = modelPartChildren.keySet()
@@ -75,8 +74,7 @@ public final class MeshTree {
             return null;
         }
 
-        // ModelPart.compile is private -- emits only this part's cubes at the given pose (no children, no
-        // translateAndRotate), which is exactly what we want per node. Widened via AT/accesswidener.
+        // ModelPart.compile emits just this node's cubes. The tree applies each part's transform separately.
         VertexWriter vertexWriter = objects.vertexWriter;
         modelPart.compile(IDENTITY_POSE, vertexWriter, LightCoordsUtil.FULL_BRIGHT, OverlayTexture.NO_OVERLAY,
                 0xFFFFFFFF);

@@ -2,7 +2,8 @@
   "schema": 2,
   "name": "Mellow",
   "testedVersions": [
-    "Mellow v3.4.1a"
+    "Mellow v3.4.1a",
+    "Mellow v3.5.1"
   ],
   "matches": [
     {

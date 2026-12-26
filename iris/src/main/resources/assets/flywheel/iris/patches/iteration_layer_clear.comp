@@ -8,6 +8,7 @@ layout(std430, binding = _FLW_SNAPSHOT_BINDING) buffer FlwCaptureDepth { float f
 _FLW_SORTED_BLEND_CLEAR_DECLARATION
 void main() {
     _FLW_SORTED_BLEND_CLEAR
+    _FLW_REAR_CLEAR
     if (!flw_oitActive) return;
     uvec2 pixel = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(pixel, uvec2(screenSize)))) return;

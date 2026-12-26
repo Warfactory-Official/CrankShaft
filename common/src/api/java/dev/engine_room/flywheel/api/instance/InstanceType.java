@@ -1,9 +1,11 @@
 package dev.engine_room.flywheel.api.instance;
 
+import dev.engine_room.flywheel.api.compute.StructType;
 import dev.engine_room.flywheel.api.layout.Layout;
 import net.minecraft.resources.Identifier;
 import org.jspecify.annotations.Nullable;
 
+import java.util.List;
 import java.util.function.LongConsumer;
 
 /**
@@ -69,5 +71,14 @@ public interface InstanceType<I extends Instance> {
      */
     default boolean timeAnimated() {
         return false;
+    }
+
+    /**
+     * The structs this type's vertex and cull shaders load from {@link dev.engine_room.flywheel.api.compute.GpuMemory}.
+     * A type with any is evaluated again for shaderpack motion vectors as if {@link #timeAnimated()}, and only draws on
+     * backends with {@link dev.engine_room.flywheel.api.visualization.VisualizationContext#compute compute}.
+     */
+    default List<StructType> structs() {
+        return List.of();
     }
 }

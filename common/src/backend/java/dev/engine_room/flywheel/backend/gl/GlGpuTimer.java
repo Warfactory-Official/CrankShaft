@@ -6,6 +6,8 @@ import dev.engine_room.flywheel.backend.util.GpuTimerReport;
 import net.minecraft.network.chat.Component;
 import org.lwjgl.opengl.GL15C;
 import org.lwjgl.opengl.GL33C;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 
 import java.util.Arrays;
 
@@ -280,9 +282,11 @@ public final class GlGpuTimer {
         }
 
         long readQuery(int index) {
-            long[] out = new long[1];
-            GL33C.glGetQueryObjectui64v(queries[index], GL15C.GL_QUERY_RESULT, out);
-            return out[0];
+            try (var stack = MemoryStack.stackPush()) {
+                long result = stack.nmalloc(Long.BYTES, Long.BYTES);
+                GL33C.nglGetQueryObjectui64v(queries[index], GL15C.GL_QUERY_RESULT, result);
+                return MemoryUtil.memGetLong(result);
+            }
         }
     }
 }

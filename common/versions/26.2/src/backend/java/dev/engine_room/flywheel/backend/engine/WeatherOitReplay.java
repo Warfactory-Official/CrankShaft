@@ -11,11 +11,10 @@ import dev.engine_room.flywheel.backend.compile.OitInsertMode;
 import dev.engine_room.flywheel.backend.compile.OitMode;
 import dev.engine_room.flywheel.backend.engine.indirect.FabulousOitPipelines;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
+import dev.engine_room.flywheel.backend.engine.indirect.WeatherLayer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderPipelines;
-import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureManager;
-import net.minecraft.resources.Identifier;
 
 /**
  * Replays vanilla's captured rain/snow columns into an open OIT producer pass -- the weather sibling of
@@ -24,18 +23,12 @@ import net.minecraft.resources.Identifier;
  * {@code WeatherEffectRenderer.renderWeather}.
  */
 public final class WeatherOitReplay {
-    // Public: the Vulkan chains bind the same textures raw.
-    public static final Identifier RAIN_LOCATION = Identifier.withDefaultNamespace("textures/environment/rain.png");
-    public static final Identifier SNOW_LOCATION = Identifier.withDefaultNamespace("textures/environment/snow.png");
-
     private WeatherOitReplay() {
     }
 
     /**
-     * Insert-OIT path: render the captured rain/snow ONCE into the resolved weather layer with vanilla's own
-     * WEATHER pipeline (plain blending; depth-write keeps the nearest surface per pixel), depth-seeded from the
-     * main opaque depth -- vanilla-fabulous semantics. The insert resolve merges the pair as one sample per
-     * pixel, so weather never touches the producer interlock. MUST run before any producer pass opens.
+     * Vanilla's weather pass with an opaque depth seed. Classic transparency blends every column before
+     * recording depth. Improved Transparency writes depth while it blends.
      */
     public static void prepass(CommandEncoder encoder, FabulousCaptures capture, OitFramebuffer framebuffer) {
         if (!capture.hasWeather()) {
@@ -46,13 +39,15 @@ public final class WeatherOitReplay {
                 Minecraft.getInstance().gameRenderer.mainRenderTarget().getDepthTexture());
 
         try (RenderPass pass = encoder.createRenderPass(framebuffer.weatherLayerDescriptor())) {
-            pass.setRenderPipeline(RenderPipelines.WEATHER_DEPTH_WRITE);
+            pass.setRenderPipeline(capture.classic ? RenderPipelines.WEATHER_NO_DEPTH_WRITE
+                    : RenderPipelines.WEATHER_DEPTH_WRITE);
             RenderSystem.bindDefaultUniforms(pass);
             // Camera-relative geometry: the level model-view written at capture time (see CloudsOitReplay).
             pass.setUniform("DynamicTransforms", capture.weatherTransform);
             pass.setUniform("Sampler2", Minecraft.getInstance().gameRenderer.lightmap(),
                     RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
             drawCaptured(pass, capture, Minecraft.getInstance().getTextureManager());
+            if (capture.classic) WeatherLayer.writeDepth(pass, capture.rainColumns, capture.snowColumns);
         }
     }
 
@@ -90,15 +85,6 @@ public final class WeatherOitReplay {
         // Pre-sized at capture time; re-fetched here like CloudsOitReplay.
         RenderSystem.AutoStorageIndexBuffer indices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
         pass.setIndexBuffer(indices.getBuffer(6 * (capture.rainColumns + capture.snowColumns)), indices.type());
-        drawColumns(pass, textureManager.getTexture(RAIN_LOCATION), 0, capture.rainColumns);
-        drawColumns(pass, textureManager.getTexture(SNOW_LOCATION), capture.rainColumns, capture.snowColumns);
-    }
-
-    private static void drawColumns(RenderPass pass, AbstractTexture texture, int startColumn, int columnCount) {
-        if (columnCount == 0) {
-            return;
-        }
-        pass.setUniform("Sampler0", texture.getTextureView(), texture.getSampler());
-        pass.drawIndexed(columnCount * 6, 1, startColumn * 6, 0, 0);
+        WeatherLayer.draw(pass, textureManager, capture.rainColumns, capture.snowColumns);
     }
 }

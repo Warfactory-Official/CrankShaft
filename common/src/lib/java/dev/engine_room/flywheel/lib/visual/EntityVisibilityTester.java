@@ -15,7 +15,7 @@ import org.jspecify.annotations.Nullable;
  */
 public class EntityVisibilityTester {
     private final Entity entity;
-    private final Vec3i renderOrigin;
+    private Vec3i renderOrigin;
     private final float scale;
     @Nullable
     private AABB lastVisibleAABB;
@@ -32,6 +32,12 @@ public class EntityVisibilityTester {
         this.entity = entity;
         this.renderOrigin = renderOrigin;
         this.scale = scale;
+    }
+
+    void resetRenderOrigin(Vec3i origin) {
+        renderOrigin = origin;
+        // Pose even off-screen instances once in the new coordinate system.
+        lastVisibleAABB = null;
     }
 
     /**
@@ -66,9 +72,9 @@ public class EntityVisibilityTester {
     }
 
     private boolean adjustAndTestAABB(FrustumIntersection frustum, AABB aabb) {
-        float x = (float) Mth.lerp(0.5D, aabb.minX, aabb.maxX) - renderOrigin.getX();
-        float y = (float) Mth.lerp(0.5D, aabb.minY, aabb.maxY) - renderOrigin.getY();
-        float z = (float) Mth.lerp(0.5D, aabb.minZ, aabb.maxZ) - renderOrigin.getZ();
+        float x = (float) (Mth.lerp(0.5D, aabb.minX, aabb.maxX) - renderOrigin.getX());
+        float y = (float) (Mth.lerp(0.5D, aabb.minY, aabb.maxY) - renderOrigin.getY());
+        float z = (float) (Mth.lerp(0.5D, aabb.minZ, aabb.maxZ) - renderOrigin.getZ());
         float maxSize = (float) Math.max(aabb.getXsize(), Math.max(aabb.getYsize(), aabb.getZsize()));
         return frustum.testSphere(x, y, z, maxSize * MoreMath.SQRT_3_OVER_2 * scale);
     }

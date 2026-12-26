@@ -42,7 +42,6 @@ import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.resources.Identifier;
-import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTMeshShader;
@@ -50,7 +49,6 @@ import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
-import java.nio.ByteBuffer;
 import java.util.List;
 
 /**
@@ -60,13 +58,14 @@ import java.util.List;
  */
 final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDrawStrategy {
     private static final int REGION_INPUT_STRIDE = TerrainRegionInput.STRIDE;
-    private static final int COMMAND_STRIDE = 32;
+    private static final int COMPACT_BYTES = (VkMeshUtil.REGION_SIZE + 1) * Integer.BYTES;
     private static final int STORAGE = VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     private static final int INDIRECT = VK10.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     private static final int UNIFORM = VK10.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     private static final int TRANSFER_DST = VK10.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     private static final int CACHED_VERT_BYTES = 24;
     private static final int DRAW_COMMAND_BYTES = 16;
+    private static final int GATHER_GROUPS_PER_REGION = 32;
     // Per-frame SLOT-keyed live-section mask (8 uints/slot) filled by the manager from Sodium's CURRENT translucent
     // storage; the emit AND-gates on it (binding 14) so a stale resident-union mirror slot never emits garbage into
     // the shared OIT -- under ABUFFER that garbage stalls the resolve past vanilla's 5s submit timeout.
@@ -74,7 +73,6 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
     private final VkMeshPipelines pipelines;
     private final VkDescriptorWriter writer = new VkDescriptorWriter();
     private final VkBuffer[] regionInput = new VkBuffer[2];
-    private final VkBuffer[] command = new VkBuffer[2];
     private final VkBuffer[] compactSections = new VkBuffer[2];
     private final VkBuffer[] geoAddrTable = new VkBuffer[2];
     private final VkBuffer[] receiverAddrTable = new VkBuffer[2];
@@ -110,15 +108,14 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
             totalIndex += manager.registry.translucentIndexCountSum(batch.regionIds[i]);
         }
         cacheMaxQuads = (int) (totalIndex / 6L);
+        if (cacheMaxQuads == 0) {
+            return;
+        }
 
         ensureBuffers(phase, count);
         packRegionInput(batch, phase, count);
         manager.fillTranslucentLiveMask(liveMask[phase].mappedAddress());
-        new Matrix4f(manager.boundModelView()).get(0,
-                MemoryUtil.memByteBuffer(modelViewUbo[phase].mappedAddress(), 64));
-        if (cacheMaxQuads == 0) {
-            return;
-        }
+        manager.boundModelView().getToAddress(modelViewUbo[phase].mappedAddress());
         receiverData = !TerrainOverlayDraw.isEmpty();
         ensureCacheBuffers(phase, cacheMaxQuads);
 
@@ -131,11 +128,13 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
             VkMeshUtil.writeReceiverAddrTable(receiverAddrTable[phase].mappedAddress(), batch, count);
         }
 
-        int groupCount = (cacheMaxQuads + 15) / 16;
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            ByteBuffer init = stack.malloc(DRAW_COMMAND_BYTES);
-            init.putInt(0, groupCount).putInt(4, 1).putInt(8, 1).putInt(12, 0);
-            VK10.vkCmdUpdateBuffer(cmd, drawCommand[phase].vkBuffer(), 0L, init);
+            long init = stack.nmalloc(Integer.BYTES, DRAW_COMMAND_BYTES);
+            MemoryUtil.memPutInt(init, 0);
+            MemoryUtil.memPutInt(init + 4L, 1);
+            MemoryUtil.memPutInt(init + 8L, 1);
+            MemoryUtil.memPutInt(init + 12L, 0);
+            VK10.nvkCmdUpdateBuffer(cmd, drawCommand[phase].vkBuffer(), 0L, DRAW_COMMAND_BYTES, init);
         }
 
         VkComputePipeline emit = pipelines.emitPipeline();
@@ -143,10 +142,7 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
         long pyramidSampler = ((VulkanGpuSampler) RenderSystem.getSamplerCache()
                                                               .getClampToEdge(FilterMode.NEAREST)).vkSampler();
         writer.storage(0, regionInput[phase]);
-        writer.storage(1, manager.registry.translucentSectionDataVkBuffer(), 0L,
-                manager.registry.translucentSectionDataByteCapacity());
         writer.storage(7, compactSections[phase]);
-        writer.storage(8, command[phase]);
         writer.storage(14, liveMask[phase]);
         writer.uniform(5, manager.hizUboVk(), 0L, manager.hizUboBytes());
         writer.sampler(10, manager.terrainPyramidView(), pyramidSampler);
@@ -167,7 +163,6 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
         writer.storage(3, geoAddrTable[phase]);
         writer.storage(4, manager.registry.translucentVisVkBuffer(), 0L, manager.registry.translucentVisByteSize());
         writer.uniform(5, manager.hizUboVk(), 0L, manager.hizUboBytes());
-        writer.storage(8, command[phase]);
         writer.sampler(12, ((VulkanGpuTextureView) lightmapView).vkImageView(), lightmapSampler);
         writer.storage(16, cache[phase]);
         writer.storage(17, quadFade[phase]);
@@ -177,7 +172,7 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
             writer.storage(VkMeshPipelines.QUAD_RECEIVER_BINDING, quadReceiver[phase]);
         }
         writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, gather.layout());
-        VK10.vkCmdDispatch(cmd, count, 1, 1);
+        VK10.vkCmdDispatch(cmd, count, GATHER_GROUPS_PER_REGION, 1);
 
         VkCmd.publish(cmd, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_ACCESS_SHADER_WRITE_BIT);
         VkContext.popLabel(cmd);
@@ -198,7 +193,12 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
             return; // single stream: all translucent rides the settled (fading=false) call
         }
         Minecraft mc = Minecraft.getInstance();
-        VkContext.pushLabel(cmd, "flywheel:vk/terrain/mesh/translucent_oit/" + mode.name);
+        VkContext.pushLabel(cmd, switch (mode) {
+            case DEPTH_RANGE -> "flywheel:vk/terrain/mesh/translucent_oit/_depth_range";
+            case GENERATE_COEFFICIENTS -> "flywheel:vk/terrain/mesh/translucent_oit/_generate_coefficients";
+            case EVALUATE -> "flywheel:vk/terrain/mesh/translucent_oit/_resolve";
+            case OFF -> "flywheel:vk/terrain/mesh/translucent_oit/";
+        });
         var sources = TerrainOverlayDraw.sources();
         VkMeshPipeline pipeline = #if MC >= 26.4 pipelines.producerPipeline(mode, sources)
                 #else pipelines.producerPipeline(mode, localRead, sources) #endif;
@@ -260,7 +260,11 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
             return;
         }
         Minecraft mc = Minecraft.getInstance();
-        VkContext.pushLabel(cmd, "flywheel:vk/terrain/mesh/translucent_mlab/" + oitMode);
+        VkContext.pushLabel(cmd, switch (oitMode) {
+            case KBUFFER -> "flywheel:vk/terrain/mesh/translucent_mlab/KBUFFER";
+            case MLAB -> "flywheel:vk/terrain/mesh/translucent_mlab/MLAB";
+            case ABUFFER -> "flywheel:vk/terrain/mesh/translucent_mlab/ABUFFER";
+        });
         var sources = TerrainOverlayDraw.sources();
         VkMeshPipeline pipeline = pipelines.insertPipeline(oitMode, sources);
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -317,15 +321,13 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
     private void ensureBuffers(int p, int n) {
         if (regionInput[p] == null) {
             regionInput[p] = new VkBuffer(STORAGE, (long) n * REGION_INPUT_STRIDE);
-            command[p] = new VkBuffer(STORAGE | INDIRECT, (long) n * COMMAND_STRIDE);
-            compactSections[p] = new VkBuffer(STORAGE, (long) n * VkMeshUtil.REGION_SIZE * Integer.BYTES);
+            compactSections[p] = new VkBuffer(STORAGE, (long) n * COMPACT_BYTES);
             geoAddrTable[p] = new VkBuffer(STORAGE, (long) n * VkMeshUtil.GEO_ENTRY_BYTES);
             liveMask[p] = new VkBuffer(STORAGE, (long) n * LIVE_MASK_SLOT_BYTES);
             modelViewUbo[p] = new VkBuffer(UNIFORM, 64L);
         } else {
             regionInput[p].ensureCapacity((long) n * REGION_INPUT_STRIDE);
-            command[p].ensureCapacity((long) n * COMMAND_STRIDE);
-            compactSections[p].ensureCapacity((long) n * VkMeshUtil.REGION_SIZE * Integer.BYTES);
+            compactSections[p].ensureCapacityDiscard((long) n * COMPACT_BYTES);
             geoAddrTable[p].ensureCapacity((long) n * VkMeshUtil.GEO_ENTRY_BYTES);
             liveMask[p].ensureCapacity((long) n * LIVE_MASK_SLOT_BYTES);
         }
@@ -354,9 +356,6 @@ final class VkTranslucentTerrainRasterizer implements VkTerrainTranslucentMeshDr
             if (quadReceiver[p] != null) quadReceiver[p].delete();
             if (regionInput[p] != null) {
                 regionInput[p].delete();
-            }
-            if (command[p] != null) {
-                command[p].delete();
             }
             if (compactSections[p] != null) {
                 compactSections[p].delete();

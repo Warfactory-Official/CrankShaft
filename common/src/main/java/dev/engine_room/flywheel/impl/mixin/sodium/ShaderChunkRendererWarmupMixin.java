@@ -4,6 +4,7 @@ import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 #if MC >= 26.3
 import dev.engine_room.flywheel.backend.compile.NativeOitPipelines;
 import dev.engine_room.flywheel.backend.compile.NativeOitWarmup;
+import dev.engine_room.flywheel.backend.compile.OitMode;
 #endif
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
 import dev.engine_room.flywheel.impl.extension.ShaderChunkRendererExtension;
@@ -82,7 +83,7 @@ abstract class ShaderChunkRendererWarmupMixin implements ShaderChunkRendererExte
         }
         #if MC >= 26.3
         OitPipelineSet translucent = oitPrograms.get(DefaultTerrainRenderPasses.TRANSLUCENT);
-        for (OitStage stage : OitStage.values()) {
+        for (OitStage stage : OitMode.NATIVE_STAGES) {
             bases.add(new TerrainOverlayPipelines.NativeBase(translucent.getPipeline(stage), true));
         }
         #endif

@@ -14,6 +14,7 @@ displayTest = "IGNORE_ALL_VERSION"
 
 [[mixins]]
 config = "flywheel.impl.mixins.json"
+behaviorVersion = "${mixin_behavior_version}"
 
 [[mixins]]
 config = "flywheel.impl.neoforge.mixins.json"
@@ -32,6 +33,9 @@ file = "META-INF/crankshaft-access.cfg"
 
 [[accessTransformers]]
 file = "META-INF/tenon-access-compileJava.cfg"
+
+[[accessTransformers]]
+file = "META-INF/tenon-access-compileBackendJava.cfg"
 
 [[dependencies.crankshaft]]
 modId = "minecraft"
@@ -61,4 +65,10 @@ side = "CLIENT"
 modId = "entityculling"
 type = "optional"
 versionRange = "[1.12.0,)"
+side = "CLIENT"
+
+[[dependencies.crankshaft]]
+modId = "hbm"
+type = "optional"
+versionRange = "[1.2.0,)"
 side = "CLIENT"

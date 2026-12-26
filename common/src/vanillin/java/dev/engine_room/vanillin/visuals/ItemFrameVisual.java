@@ -7,7 +7,6 @@ import dev.engine_room.flywheel.lib.instance.InstanceTypes;
 import dev.engine_room.flywheel.lib.instance.TransformedInstance;
 import dev.engine_room.flywheel.lib.model.Models;
 import dev.engine_room.flywheel.lib.util.RendererReloadCache;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import dev.engine_room.flywheel.lib.visual.component.NameTagComponent;
 import dev.engine_room.flywheel.lib.visual.util.ItemStackSlot;
@@ -38,7 +37,7 @@ import java.util.Objects;
  * ({@code BlockStateDefinitions.getItemFrameFakeState}), the framed item via {@link ItemModels} at FIXED.
  * Filled maps and special-renderer items fall back to vanilla (see {@link #shouldSkipVanilla}).
  */
-public class ItemFrameVisual extends AbstractEntityVisual<ItemFrame> implements SimpleDynamicVisual {
+public class ItemFrameVisual extends VanillinEntityVisual<ItemFrame> implements SimpleDynamicVisual {
     private static final RendererReloadCache<Boolean, Model> FRAME_MODELS = new RendererReloadCache<>(
             glow -> Objects.requireNonNull(Models.displayBlock(BlockStateDefinitions.getItemFrameFakeState(glow, false),
                     ItemFrameRenderer.BLOCK_DISPLAY_CONTEXT, true)));
@@ -48,6 +47,7 @@ public class ItemFrameVisual extends AbstractEntityVisual<ItemFrame> implements 
     private final TransformedInstance frame;
     private final NameTagComponent nameTag;
     private final Matrix4f base = new Matrix4f();
+    private final Matrix4f framePose = new Matrix4f();
     private final ItemStackSlot itemSlot = new ItemStackSlot();
     @Nullable
     private TransformedInstance item;
@@ -102,7 +102,7 @@ public class ItemFrameVisual extends AbstractEntityVisual<ItemFrame> implements 
 
     @Override
     public void beginFrame(DynamicVisual.Context context) {
-        if (!isVisible(context.frustum())) {
+        if (!shouldUpdate(context.frustum())) {
             return;
         }
         if (!ItemStack.matches(entity.getItem(), currentStack)
@@ -113,6 +113,18 @@ public class ItemFrameVisual extends AbstractEntityVisual<ItemFrame> implements 
         if (shouldSkipVanilla(entity)) {
             nameTag.beginFrame(context);
         } else {
+            nameTag.delete();
+        }
+    }
+
+    @Override
+    protected void setCameraVisible(boolean visible) {
+        if (!visible) {
+            frame.setVisible(false);
+            if (item != null) {
+                item.setVisible(false);
+            }
+            itemSlot.hide();
             nameTag.delete();
         }
     }
@@ -160,12 +172,11 @@ public class ItemFrameVisual extends AbstractEntityVisual<ItemFrame> implements 
         base.rotateX(xRot * Mth.DEG_TO_RAD);
         base.rotateY(yRot * Mth.DEG_TO_RAD);
 
-        frame.setTransform(new Matrix4f(base).translate(-0.5f, -0.5f, -0.5f))
+        frame.setTransform(base.translate(-0.5f, -0.5f, -0.5f, framePose))
              .light(frameLight)
              .setChanged();
 
-        Matrix4f itemPose = new Matrix4f(base)
-                .translate(0.0f, 0.0f, invisible ? 0.5f : 0.4375f)
+        Matrix4f itemPose = base.translate(0.0f, 0.0f, invisible ? 0.5f : 0.4375f)
                 .rotateZ(entity.getRotation() * (360.0f / 8.0f) * Mth.DEG_TO_RAD)
                 .scale(0.5f);
         if (item != null) {

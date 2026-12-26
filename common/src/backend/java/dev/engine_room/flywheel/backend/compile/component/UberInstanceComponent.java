@@ -23,17 +23,26 @@ public final class UberInstanceComponent implements SourceComponent {
     private final boolean @Nullable [] timeAnimated;
 
     /**
-     * Also {@code bool _flw_timeAnimatedUber(uint typeId)}: {@link InstanceType#timeAnimated()} by type index.
+     * Also {@code bool _flw_timeAnimatedUber(uint typeId)}: {@link InstanceType#timeAnimated()} by type index, true for
+     * types reading structs.
      */
     public UberInstanceComponent(List<InstanceType<?>> types, ShaderSources sources) {
+        this(types, sources, true);
+    }
+
+    /**
+     * {@code structs}: whether types reading them have a case.
+     */
+    public UberInstanceComponent(List<InstanceType<?>> types, ShaderSources sources, boolean structs) {
         this(types, "uber_instance", "_flw_instanceVertexUber", InstanceAssemblerComponent.UNPACK_FN_NAME,
-                new boolean[types.size()]);
+                new boolean[types.size()], structs);
         included.add(buffer("uber_instance_buffer", BufferBindings.INSTANCE, "InstanceBuffer",
                 InstanceAssemblerComponent.BUFFER_NAME));
+        if (structs) included.addAll(StructComponent.ofTypes(types, HeapComponent.DRAW));
         var scoped = new InstanceScopedSources("flw_instanceVertex");
         for (int i = 0; i < types.size(); i++) {
             InstanceType<?> type = types.get(i);
-            timeAnimated[i] = type.timeAnimated();
+            timeAnimated[i] = type.timeAnimated() || !type.structs().isEmpty();
             if (cases[i] != i) continue;
             var struct = new InstanceStructComponent(type, "FlwInstance_" + i);
             included.add(struct);
@@ -43,9 +52,9 @@ public final class UberInstanceComponent implements SourceComponent {
     }
 
     private UberInstanceComponent(List<InstanceType<?>> types, String name, String function, String unpack,
-                                  boolean @Nullable [] timeAnimated) {
+                                  boolean @Nullable [] timeAnimated, boolean structs) {
         typeCount = types.size();
-        cases = TypeCases.of(types, InstanceType::vertexShader);
+        cases = TypeCases.of(types, InstanceType::vertexShader, structs);
         this.name = name;
         this.function = function;
         this.unpack = unpack;
@@ -55,19 +64,20 @@ public final class UberInstanceComponent implements SourceComponent {
 
     /**
      * {@code _flw_prevInstanceVertexUber}: the same instance vertex shaders over the previous frame's object buffer at
-     * {@code binding}, {@code current} types over this frame's; assembled after the component of the same types.
+     * {@code binding}, {@code current} types over this frame's; assembled after the component of the same types and
+     * {@code structs}.
      */
     public static UberInstanceComponent history(List<InstanceType<?>> types, int binding,
-                                                Set<InstanceType<?>> current) {
+                                                Set<InstanceType<?>> current, boolean structs) {
         var history = new UberInstanceComponent(types, "uber_instance_history", "_flw_prevInstanceVertexUber",
-                InstanceAssemblerComponent.HISTORY_UNPACK_FN_NAME, null);
+                InstanceAssemblerComponent.HISTORY_UNPACK_FN_NAME, null, structs);
         history.included.add(buffer("uber_instance_history_buffer", binding, "_FlwPrevInstanceBuffer",
                 InstanceAssemblerComponent.HISTORY_BUFFER_NAME));
         boolean[] unpacked = new boolean[types.size()];
         for (int i = 0; i < types.size(); i++) {
             history.current[i] = current.contains(types.get(i));
             int typeCase = history.cases[i];
-            if (!history.current[i] && !unpacked[typeCase]) {
+            if (typeCase >= 0 && !history.current[i] && !unpacked[typeCase]) {
                 unpacked[typeCase] = true;
                 history.included.add(new SsboInstanceComponent(types.get(typeCase), typeCase,
                         InstanceAssemblerComponent.HISTORY_BUFFER_NAME,

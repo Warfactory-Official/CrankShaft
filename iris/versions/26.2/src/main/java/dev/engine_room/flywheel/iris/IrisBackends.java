@@ -15,6 +15,7 @@ import dev.engine_room.flywheel.backend.compile.RenderPipelineCompiler;
 import dev.engine_room.flywheel.backend.compile.ShaderCompilationMode;
 import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
+import dev.engine_room.flywheel.backend.engine.compute.ComputeScheduler;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDispatchers;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainPipelines;
@@ -160,6 +161,8 @@ public final class IrisBackends {
             var programs = IndirectPrograms.get();
             programs.warmCulling();
             if (shadowTargets()) programs.warmShadowCulling();
+            // After the pack's programs, which tell whether it reads motion vectors.
+            if (GuestPipelines.velocityDemanded()) programs.compute().warm(ComputeScheduler.Kernel.PUBLISH_MOTION);
         }
 
         static boolean shadowTargets() {

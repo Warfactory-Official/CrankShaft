@@ -40,6 +40,7 @@ import java.util.TreeMap;
  * The owner joins compilation jobs before closing this compiler or the returned source modules.
  */
 public final class VkNativePipelineCompiler implements AutoCloseable {
+    private static final ShaderType[] STAGES = ShaderType.values();
     public static final int ENGINE_BINDING_BASE = 64;
     // Renderpearl's ordinary reflection omits subpass inputs.
     private static final int[] RESOURCE_TYPES = {Spvc.SPVC_RESOURCE_TYPE_UNIFORM_BUFFER,
@@ -58,7 +59,7 @@ public final class VkNativePipelineCompiler implements AutoCloseable {
         NativeIncludes.load();
         EnumMap<ShaderType, SpvModule> modules = new EnumMap<>(ShaderType.class);
         try {
-            for (ShaderType stage : ShaderType.values()) {
+            for (ShaderType stage : STAGES) {
                 var id = pipeline.getShaders().get(stage);
                 if (id == null) continue;
                 modules.put(stage, compiler.compileToSpv(id.toString(), source.getShader(id, stage), stage,

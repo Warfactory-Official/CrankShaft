@@ -4,17 +4,16 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.llamalad7.mixinextras.sugar.ref.LocalRef;
-import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
+import dev.engine_room.flywheel.impl.LevelFrame;
 import dev.engine_room.flywheel.impl.compat.DistantHorizonsCompat;
 import dev.engine_room.flywheel.impl.compat.LodCompat;
 import dev.engine_room.flywheel.impl.compat.SodiumCompat;
 import dev.engine_room.flywheel.impl.event.LevelRenderPassScope;
-import dev.engine_room.flywheel.impl.event.RenderContextImpl;
 import dev.engine_room.flywheel.impl.visualization.VisualizationManagerImpl;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LevelRenderer;
@@ -34,7 +33,7 @@ abstract class LevelRendererSolidPassMixin {
     @Unique
     private RenderPass flywheel$solidPass;
 
-    @WrapOperation(method = "*",
+    @WrapOperation(method = LevelFrame.MAIN_PASS_TASK,
             at = @At(value = "INVOKE",
                     target = "Lnet/minecraft/client/renderer/LevelRenderer;executeSolid(Lnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;Lcom/mojang/renderpearl/api/commands/RenderPass;)V"),
             require = 1)
@@ -51,8 +50,7 @@ abstract class LevelRendererSolidPassMixin {
         try {
             original.call(renderer, chunks, frame, pass);
             if (manager != null) {
-                flywheel$solidPass = LevelRenderPassScope.afterSolid(flywheel$solidPass, manager,
-                        RenderContextImpl.captureCurrent(renderer, minecraft.level, RenderSystem.getModelViewStack()));
+                flywheel$solidPass = LevelRenderPassScope.afterSolid(flywheel$solidPass, manager);
             }
         } finally {
             callerPass.set(flywheel$solidPass);

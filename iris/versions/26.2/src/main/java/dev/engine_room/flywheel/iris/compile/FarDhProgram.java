@@ -42,13 +42,18 @@ import org.lwjgl.system.MemoryStack;
 public final class FarDhProgram {
     public static final String SUFFIX = "/flywheel_far";
     private static final int[] UNITS = {10, 11, 12, 13, 14, 15};
+    private static final String[] UNIFORMS = {"_flw_farColor", "_flw_farNormal", "_flw_farLight", "_flw_farDepth",
+            "_flw_farPixels", "_flw_farMaterial"};
+    private static final int[] QUAD_INDICES = {0, 1, 2, 0, 2, 3};
     private static final int[] SAVED_UNITS = {0, 10, 11, 12, 13, 14, 15};
     private static final int[] SAVED_BUFFER_UNITS = {14};
+    private static final int[] SAVED_STORAGE = {0, 1};
 
     private final IrisLodRenderProgram shader;
     private final IrisRenderingPipeline pipeline;
     private final int id;
     private final int targets;
+    private final FarIrisState savedState;
     private final FarSurfacePixels pixels = new FarSurfacePixels();
     private final int pixelTexture;
     private int pixelBuffer;
@@ -75,6 +80,7 @@ public final class FarDhProgram {
         this.pipeline = pipeline;
         this.id = id;
         targets = drawBuffers.length;
+        savedState = new FarIrisState(SAVED_UNITS, SAVED_BUFFER_UNITS, targets, SAVED_STORAGE);
         mainFramebuffer = ((IrisRenderingPipelineAccessor) pipeline).flywheel$renderTargets()
                                                                     .createGbufferFramebuffer(
                                                                             pipeline.getFlippedAfterPrepare(),
@@ -82,15 +88,13 @@ public final class FarDhProgram {
         pixelTexture = GL45C.glCreateTextures(GL31C.GL_TEXTURE_BUFFER);
         vao = GL45C.glCreateVertexArrays();
         indexBuffer = GL45C.glCreateBuffers();
-        GL45C.glNamedBufferData(indexBuffer, new int[]{0, 1, 2, 0, 2, 3}, GL15C.GL_STATIC_DRAW);
+        GL45C.glNamedBufferData(indexBuffer, QUAD_INDICES, GL15C.GL_STATIC_DRAW);
         GL45C.glVertexArrayElementBuffer(vao, indexBuffer);
         sampler = GL45C.glCreateSamplers();
         GL33C.glSamplerParameteri(sampler, GL11C.GL_TEXTURE_MIN_FILTER, GL11C.GL_NEAREST);
         GL33C.glSamplerParameteri(sampler, GL11C.GL_TEXTURE_MAG_FILTER, GL11C.GL_NEAREST);
-        String[] names = {"_flw_farColor", "_flw_farNormal", "_flw_farLight", "_flw_farDepth", "_flw_farPixels",
-                "_flw_farMaterial"};
-        for (int i = 0; i < names.length; i++) {
-            GL41C.glProgramUniform1i(id, GL20C.glGetUniformLocation(id, names[i]), UNITS[i]);
+        for (int i = 0; i < UNIFORMS.length; i++) {
+            GL41C.glProgramUniform1i(id, GL20C.glGetUniformLocation(id, UNIFORMS[i]), UNITS[i]);
         }
         inverseProjection = GL20C.glGetUniformLocation(id, "_flw_farInverseProjection");
         viewToWorld = GL20C.glGetUniformLocation(id, "_flw_farViewToWorld");
@@ -152,7 +156,7 @@ public final class FarDhProgram {
                       float partialTicks, boolean main) {
         if (!pixels.ready()) return;
         GlCompat.pushDebugGroup(main ? "far/dh/main" : "far/dh/lod");
-        try (var saved = FarIrisState.capture(SAVED_UNITS, SAVED_BUFFER_UNITS, targets, 0, 1);
+        try (var saved = savedState.capture();
              var stack = MemoryStack.stackPush()) {
             prepare(surface);
             GuestSsbos.restore(pipeline);
@@ -173,17 +177,12 @@ public final class FarDhProgram {
             GL20C.glUniform3f(shader.modelOffsetUniform, 0, 0, 0);
             GL20C.glUniform1f(shader.clipDistanceUniform, 0);
             GL20C.glUniform1f(mainRadius, main ? LodCompat.vanillaRadius() : 0);
-            int[] textures = {glId(surface.color()), glId(surface.normal()), glId(surface.light()),
-                    glId(surface.depth()), pixelTexture, glId(surface.material())};
-            for (int i = 0; i < textures.length; i++) {
-                if (UNITS[i] < 12) {
-                    GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + UNITS[i]);
-                    GlStateManager._bindTexture(textures[i]);
-                } else {
-                    GL45C.glBindTextureUnit(UNITS[i], textures[i]);
-                }
-                GL33C.glBindSampler(UNITS[i], i == 4 ? 0 : sampler);
-            }
+            bindTexture(UNITS[0], glId(surface.color()), sampler);
+            bindTexture(UNITS[1], glId(surface.normal()), sampler);
+            bindTexture(UNITS[2], glId(surface.light()), sampler);
+            bindTexture(UNITS[3], glId(surface.depth()), sampler);
+            bindTexture(UNITS[4], pixelTexture, 0);
+            bindTexture(UNITS[5], glId(surface.material()), sampler);
             GL20C.glUniformMatrix4fv(inverseProjection, false, surface.inverseProjection().get(stack.mallocFloat(16)));
             GL20C.glUniformMatrix4fv(viewToWorld, false, surface.viewToWorld().get(stack.mallocFloat(16)));
             GlStateManager._glBindVertexArray(vao);
@@ -201,6 +200,16 @@ public final class FarDhProgram {
         } finally {
             GlCompat.popDebugGroup();
         }
+    }
+
+    private static void bindTexture(int unit, int texture, int sampler) {
+        if (unit < 12) {
+            GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + unit);
+            GlStateManager._bindTexture(texture);
+        } else {
+            GL45C.glBindTextureUnit(unit, texture);
+        }
+        GL33C.glBindSampler(unit, sampler);
     }
 
     private static int glId(GpuTextureView view) {

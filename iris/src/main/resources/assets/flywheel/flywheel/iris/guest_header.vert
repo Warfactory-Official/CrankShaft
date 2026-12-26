@@ -74,8 +74,11 @@ layout(std140) uniform _FlwInstanceDraw {
     uint _flw_drawGameMillisPrev;
 };
 
-// The time inputs instance and material vertex shaders read: this frame's, or the previous frame's while the
-// previous-frame vertex pass of shaderpack motion vectors runs.
+// The time inputs and compute heap instance and material vertex shaders read: this frame's, or the previous frame's
+// while the previous-frame vertex pass of shaderpack motion vectors runs.
+#ifdef _FLW_GUEST_PREV_HEAP
+bool _flw_heapPrevious;
+#endif
 float flw_systemSeconds;
 float flw_partialTick;
 float flw_renderTicks;
@@ -88,6 +91,9 @@ void _flw_guestTime(bool previous) {
     flw_renderTicks = previous ? _flw_drawRenderTicksPrev : _flw_drawRenderTicks;
     flw_renderSeconds = previous ? _flw_drawRenderSecondsPrev : _flw_drawRenderSeconds;
     flw_gameMillis = previous ? _flw_drawGameMillisPrev : _flw_drawGameMillis;
+    #ifdef _FLW_GUEST_PREV_HEAP
+    _flw_heapPrevious = previous;
+    #endif
 }
 
 #ifdef FLW_EMBEDDED
@@ -236,6 +242,13 @@ bool _flw_instanceMoved(uint instanceOffset) {
     uint slot = instanceOffset >> 2u;
     uint word = slot >> 5u;
     return word < _flw_movedWordCount && (_flw_movedInstances[word] & 1u << (slot & 31u)) != 0u;
+}
+
+// Not drawn last frame: only its pose moves it.
+bool _flw_instanceNoPast(uint instanceOffset) {
+    uint slot = instanceOffset >> 2u;
+    uint word = slot >> 5u;
+    return word < _flw_movedWordCount && (_flw_movedInstances[_flw_movedWordCount + word] & 1u << (slot & 31u)) != 0u;
 }
 #endif
 #else

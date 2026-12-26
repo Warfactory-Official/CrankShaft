@@ -78,17 +78,10 @@ Vertex fetchVertex(GeoRef geo, uint vertexIndex) {
 const uint QUADS_PER_MESH_WG = 16u;
 
 void main() {
-    // Owning section: the first whose inclusive running group count exceeds this workgroup's id.
-    uint taskSection = 0u;
-    uint taskSectionHi = TASK_SECTIONS - 1u;
-    while (taskSection < taskSectionHi) {
-        uint mid = (taskSection + taskSectionHi) >> 1u;
-        if (payload.sections[mid].groupEnd > gl_WorkGroupID.x) {
-            taskSectionHi = mid;
-        } else {
-            taskSection = mid + 1u;
-        }
-    }
+    // The 32 lanes cover the task's 32 inclusive group ends. Count completed sections,
+    // including empty ones, to find the first end strictly beyond this workgroup.
+    uint groupEnd = payload.sections[gl_SubgroupInvocationID].groupEnd;
+    uint taskSection = subgroupBallotBitCount(subgroupBallot(groupEnd <= gl_WorkGroupID.x));
     uint localGroup = gl_WorkGroupID.x - (taskSection == 0u ? 0u : payload.sections[taskSection - 1u].groupEnd);
     uint sectionId = payload.sections[taskSection].sectionId;
     float chunkVisibility = payload.sections[taskSection].chunkVisibility;
@@ -97,21 +90,22 @@ void main() {
     SectionFields fields = decodeSection(in4.z, sectionId);
     ivec3 chunkOrigin = sectionChunkOrigin(in4, sectionId);
 
-    // Sodium partitions a section's arena per facing into up to 7 contiguous sub-ranges. Per facing: the running arena
-    // quad offset over every facing with geometry, and the running visible quad index (the space gii lives in) over the
-    // camera-facing ones. Same camera mask as the task's quad count.
+    // Each pair of lanes owns one quad in the task's camera-facing sequence.
+    uint wgQuadBase = localGroup * QUADS_PER_MESH_WG;
+    uint localPair = gl_LocalInvocationIndex >> 1u;
+    uint gii = wgQuadBase + localPair;
+
+    // Sodium stores all facings contiguously. Skip a hidden range only while the visible
+    // prefix has yet to reach this quad, and keep counting for the final workgroup's bounds.
     uint camMask = cameraVisibleFacingMask(vec3(chunkOrigin * 16 - cameraBlockPosAndPad.xyz) - cameraPosAndPad.xyz);
-    uint facingArenaQuadStart[FACING_COUNT];
-    uint facingVisibleQuadStart[FACING_COUNT];
-    uint arenaQuad = 0u;
+    uint quadInArena = gii;
     uint quadCount = 0u;
     for (uint i = 0u; i < FACING_COUNT; i++) {
-        facingArenaQuadStart[i] = arenaQuad;
-        facingVisibleQuadStart[i] = quadCount;
         uint quads = fields.vertexCount[i] >> 2u;
-        arenaQuad += quads;
         if (facingDrawn(fields, i, camMask)) {
             quadCount += quads;
+        } else if (gii >= quadCount) {
+            quadInArena += quads;
         }
     }
     uint baseVertex = fields.baseVertex;
@@ -119,11 +113,6 @@ void main() {
     // Match terrain_solid.vert's integer camera subtraction and floating-point order for identical depth.
     vec3 sectionOriginBlocks = vec3(chunkOrigin * 16 - CameraBlockPos);
 
-    // This mesh workgroup owns a 16-quad slice of the section; the task spawned
-    // ceil(quadCount*2/32) = ceil(quadCount/16) child workgroups.
-    uint wgQuadBase = localGroup * QUADS_PER_MESH_WG;
-    uint localPair = gl_LocalInvocationIndex >> 1u;    // 0..15: quad within this workgroup
-    uint gii = wgQuadBase + localPair;                 // absolute quad index within the section
     bool tri1 = (gl_LocalInvocationIndex & 1u) == 1u;  // false = tri (0,1,2), true = tri (0,2,3)
 
     // Screen pixel size (host writes it into the HiZ UBO .w pads) drives the per-triangle cull.
@@ -155,16 +144,6 @@ void main() {
     vec2 spA = vec2(0.0), spB = vec2(0.0);
     bool behindLocal = false;
     if (inRange) {
-        // Per-facing arena re-base: map the sequential visible quad gii to its facing's contiguous arena
-        // sub-range (Sodium partitions a section's arena per facing; masked-out facings have zero visible width).
-        uint facing = 0u;
-        for (uint i = 0u; i < FACING_COUNT; i++) {
-            if (facingVisibleQuadStart[i] <= gii
-                    && (i + 1u == FACING_COUNT || facingVisibleQuadStart[i + 1u] > gii)) {
-                facing = i;
-            }
-        }
-        uint quadInArena = facingArenaQuadStart[facing] + (gii - facingVisibleQuadStart[facing]);
         uint quadVertexBase = baseVertex + quadInArena * 4u;
 #ifdef _FLW_TERRAIN_OVERLAY
         TerrainReceivers receivers=TerrainReceivers(terrainReceiverAddresses[slot]);
@@ -237,10 +216,11 @@ void main() {
     uvec4 drawBallot = subgroupBallot(draw);
     uint compactId = subgroupBallotExclusiveBitCount(drawBallot);
     uint primCount = subgroupBallotBitCount(drawBallot);
-    bool partnerDraw = subgroupShuffleXor(draw ? 1u : 0u, 1u) != 0u;
-    bool quadKeep = draw || partnerDraw;
-    uint quadBallot = subgroupBallot(quadKeep && !tri1).x;
-    uint quadSlot = bitCount(quadBallot & ((1u << (gl_SubgroupInvocationID & ~1u)) - 1u));
+    // Fold each pair's two triangle bits into its even lane. Both lanes use that bit and rank.
+    uint quadBallot = (drawBallot.x | (drawBallot.x >> 1u)) & 0x55555555u;
+    uint pairBit = 1u << (gl_SubgroupInvocationID & ~1u);
+    bool quadKeep = (quadBallot & pairBit) != 0u;
+    uint quadSlot = bitCount(quadBallot & (pairBit - 1u));
     uint outVertexBase = quadSlot * 4u;
 
     // EXT: declare the output sizes once, uniformly, before any write.

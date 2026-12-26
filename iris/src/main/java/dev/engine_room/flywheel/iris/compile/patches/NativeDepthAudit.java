@@ -72,7 +72,9 @@ final class NativeDepthAudit {
             String relative = path.getPathString().substring(1);
             if (source == null) return relative + " is missing";
             String depthLines = depthLines(source);
-            if (!depthLines.isEmpty() && !fingerprint(depthLines).equals(certified.get(relative))) return relative;
+            if (!depthLines.isEmpty() && !certified.getOrDefault(relative, "").contains(fingerprint(depthLines))) {
+                return relative;
+            }
             Matcher include = PackPatch.INCLUDE.matcher(source);
             while (include.find()) {
                 String target = include.group(1);
@@ -83,7 +85,22 @@ final class NativeDepthAudit {
         String properties = source(root, AbsolutePackPath.fromAbsolutePath("/" + PROPERTIES), overrides);
         if (properties == null) return null;
         String entries = depthEntries(properties);
-        return entries.isEmpty() || fingerprint(entries).equals(certified.get(PROPERTIES)) ? null : PROPERTIES;
+        return entries.isEmpty() || certified.getOrDefault(PROPERTIES, "").contains(fingerprint(entries)) ? null : PROPERTIES;
+    }
+
+    // Apply only unambiguous fragments of the staged depth port. The caller commits the whole set
+    // together after the depth audit.
+    static boolean edit(Path root, Map<Path, String> staged, String path, String... replacements) {
+        Path file = AbsolutePackPath.fromAbsolutePath(path).resolved(root);
+        String source = staged.get(file);
+        for (int i = 0; i < replacements.length; i += 2) {
+            String from = replacements[i];
+            int start = source.indexOf(from);
+            if (start < 0 || source.indexOf(from, start + 1) >= 0) return false;
+            source = source.substring(0, start) + replacements[i + 1] + source.substring(start + from.length());
+        }
+        staged.put(file, source);
+        return true;
     }
 
     private static @Nullable String source(Path root, AbsolutePackPath path, Map<Path, String> overrides) {

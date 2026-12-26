@@ -26,6 +26,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 import java.util.stream.Collectors;
 
 /**
@@ -255,28 +256,27 @@ final class FarComposite {
     }
 
     // Every state a composite sets, read back before it.
-    private record Saved(int framebuffer, int[] viewport, int program, int vertexArray, int activeTexture,
-                         int[] units, int[] textures, int[] samplers, boolean depthTest, int depthFunc,
+    private record Saved(int framebuffer, IntBuffer viewport, int program, int vertexArray, int activeTexture,
+                         int[] units, IntBuffer bindings, boolean depthTest, int depthFunc,
                          boolean depthMask,
                          boolean stencilTest, @Nullable Stencil stencil, boolean blend, ByteBuffer colorMask,
                          boolean cull, boolean scissor) {
         static Saved read(MemoryStack stack, int[] units, boolean changesStencil) {
-            int[] viewport = new int[4];
+            var viewport = stack.mallocInt(4);
             GL11C.glGetIntegerv(GL11C.GL_VIEWPORT, viewport);
             int activeTexture = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
-            int[] textures = new int[units.length];
-            int[] samplers = new int[units.length];
+            var bindings = stack.mallocInt(2 * units.length);
             for (int i = 0; i < units.length; i++) {
                 GL13C.glActiveTexture(GL13C.GL_TEXTURE0 + units[i]);
-                textures[i] = GL11C.glGetInteger(GL11C.GL_TEXTURE_BINDING_2D);
-                samplers[i] = GL11C.glGetInteger(GL33C.GL_SAMPLER_BINDING);
+                bindings.put(2 * i, GL11C.glGetInteger(GL11C.GL_TEXTURE_BINDING_2D));
+                bindings.put(2 * i + 1, GL11C.glGetInteger(GL33C.GL_SAMPLER_BINDING));
             }
             GL13C.glActiveTexture(activeTexture);
             ByteBuffer colorMask = stack.malloc(4);
             GL30C.glGetBooleani_v(GL11C.GL_COLOR_WRITEMASK, 0, colorMask);
             return new Saved(GL11C.glGetInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING), viewport,
                     GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM), GL11C.glGetInteger(GL30C.GL_VERTEX_ARRAY_BINDING),
-                    activeTexture, units, textures, samplers, GL11C.glIsEnabled(GL11C.GL_DEPTH_TEST),
+                    activeTexture, units, bindings, GL11C.glIsEnabled(GL11C.GL_DEPTH_TEST),
                     GL11C.glGetInteger(GL11C.GL_DEPTH_FUNC), GL11C.glGetBoolean(GL11C.GL_DEPTH_WRITEMASK),
                     GL11C.glIsEnabled(GL11C.GL_STENCIL_TEST), changesStencil ? Stencil.read() : null,
                     GL30C.glIsEnabledi(GL11C.GL_BLEND, 0), colorMask,
@@ -298,13 +298,13 @@ final class FarComposite {
             toggle(GL11C.GL_DEPTH_TEST, depthTest);
             for (int i = 0; i < units.length; i++) {
                 GL13C.glActiveTexture(GL13C.GL_TEXTURE0 + units[i]);
-                GL33C.glBindSampler(units[i], samplers[i]);
-                GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, textures[i]);
+                GL33C.glBindSampler(units[i], bindings.get(2 * i + 1));
+                GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, bindings.get(2 * i));
             }
             GL13C.glActiveTexture(activeTexture);
             GL30C.glBindVertexArray(vertexArray);
             GL20C.glUseProgram(program);
-            GL11C.glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            GL11C.glViewport(viewport.get(0), viewport.get(1), viewport.get(2), viewport.get(3));
             GL30C.glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, framebuffer);
         }
     }

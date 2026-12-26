@@ -1,8 +1,10 @@
 package dev.engine_room.flywheel.api.visualization;
 
 import dev.engine_room.flywheel.api.backend.BackendImplemented;
+import dev.engine_room.flywheel.api.compute.GpuCompute;
 import dev.engine_room.flywheel.api.instance.InstancerProvider;
 import net.minecraft.core.Vec3i;
+import org.jspecify.annotations.Nullable;
 
 /**
  * A context object passed on visual creation.
@@ -36,4 +38,11 @@ public interface VisualizationContext {
      * @see VisualEmbedding
      */
     VisualEmbedding createEmbedding(Vec3i renderOrigin);
+
+    /**
+     * GPU memory and compute tasks, or {@code null} if this backend has none on this device or under this shaderpack.
+     */
+    default @Nullable GpuCompute compute() {
+        return null;
+    }
 }

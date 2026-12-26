@@ -26,7 +26,7 @@ import dev.engine_room.flywheel.backend.engine.terrain.TerrainOverlayDraw;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainReceiverBuffers;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainRegionInput;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainSectionRegistry;
-import dev.engine_room.flywheel.impl.mixin.sodium.ChunkRenderListAccessor;
+import dev.engine_room.flywheel.backend.mixin.ChunkRenderListAccessor;
 import dev.engine_room.flywheel.iris.compile.GuestOit;
 import dev.engine_room.flywheel.iris.compile.GuestPipelines;
 import dev.engine_room.flywheel.iris.compile.OitPass;
@@ -72,6 +72,10 @@ public final class GuestTerrainDispatcher implements TerrainDispatcher, SodiumTe
     private final SharedQuadIndexBuffer indices = new SharedQuadIndexBuffer(SharedQuadIndexBuffer.IndexFormat.INTEGER);
     private static boolean initFailed;
     private final List<RenderRegion> regions = new ArrayList<>();
+    private final List<long[]> nativeMasks = new ArrayList<>();
+    private final ByteBuffer parameters = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder());
+    private final Map<String, List<GpuBufferSlice>> cullBuffers = new HashMap<>();
+    private final Map<String, List<GpuBufferSlice>> drawBuffers = new HashMap<>();
     private final boolean capturesTerrain;
     private boolean translucentCommandsReady;
     private boolean captured;
@@ -92,7 +96,7 @@ public final class GuestTerrainDispatcher implements TerrainDispatcher, SodiumTe
             capturesTerrain = GuestPipelines.deferredCapture(parent)
                     || GuestOit.get(parent, false) != null;
             // Warmed, or built here: the terrain owner leaves terrain to Sodium when initialization fails.
-            GuestPipelines.compute(CULL, null, STORAGE);
+            GuestPipelines.compute(CULL, STORAGE);
         } catch (RuntimeException failure) {
             registry.delete();
             indices.delete();
@@ -124,14 +128,14 @@ public final class GuestTerrainDispatcher implements TerrainDispatcher, SodiumTe
         boolean captured = mode.compositesTranslucent() && GuestPipelines.deferredCapture(pipeline);
         var wavelet = mode.compositesTranslucent() ? GuestOit.get(pipeline, false) : null;
         if (!opaque && !captured && wavelet == null) return;
-        GuestPipelines.compute(CULL, null, STORAGE);
+        GuestPipelines.compute(CULL, STORAGE);
         for (var overlays : TerrainOverlayPipelines.warmVariants()) {
             if (opaque) {
                 GuestPipelines.warmTerrain(false, false, false, null, overlays);
                 GuestPipelines.warmTerrain(true, false, false, null, overlays);
             }
             if (captured) GuestPipelines.warmTerrain(true, true, false, null, overlays);
-            if (wavelet != null) for (var pass : OitPass.values()) {
+            if (wavelet != null) for (var pass : OitPass.VALUES) {
                 if (pass != OitPass.COEFFICIENTS || wavelet.hasCoefficients())
                     GuestPipelines.warmTerrain(true, true, false, pass, overlays);
             }
@@ -182,7 +186,6 @@ public final class GuestTerrainDispatcher implements TerrainDispatcher, SodiumTe
         translucentCommandsReady = false;
         regions.clear();
         var lists = manager.getRenderLists().iterator(false);
-        List<long[]> nativeMasks = new ArrayList<>();
         int maxIndices = 0;
         while (lists.hasNext()) {
             var list = lists.next();
@@ -220,6 +223,7 @@ public final class GuestTerrainDispatcher implements TerrainDispatcher, SodiumTe
             maxIndices = Math.max(maxIndices, Math.max(registry.translucentMaxIndexCount(region.getId()),
                     Math.max(registry.maxIndexCount(0, region.getId()), registry.maxIndexCount(1, region.getId()))));
         }
+        nativeMasks.clear();
         indices.ensureCapacity(maxIndices);
         regionBuffer = grow(regionBuffer, count * 16L, "flywheel guest terrain regions");
         visibility = grow(visibility, count * 32L, "flywheel guest terrain native visibility");
@@ -243,25 +247,28 @@ public final class GuestTerrainDispatcher implements TerrainDispatcher, SodiumTe
         int count = regions.size();
         boolean translucent = terrainPass == 2;
         var encoder = RenderSystem.getDevice().createCommandEncoder();
-        ByteBuffer parameters = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder());
+        parameters.clear();
         parameters.putInt(GuestTerrainGate.cameraIntX).putInt(GuestTerrainGate.cameraIntY)
                   .putInt(GuestTerrainGate.cameraIntZ).putInt(shadow ? 1 : translucent ? 2 : 0).flip();
         var params = encoder.transientMemory().uploadGpu(parameters,
                 RenderSystem.getDevice().getDeviceInfo().limits().minUniformOffsetAlignment(), GpuBuffer.USAGE_UNIFORM);
         encoder.writeToBuffer(counts.slice(0, count * 4L), countData.position(0).limit(count * 4));
-        GuestPipelines.compute(CULL, null, STORAGE).dispatch(Map.of("_FlwTerrainRegions",
-                List.of(regionBuffer.slice()), "_FlwTerrainSections",
-                List.of(translucent ? registry.translucentSectionDataSlice() : registry.sectionDataSlice(terrainPass)),
-                "_FlwTerrainVisibility", List.of(visibility.slice()), "_FlwTerrainCommands", List.of(commands.slice()),
-                "_FlwTerrainCounts", List.of(counts.slice()),
-                "_FlwTerrainCull", List.of(params)), new Vector3i(count, 1, 1));
+        var sections = translucent ? registry.translucentSectionDataSlice() : registry.sectionDataSlice(terrainPass);
+        cullBuffers.put("_FlwTerrainRegions", List.of(regionBuffer.slice()));
+        cullBuffers.put("_FlwTerrainSections", List.of(sections));
+        cullBuffers.put("_FlwTerrainVisibility", List.of(visibility.slice()));
+        cullBuffers.put("_FlwTerrainCommands", List.of(commands.slice()));
+        cullBuffers.put("_FlwTerrainCounts", List.of(counts.slice()));
+        cullBuffers.put("_FlwTerrainCull", List.of(params));
+        GuestPipelines.compute(CULL, STORAGE).dispatch(cullBuffers, new Vector3i(count, 1, 1));
         GuestPipelines.computeToDraws();
     }
 
     private void record(GuestPipelines.Program program) {
         int count = regions.size();
         try (var pass = program.open()) {
-            Map<String, List<GpuBufferSlice>> buffers = new HashMap<>();
+            var buffers = drawBuffers;
+            buffers.clear();
             buffers.put("u_Globals", List.of(GuestTerrainGate.globals()));
             buffers.put("iris_Globals", List.of(RenderSystem.getGlobalSettingsUniform().slice()));
             buffers.put("_flw_RegionInputBuf", List.of(regionBuffer.slice()));
@@ -370,7 +377,7 @@ public final class GuestTerrainDispatcher implements TerrainDispatcher, SodiumTe
                             GpuTextureView _,
                             GpuSampler _) {
         if (pass == 3) drawCaptured();
-        else drawWavelet(OitPass.values()[pass]);
+        else drawWavelet(OitPass.VALUES[pass]);
     }
 
     @Override
@@ -394,8 +401,10 @@ public final class GuestTerrainDispatcher implements TerrainDispatcher, SodiumTe
         GuestTerrainGate.packActive = false;
         registry.delete();
         indices.delete();
-        for (var buffer : new GpuBuffer[]{regionBuffer, visibility, times, commands, counts}) {
-            if (buffer != null) Iris.getRenderBackend().retire(buffer::close);
-        }
+        GuestTerrainBuffers.retire(regionBuffer);
+        GuestTerrainBuffers.retire(visibility);
+        GuestTerrainBuffers.retire(times);
+        GuestTerrainBuffers.retire(commands);
+        GuestTerrainBuffers.retire(counts);
     }
 }

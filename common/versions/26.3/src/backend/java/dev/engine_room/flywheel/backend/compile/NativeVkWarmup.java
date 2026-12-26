@@ -33,18 +33,18 @@ final class NativeVkWarmup {
             return;
         }
         NativeVkEngineWarmup.Snapshot engine = NativeVkEngineWarmup.snapshot();
-        for (boolean water : new boolean[]{false, true}) {
-            for (boolean clouds : new boolean[]{false, true}) {
-                warm(new VkNativeOitPass.Spec(depthFormat, water, clouds, false, insert != null), declarations, insert,
+        for (int flags = 0; flags < 4; flags++) {
+            boolean clouds = (flags & 1) != 0;
+            boolean water = (flags & 2) != 0;
+            warm(new VkNativeOitPass.Spec(depthFormat, water, clouds, false, insert != null), declarations, insert,
+                    engine);
+            if (clouds && NativeOitWarmup.CUSTOM_CLOUDS) {
+                warm(new VkNativeOitPass.Spec(depthFormat, water, true, true, insert != null), declarations, insert,
                         engine);
-                if (clouds && NativeOitWarmup.supportsCustomClouds()) {
-                    warm(new VkNativeOitPass.Spec(depthFormat, water, true, true, insert != null), declarations, insert,
-                            engine);
-                }
             }
         }
         VkNativeOitPass emission = VkNativeOitPass.getEmission(depthFormat);
-        warm(emission, declarations, insert, true, NativeOitWarmup.supportsCustomClouds());
+        warm(emission, declarations, insert, true, NativeOitWarmup.CUSTOM_CLOUDS);
         engine.warm(emission, insert);
     }
 

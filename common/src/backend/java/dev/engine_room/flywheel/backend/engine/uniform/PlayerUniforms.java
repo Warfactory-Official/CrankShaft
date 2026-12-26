@@ -94,7 +94,8 @@ public final class PlayerUniforms extends UniformWriter {
         for (InteractionHand hand : HANDS) {
             if (player.getItemInHand(hand).getItem() instanceof BlockItem blockItem) {
                 Block block = blockItem.getBlock();
-                int blockLight = block.defaultBlockState().getLightEmission();
+                int blockLight = block.defaultBlockState()
+                                      .getLightEmission(#if NEOFORGE player.level(), player.blockPosition() #endif);
                 if (heldLight < blockLight) {
                     heldLight = blockLight;
                 }

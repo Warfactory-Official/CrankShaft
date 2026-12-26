@@ -9,24 +9,9 @@ base {
     archivesName = "meshlet"
 }
 
-val commonMainJava: Configuration = configurations.create("commonMainJava") { isCanBeResolved = true; isCanBeConsumed = false }
-val commonApiJava: Configuration = configurations.create("commonApiJava") { isCanBeResolved = true; isCanBeConsumed = false }
-val commonLibJava: Configuration = configurations.create("commonLibJava") { isCanBeResolved = true; isCanBeConsumed = false }
-val commonBackendJava: Configuration = configurations.create("commonBackendJava") { isCanBeResolved = true; isCanBeConsumed = false }
-
-dependencies {
-    commonMainJava(project(path = siblingProjectPath("common"), configuration = "commonMainJava"))
-    commonApiJava(project(path = siblingProjectPath("common"), configuration = "commonApiJava"))
-    commonLibJava(project(path = siblingProjectPath("common"), configuration = "commonLibJava"))
-    commonBackendJava(project(path = siblingProjectPath("common"), configuration = "commonBackendJava"))
-}
-
 sourceSets {
     named("main") {
-        compileClasspath += commonMainJava
-        compileClasspath += commonApiJava
-        compileClasspath += commonLibJava
-        compileClasspath += commonBackendJava
+        compileClasspath += engineClasses("fabric")
     }
 }
 

@@ -6,7 +6,7 @@ import dev.engine_room.flywheel.backend.TerrainMode;
 import dev.engine_room.flywheel.backend.compile.LightSmoothness;
 import dev.engine_room.flywheel.impl.BackendManagerImpl;
 import dev.engine_room.flywheel.impl.FlwConfig;
-import dev.engine_room.flywheel.impl.FlwImplXplat;
+import dev.engine_room.flywheel.impl.MixinMods;
 import net.caffeinemc.mods.sodium.api.config.ConfigEntryPoint;
 import net.caffeinemc.mods.sodium.api.config.StorageEventHandler;
 import net.caffeinemc.mods.sodium.api.config.option.OptionFlag;
@@ -163,7 +163,7 @@ public final class SodiumConfig implements ConfigEntryPoint {
                                                           config::setUseCommonPool, config::useCommonPool)
                                                           .setImpact(OptionImpact.VARIES)
                                                           .setFlags(OptionFlag.REQUIRES_GAME_RESTART))));
-        if (FlwImplXplat.INSTANCE.isModLoaded("vanillate")) {
+        if (MixinMods.loaded("vanillate")) {
             try {
                 Class.forName("dev.engine_room.vanillin.config.SodiumVanillinConfig")
                      .getMethod("registerPage", ConfigBuilder.class, ModOptionsBuilder.class)

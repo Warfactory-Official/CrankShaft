@@ -1,5 +1,8 @@
 package dev.engine_room.flywheel.iris.compile.patches;
 
+import dev.engine_room.flywheel.iris.compile.GuestShaders;
+import io.github.douira.glsl_transformer.ast.node.Version;
+import io.github.douira.glsl_transformer.ast.print.ASTPrinter;
 import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
 import org.jspecify.annotations.Nullable;
 
@@ -48,10 +51,9 @@ final class SeusRearReflection {
                                                            "normalize(_flw_rearGetGBufferDataTransparent((vec2(pixel) + 0.5) / screenSize, node, 1.0)"
                                                                    + ".geoNormal)",
                                                            DeferredLodDepth.opaque(root, "pixel"))
+                                                   .replace("_FLW_REAR_ORIGIN", RearReflectionTiles.DIRECT_ORIGIN)
                                                    .replace("texelFetch(depthtex0, pixel, 0).x",
-                                                           DeferredLodDepth.front(root, "pixel"))
-                                                   .replace("texelFetch(depthtex0, neighbour, 0).x",
-                                                           DeferredLodDepth.front(root, "neighbour")),
+                                                           DeferredLodDepth.front(root, "pixel")),
                     ASTInjectionPoint.END);
         });
     }
@@ -63,35 +65,36 @@ final class SeusRearReflection {
      * passes. {@code fragment}/{@code vertex}/{@code buffers}: the boundary pass.
      */
     static @Nullable String boundaryFilter(String fragment, String vertex, int[] buffers, boolean reversed) {
-        boolean[] filters = {false};
-        String pass = transform(DeferredLodDepth.seus(fragment, reversed), (tree, root, parser) -> {
-            var main = function(root, "main");
-            var hdr = SeusDeferredPatch.hdrBranch(main, root, "");
-            if (hdr == null) throw unsupported("SEUS boundary branch");
-            filters[0] = SeusDeferredPatch.filtersTrace(root, hdr);
-            if (!filters[0]) return;
-            RearReflectionCompute.fragmentPosition(tree, root, parser);
-            ShaderDeclarations.uniform(tree, root, parser, "vec2", "screenSize");
-            inject(tree, parser, DeferredOitProfile.resource("layer_storage.glsl"),
-                    ASTInjectionPoint.BEFORE_DECLARATIONS);
-            SeusDeferredPatch.filter(tree, root, parser, hdr, buffers);
-            main.detachAndDelete();
-            RearReflectionCompute.vertexInputs(tree, root, parser, vertex);
-            String pixelGlobals = RearReflectionCompute.pixelGlobals(tree);
-            RearReflectionCompute.computeStage(tree, root, parser);
-            inject(tree, parser, DeferredOitProfile.resource("seus_rear_filter.glsl")
-                                                   .replace("_FLW_PIXEL_GLOBALS", pixelGlobals)
-                                                   .replace("_FLW_ATTRIBUTES", SeusDeferredPatch.attributes("node"))
-                                                   .replace("texelFetch(depthtex0, pixel, 0).r",
-                                                           DeferredLodDepth.front(root, "pixel"))
-                                                   .replace("texelFetch(depthtex1, pixel, 0).r",
-                                                           DeferredLodDepth.opaque(root, "pixel"))
-                                                   .replace("texelFetch(depthtex0, tap, 0).r",
-                                                           DeferredLodDepth.front(root, "tap"))
-                                                   .replace("texelFetch(depthtex1, tap, 0).r",
-                                                           DeferredLodDepth.opaque(root, "tap")),
-                    ASTInjectionPoint.END);
-        });
-        return filters[0] ? pass : null;
+        var parser = GuestShaders.versionedTransformer();
+        var tree = parser.parseSeparateTranslationUnit(DeferredLodDepth.seus(fragment, reversed));
+        var root = tree.getRoot();
+        var main = function(root, "main");
+        var hdr = SeusDeferredPatch.hdrBranch(main, root, "");
+        if (hdr == null) throw unsupported("SEUS boundary branch");
+        if (!SeusDeferredPatch.filtersTrace(root, hdr)) return null;
+
+        tree.getVersionStatement().version = Version.fromNumber(430);
+        RearReflectionCompute.fragmentPosition(tree, root, parser);
+        ShaderDeclarations.uniform(tree, root, parser, "vec2", "screenSize");
+        inject(tree, parser, DeferredOitProfile.resource("layer_storage.glsl"),
+                ASTInjectionPoint.BEFORE_DECLARATIONS);
+        SeusDeferredPatch.filter(tree, root, parser, hdr, buffers);
+        main.detachAndDelete();
+        RearReflectionCompute.vertexInputs(tree, root, parser, vertex);
+        String pixelGlobals = RearReflectionCompute.pixelGlobals(tree);
+        RearReflectionCompute.computeStage(tree, root, parser);
+        inject(tree, parser, DeferredOitProfile.resource("seus_rear_filter.glsl")
+                                               .replace("_FLW_PIXEL_GLOBALS", pixelGlobals)
+                                               .replace("_FLW_ATTRIBUTES", SeusDeferredPatch.attributes("node"))
+                                               .replace("texelFetch(depthtex0, pixel, 0).r",
+                                                       DeferredLodDepth.front(root, "pixel"))
+                                               .replace("texelFetch(depthtex1, pixel, 0).r",
+                                                       DeferredLodDepth.opaque(root, "pixel"))
+                                               .replace("texelFetch(depthtex0, tap, 0).r",
+                                                       DeferredLodDepth.front(root, "tap"))
+                                               .replace("texelFetch(depthtex1, tap, 0).r",
+                                                       DeferredLodDepth.opaque(root, "tap")),
+                ASTInjectionPoint.END);
+        return ASTPrinter.print(parser.getPrintType(), tree);
     }
 }

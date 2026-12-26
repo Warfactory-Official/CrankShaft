@@ -23,6 +23,7 @@ import org.lwjgl.opengl.GL20;
 import java.io.File;
 import java.io.FileWriter;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * Builder style class for compiling shaders.
@@ -32,13 +33,15 @@ import java.util.*;
  */
 public class Compilation {
     public static final boolean DUMP_SHADER_SOURCE = System.getProperty("flw.dumpShaderSource") != null;
+    private static final Pattern VERSION_LINE = Pattern.compile("(?m)^[ \\t]*#version[^\\r\\n]*");
 
     private final List<SourceFile> files = new ArrayList<>();
-    private final StringBuilder generatedSource = new StringBuilder();
+    // Port: retain the generated chunks for diagnostics. Only a failed compile needs a separate file 0.
+    private final StringJoiner generatedSource = new StringJoiner("\n", "", "\n").setEmptyValue("");
     private final Set<String> extensions = new LinkedHashSet<>();
     private final StringBuilder defines = new StringBuilder();
     private final Set<String> mojImports = new LinkedHashSet<>();
-    private final StringBuilder components = new StringBuilder();
+    private final List<String> components = new ArrayList<>();
     private String versionLine = "";
     private int generatedLines = 0;
 
@@ -99,18 +102,17 @@ public class Compilation {
     }
 
     public String assembledSource() {
-        StringBuilder out = new StringBuilder();
-        out.append(versionLine);
+        // Join the original bodies directly into the final string after all directives have been collected.
+        var out = new StringJoiner("");
+        out.add(versionLine);
         for (String ext : extensions) {
-            out.append(ext)
-               .append('\n');
+            out.add(ext).add("\n");
         }
-        out.append(defines);
+        out.add(defines);
         for (String moj : mojImports) {
-            out.append(moj)
-               .append('\n');
+            out.add(moj).add("\n");
         }
-        out.append(components);
+        for (String chunk : components) out.add(chunk);
         return out.toString();
     }
 
@@ -169,9 +171,7 @@ public class Compilation {
      * the host. This does not rewrite the host's shader body.
      */
     public void appendNativeStage(SourceComponent component) {
-        String source = component.source().replaceAll("(?m)^[ \\t]*#version[^\\r\\n]*", "");
-        appendHeader(component, source);
-        components.append(source);
+        appendBody(component, VERSION_LINE.matcher(component.source()).replaceAll(""));
     }
 
     /**
@@ -179,7 +179,7 @@ public class Compilation {
      * extensions join the declared ones, as {@link #appendComponent} hoists them; its own defines stay positional.
      */
     public void appendHostStage(SourceComponent component) {
-        append(component, component.source().replaceAll("(?m)^[ \\t]*#version[^\\r\\n]*", ""));
+        append(component, VERSION_LINE.matcher(component.source()).replaceAll(""));
     }
 
     public void appendComponent(SourceComponent component) {
@@ -193,59 +193,53 @@ public class Compilation {
 
     private void append(SourceComponent component, String source) {
         if (source.contains("#extension")) {
-            StringBuilder body = new StringBuilder();
-            int conditionalDepth = 0;
-            for (String line : source.split("\n", -1)) {
-                String trimmed = line.strip();
-                if (trimmed.startsWith("#extension")) {
-                    if (conditionalDepth > 0) {
-                        throw new IllegalStateException("Conditional #extension in shader body " + component.name()
-                                + " ('" + trimmed + "'): declare per-variant extensions in Java via "
-                                + "Compilation.requireExtension, not inside a #ifdef.");
-                    }
-                    int comment = trimmed.indexOf("//");
-                    extensions.add((comment >= 0 ? trimmed.substring(0, comment) : trimmed).strip());
-                } else {
-                    body.append(line)
-                        .append('\n');
+            source = hoistExtensions(component, source);
+        }
+        appendBody(component, source);
+    }
+
+    private String hoistExtensions(SourceComponent component, String source) {
+        var body = new StringBuilder(source.length() + 1);
+        int conditionalDepth = 0;
+        int start = 0;
+        // Preserve the trailing empty line when the source ends in a newline.
+        while (start <= source.length()) {
+            int end = source.indexOf('\n', start);
+            if (end < 0) end = source.length();
+            int first = start;
+            while (first < end && Character.isWhitespace(source.charAt(first))) first++;
+            if (source.startsWith("#extension", first)) {
+                String directive = source.substring(first, end).stripTrailing();
+                if (conditionalDepth > 0) {
+                    throw new IllegalStateException("Conditional #extension in shader body " + component.name()
+                            + " ('" + directive + "'): declare per-variant extensions in Java via "
+                            + "Compilation.requireExtension, not inside a #ifdef.");
                 }
-                if (trimmed.startsWith("#if")) {
+                int comment = directive.indexOf("//");
+                extensions.add(comment < 0 ? directive : directive.substring(0, comment).stripTrailing());
+            } else {
+                body.append(source, start, end).append('\n');
+                if (source.startsWith("#if", first)) {
                     conditionalDepth++;
-                } else if (trimmed.startsWith("#endif") && conditionalDepth > 0) {
+                } else if (source.startsWith("#endif", first) && conditionalDepth > 0) {
                     conditionalDepth--;
                 }
             }
-            source = body.toString();
+            start = end + 1;
         }
-
-        appendHeader(component, source);
-
-        components.append(source);
+        return body.toString();
     }
 
-    private void appendHeader(SourceComponent component, String source) {
+    private void appendBody(SourceComponent component, String source) {
         if (component instanceof SourceFile file) {
-            int fileId = files.size() + 1;
-
             files.add(file);
-
-            components.append("\n// ")
-                      .append(file.name())
-                      .append("\n#line 0 ")
-                      .append(fileId)
-                      .append('\n');
+            components.add("\n// " + file.name() + "\n#line 0 " + files.size() + '\n');
         } else {
             // Add extra newline to keep line numbers consistent
-            generatedSource.append(source)
-                           .append('\n');
-
-            components.append("\n// (generated) ")
-                      .append(component.name())
-                      .append("\n#line ")
-                      .append(generatedLines)
-                      .append(" 0\n");
-
+            generatedSource.add(source);
+            components.add("\n// (generated) " + component.name() + "\n#line " + generatedLines + " 0\n");
             generatedLines += StringUtil.countLines(source);
         }
+        components.add(source);
     }
 }

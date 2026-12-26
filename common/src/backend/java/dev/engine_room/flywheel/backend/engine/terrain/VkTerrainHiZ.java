@@ -24,6 +24,7 @@ final class VkTerrainHiZ {
 
     final VkDepthPyramid pyramid = new VkDepthPyramid();
     private final VkBuffer[] ubo;
+    private final Matrix4f viewProjection = new Matrix4f();
     private boolean freshThisFrame;
 
     VkTerrainHiZ() {
@@ -49,7 +50,7 @@ final class VkTerrainHiZ {
         int cby = Mth.floor(camPos.y);
         int cbz = Mth.floor(camPos.z);
         long ptr = ubo[parity].mappedAddress();
-        new Matrix4f(matrices.projection()).mul(matrices.modelView()).get(0, MemoryUtil.memByteBuffer(ptr, 64));
+        viewProjection.set(matrices.projection()).mul(matrices.modelView()).getToAddress(ptr);
         MemoryUtil.memPutFloat(ptr + 64L, (float) (camPos.x - cbx));
         MemoryUtil.memPutFloat(ptr + 68L, (float) (camPos.y - cby));
         MemoryUtil.memPutFloat(ptr + 72L, (float) (camPos.z - cbz));

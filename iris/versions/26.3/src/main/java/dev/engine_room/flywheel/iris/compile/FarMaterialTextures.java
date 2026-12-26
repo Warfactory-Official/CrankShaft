@@ -123,7 +123,7 @@ public final class FarMaterialTextures {
     private static void update(int slot, int index, GpuTextureView view, GpuSampler sampler) {
         if (VkContext.isVulkanHost()) {
             int channel = index - slot * CHANNELS;
-            VkBindlessTable.setCompanion(slot, channel, VkContext.imageView(view), VkContext.sampler(sampler));
+            VkBindlessTable.setCompanion(slot, channel, view, sampler);
             textures[index] = view.texture();
             samplers[index] = sampler;
             handles[index] = VkBindlessTable.companionSlot(slot, channel);

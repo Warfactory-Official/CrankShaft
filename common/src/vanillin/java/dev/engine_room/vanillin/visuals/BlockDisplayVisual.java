@@ -8,7 +8,6 @@ import dev.engine_room.flywheel.lib.instance.InstanceTypes;
 import dev.engine_room.flywheel.lib.instance.TransformedInstance;
 import dev.engine_room.flywheel.lib.model.EmptyModel;
 import dev.engine_room.flywheel.lib.model.Models;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import dev.engine_room.flywheel.lib.visual.component.NameTagComponent;
 import dev.engine_room.flywheel.lib.visual.component.ShadowComponent;
@@ -23,7 +22,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 
-public class BlockDisplayVisual extends AbstractEntityVisual<Display.BlockDisplay> implements SimpleDynamicVisual {
+public class BlockDisplayVisual extends VanillinEntityVisual<Display.BlockDisplay> implements SimpleDynamicVisual {
     private final TransformedInstance instance;
     private final ShadowComponent shadowComponent;
     private final NameTagComponent nameTagComponent;
@@ -79,18 +78,16 @@ public class BlockDisplayVisual extends AbstractEntityVisual<Display.BlockDispla
     public void beginFrame(Context ctx) {
         if (isFirstPersonCameraEntity()) {
             instance.setVisible(false);
+            shadowComponent.radius(0.0f).beginFrame(ctx);
             nameTagComponent.delete();
             return;
         }
         nameTagComponent.beginFrame(ctx);
         Display.RenderState renderState = entity.renderState();
-        if (renderState == null) {
-            instance.setVisible(false);
-            return;
-        }
         var object = entity.blockRenderState();
-        if (object == null) {
+        if (renderState == null || object == null) {
             instance.setVisible(false);
+            shadowComponent.radius(0.0f).beginFrame(ctx);
             return;
         }
 

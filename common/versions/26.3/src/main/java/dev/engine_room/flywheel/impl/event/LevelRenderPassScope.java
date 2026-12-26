@@ -22,8 +22,12 @@ public final class LevelRenderPassScope {
     private LevelRenderPassScope() {
     }
 
-    public static RenderPass afterSolid(RenderPass pass, VisualizationManagerImpl manager, RenderContextImpl ctx) {
+    public static RenderPass afterSolid(RenderPass pass, VisualizationManagerImpl manager) {
         requireSupported(manager);
+        // Use the same camera and extraction tick that drove this render's visual updates.
+        var ctx = manager.currentFrameContext();
+        // A backend fallback in Iris's shadow pass replaces the manager mid-frame. The new one starts next frame.
+        if (ctx == null) return pass;
         RenderPassDescriptor continuation = suspend(pass);
         manager.renderDispatcher().afterEntities(ctx);
         manager.renderDispatcher().beforeCrumbling(ctx,

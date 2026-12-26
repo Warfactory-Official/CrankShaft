@@ -5,6 +5,8 @@
 #ifndef MESHLET_VK_TRANSLUCENT_CACHE_GLSL
 #define MESHLET_VK_TRANSLUCENT_CACHE_GLSL
 
+const uint QUADS_PER_MESH_WG = 16u;
+
 struct CachedVert {
     float px, py, pz;
     uint uv;

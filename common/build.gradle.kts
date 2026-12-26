@@ -55,65 +55,24 @@ sourceSets {
     }
 }
 
-fun nestedJars(notation: String, vararg names: String): Set<File> {
-    val jar = configurations.detachedConfiguration(dependencies.create(notation)).apply { isTransitive = false }
-    return zipTree(jar.singleFile).matching { names.forEach { include("META-INF/jars/$it-*.jar") } }.files
-}
-
 dependencies {
     minecraft("com.mojang:minecraft:${minecraftVersion}")
 
     compileOnly("net.caffeinemc:sodium-fabric-api:${sodiumVersion}")
     compileOnly("net.caffeinemc:sodium-fabric:${sodiumVersion}")
-    compileOnly("maven.modrinth:voxy:${voxyCompileVersion}")
-    compileOnly("maven.modrinth:distanthorizons:${distantHorizonsVersion}") { isTransitive = false }
-    compileOnly("maven.modrinth:entityculling:${entityCullingVersion}") { isTransitive = false }
-    compileOnly("maven.modrinth:lambdynamiclights:${lambDynLightsVersion}") { isTransitive = false }
-    compileOnly("maven.modrinth:entitytexturefeatures:${etfVersion}") { isTransitive = false }
-    compileOnly("maven.modrinth:entity-model-features:${emfVersion}") { isTransitive = false }
-    compileOnly("maven.modrinth:polytone:${polytoneCompileVersion}") { isTransitive = false }
-    // Jar-in-jar'd libraries their APIs expose: Polytone's content managers -> codecui; LambDynamicLights -> its
-    // behavior API, SpruceUI and Yumi supertypes.
-    compileOnly(files(provider { nestedJars("maven.modrinth:polytone:${polytoneCompileVersion}", "codecui") }))
-    compileOnly(files(provider {
-        nestedJars("maven.modrinth:lambdynamiclights:${lambDynLightsVersion}", "lambdynamiclights-api", "spruceui",
-                "yumi-mc-foundation")
-    }))
-
-    compileOnly("io.github.llamalad7:mixinextras-common:${mixinExtrasVersion}")
-    annotationProcessor("io.github.llamalad7:mixinextras-common:${mixinExtrasVersion}")
-
-    compileOnly("net.fabricmc:sponge-mixin:${mixinVersion}")
     compileOnly("net.fabricmc:fabric-loader:${fabricLoaderVersion}")
+    compileOnly("net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}")
 }
+sharedCompileDependencies(polytoneCompileVersion)
 
-// Shared bytecode follows each version's NeoForge Mixin runtime. Loom adds Fabric's Mixin as a
-// first-level loaderLibraries dependency, so a resolution rule must override it.
-configurations.named("compileClasspath") {
-    resolutionStrategy.eachDependency {
-        if (requested.group == "net.fabricmc" && requested.name == "sponge-mixin") {
-            useVersion(mixinVersion)
-        }
-    }
-}
+// Source and resource holder: each loader project compiles the shared source sets (compileShared).
+tasks.withType<JavaCompile>().configureEach { enabled = false }
 
 loom {
-    accessWidenerPath.set(versionedModuleFile("crankshaft.accesswidener"))
+    accessWidenerPath.set(versionedModuleFile("crankshaft.classtweaker"))
 
     mixin {
         useLegacyMixinAp = false
-    }
-}
-
-fun exportSourceSetJava(name: String, sourceSet: SourceSet) {
-    val configuration = configurations.create("${name}Java") {
-        isCanBeResolved = false
-        isCanBeConsumed = true
-    }
-
-    val compileTask = tasks.getByName<JavaCompile>(sourceSet.compileJavaTaskName)
-    artifacts.add(configuration.name, compileTask.destinationDirectory) {
-        builtBy(compileTask)
     }
 }
 
@@ -141,7 +100,7 @@ fun exportSourceSetResources(name: String, sourceSet: SourceSet) {
     val compileTask = tasks.getByName<ProcessResources>(sourceSet.processResourcesTaskName)
     compileTask.apply {
         exclude("**/README.txt")
-        exclude("/*.accesswidener")
+        exclude("/*.classtweaker")
     }
 
     artifacts.add(configuration.name, compileTask.destinationDir) {
@@ -150,7 +109,6 @@ fun exportSourceSetResources(name: String, sourceSet: SourceSet) {
 }
 
 fun exportSourceSet(name: String, sourceSet: SourceSet) {
-    exportSourceSetJava(name, sourceSet)
     exportSourceSetSources(name, sourceSet)
     exportSourceSetResources(name, sourceSet)
 }

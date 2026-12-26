@@ -8,6 +8,8 @@ import dev.engine_room.flywheel.backend.engine.BindlessSlots;
 import dev.engine_room.flywheel.backend.engine.MaterialSamplers;
 import net.minecraft.client.renderer.texture.TextureManager;
 import org.lwjgl.opengl.*;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 
 /**
  * GL_ARB_bindless_texture handle table: one std430 SSBO of {@code uvec2} handles at binding
@@ -51,7 +53,11 @@ public final class GlBindlessTable {
             long handle = ARBBindlessTexture.glGetTextureSamplerHandleARB(((GlTexture) texture).glId(),
                     ((GlSampler) sampler).getId());
             makeResident(handle);
-            GL45C.glNamedBufferSubData(ssbo, (long) slot * Long.BYTES, new long[]{handle});
+            try (var stack = MemoryStack.stackPush()) {
+                long data = stack.nmalloc(Long.BYTES, Long.BYTES);
+                MemoryUtil.memPutLong(data, handle);
+                GL45C.nglNamedBufferSubData(ssbo, (long) slot * Long.BYTES, Long.BYTES, data);
+            }
             version++;
             writtenTexture[slot] = texture;
             writtenSampler[slot] = sampler;

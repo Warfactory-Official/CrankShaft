@@ -2,19 +2,16 @@ package dev.engine_room.vanillin.visuals;
 
 import dev.engine_room.flywheel.api.instance.Instance;
 import dev.engine_room.flywheel.api.material.Material;
-import dev.engine_room.flywheel.api.visual.FarVisual;
 import dev.engine_room.flywheel.api.visual.FarVisualState;
 import dev.engine_room.flywheel.api.visualization.VisualizationContext;
 import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.lib.model.part.InstanceTree;
 import dev.engine_room.flywheel.lib.model.part.ModelTree;
 import dev.engine_room.flywheel.lib.model.part.ModelTrees;
-import dev.engine_room.flywheel.lib.visual.AbstractBlockEntityVisual;
 import dev.engine_room.flywheel.lib.visual.FarVisualStates;
 import net.minecraft.client.model.geom.ModelLayerLocation;
 import net.minecraft.client.model.geom.ModelLayers;
 import net.minecraft.client.model.geom.PartPose;
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.Mth;
@@ -22,14 +19,12 @@ import net.minecraft.world.entity.animal.golem.CopperGolemOxidationLevels;
 import net.minecraft.world.level.block.CopperGolemStatueBlock;
 import net.minecraft.world.level.block.WeatheringCopper;
 import net.minecraft.world.level.block.entity.CopperGolemStatueBlockEntity;
-import org.joml.Matrix4f;
-import org.joml.Matrix4fc;
 
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.function.Consumer;
 
-public class CopperGolemStatueVisual extends AbstractBlockEntityVisual<CopperGolemStatueBlockEntity> implements FarVisual {
+public class CopperGolemStatueVisual extends ModelTreeBlockEntityVisual<CopperGolemStatueBlockEntity> {
     private static final Map<CopperGolemStatueBlock.Pose, ModelLayerLocation> POSE_LAYERS = new EnumMap<>(
             CopperGolemStatueBlock.Pose.class);
     private static final Map<WeatheringCopper.WeatherState, Material> MATERIALS = new EnumMap<>(
@@ -44,7 +39,6 @@ public class CopperGolemStatueVisual extends AbstractBlockEntityVisual<CopperGol
 
     private final ModelTree model;
     private final InstanceTree instances;
-    private final Matrix4fc initialPose;
     private final PartPose retainedRootPose;
     private int packedLight;
 
@@ -59,7 +53,7 @@ public class CopperGolemStatueVisual extends AbstractBlockEntityVisual<CopperGol
 
         model = ModelTrees.of(POSE_LAYERS.get(pose), materialFor(oxidation));
         instances = InstanceTree.create(instancerProvider(), model);
-        initialPose = createInitialPose();
+        setInitialPose();
         // CopperGolemStatueModel.setupAnim.
         instances.yPos(0.0F);
         instances.zRot(Mth.PI);
@@ -79,13 +73,17 @@ public class CopperGolemStatueVisual extends AbstractBlockEntityVisual<CopperGol
         });
     }
 
-    private Matrix4fc createInitialPose() {
-        BlockPos visualPos = getVisualPosition();
+    private void setInitialPose() {
         Direction facing = blockState.getValue(CopperGolemStatueBlock.FACING);
-        return new Matrix4f()
-                .translate(visualPos.getX(), visualPos.getY(), visualPos.getZ())
-                .translate(0.5F, 0.0F, 0.5F)
-                .rotateY(-facing.getOpposite().toYRot() * Mth.DEG_TO_RAD);
+        initialPose.translation(visualPos.getX(), visualPos.getY(), visualPos.getZ())
+                   .translate(0.5F, 0.0F, 0.5F)
+                   .rotateY(-facing.getOpposite().toYRot() * Mth.DEG_TO_RAD);
+    }
+
+    @Override
+    protected void rebaseModel(float _) {
+        setInitialPose();
+        instances.rebase(initialPose);
     }
 
     @Override

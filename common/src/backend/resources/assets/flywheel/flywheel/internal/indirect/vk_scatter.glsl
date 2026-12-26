@@ -1,7 +1,13 @@
 layout(local_size_x = 32) in;
 
+struct CopyRange {
+    uint source;
+    uint destination;
+    uint count;
+};
+
 layout(std430, binding = 0) restrict readonly buffer Copies {
-    uvec2 copies[];
+    CopyRange copies[];
 };
 
 layout(std430, binding = 1) restrict readonly buffer Src {
@@ -15,9 +21,8 @@ layout(std430, binding = 2) restrict writeonly buffer Dst {
 uniform uint _flw_firstCopy;
 
 void main() {
-    // Source snapshots use the same offsets as the destination object storage.
-    uvec2 copy = copies[_flw_firstCopy + gl_WorkGroupID.x];
-    for (uint i = gl_LocalInvocationID.x; i < copy.y; i += 32u) {
-        dst[copy.x + i] = src[copy.x + i];
+    CopyRange copy = copies[_flw_firstCopy + gl_WorkGroupID.x];
+    for (uint i = gl_LocalInvocationID.x; i < copy.count; i += 32u) {
+        dst[copy.destination + i] = src[copy.source + i];
     }
 }

@@ -1,14 +1,11 @@
 layout(local_size_x = 64) in;
 
-layout(std140) uniform _FlwGuestCull {
-    vec4 _flw_guestPlanes[6];
-};
-
 struct _FlwGuestModel {
     mat4 embed;
     vec4 bounds;
     uvec4 offsets;
-    // instances, draws, ordered (visible instances keep instance order), first visibility word if ordered
+    // instances, draws, a block's visibility words in the heap, first order word + 1 if visible instances keep their
+    // order, else 0
     uvec4 counts;
 };
 
@@ -30,6 +27,15 @@ layout(std430) readonly buffer _FlwGuestDrawIndices { uint _flw_guestDrawIndices
 layout(std430) writeonly buffer _FlwGuestOrderWords { uint _flw_guestOrderWords[]; };
 
 shared uint _flw_orderWords[2];
+
+#ifdef _FLW_GUEST_BLOCKS
+// Whether the frame stored the slot.
+bool _flw_guestStored(_FlwGuestModel model, uint slot) {
+    return (flw_heap[model.counts.z + (slot >> 5u)] & 1u << (slot & 31u)) != 0u;
+}
+#else
+#define _flw_guestStored(model, slot) true
+#endif
 
 bool _flw_guestVisible(_FlwGuestModel model, uint instanceOffset) {
     FlwInstance instance = _flw_unpackInstance(instanceOffset);
@@ -54,15 +60,15 @@ void main() {
     _FlwGuestModel model = _flw_guestModels[gl_WorkGroupID.y];
     if (gl_WorkGroupID.x * 64u >= model.counts.x) return;
     uint instanceOffset = model.offsets.x + index * model.offsets.w;
-    bool visible = index < model.counts.x && _flw_guestVisible(model, instanceOffset);
-    if (model.counts.z != 0u) {
+    bool visible = index < model.counts.x && _flw_guestStored(model, index) && _flw_guestVisible(model, instanceOffset);
+    if (model.counts.w != 0u) {
         uint lane = gl_LocalInvocationID.x;
         if (lane < 2u) _flw_orderWords[lane] = 0u;
         barrier();
         if (visible) atomicOr(_flw_orderWords[lane >> 5u], 1u << (lane & 31u));
         barrier();
         uint word = gl_WorkGroupID.x * 2u + lane;
-        if (lane < 2u && word * 32u < model.counts.x) _flw_guestOrderWords[model.counts.w + word] = _flw_orderWords[lane];
+        if (lane < 2u && word * 32u < model.counts.x) _flw_guestOrderWords[model.counts.w - 1u + word] = _flw_orderWords[lane];
         return;
     }
     if (!visible) return;

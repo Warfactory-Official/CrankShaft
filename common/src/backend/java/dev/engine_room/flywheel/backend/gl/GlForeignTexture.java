@@ -23,6 +23,7 @@ import org.lwjgl.opengl.GL45C;
  * level-0 size that renderer reports; neither the texture nor its name is deleted here. Render thread.
  */
 public final class GlForeignTexture implements AutoCloseable {
+    private static final GpuFormat[] FORMATS = GpuFormat.values();
     private final String label;
     private @Nullable GlTextureView view;
 
@@ -69,7 +70,7 @@ public final class GlForeignTexture implements AutoCloseable {
     }
 
     private static GpuFormat format(int internal) {
-        for (var format : GpuFormat.values()) {
+        for (var format : FORMATS) {
             if (GlConst.toGlInternalId(format) == internal) return format;
         }
         throw new IllegalStateException("No Mojang format for GL internal format 0x" + Integer.toHexString(internal));

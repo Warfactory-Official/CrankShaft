@@ -20,7 +20,7 @@ abstract class VkPackedInsertOitChain extends VkInsertOitChain {
         if (samples == null) {
             samples = new VkBuffer(VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, dataBytes, true);
         } else {
-            samples.ensureCapacity(dataBytes);
+            samples.ensureCapacityExact(dataBytes);
         }
     }
 

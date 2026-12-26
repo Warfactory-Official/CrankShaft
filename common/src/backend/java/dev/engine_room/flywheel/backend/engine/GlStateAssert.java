@@ -13,7 +13,7 @@ import java.nio.ByteBuffer;
  * <p>
  * Compares every value cached in Mojang's {@link GlStateManager} against the ACTUAL GL value (read via raw
  * lwjgl {@code glGet*} / {@code glIsEnabled}), logging every mismatch. Zero reflection: the private cache
- * fields are reached via direct field access (widened by crankshaft.accesswidener on Fabric and
+ * fields are reached via direct field access (widened by crankshaft.classtweaker on Fabric and
  * accesstransformer.cfg on NeoForge). All driver reads use raw lwjgl entry points (NOT GlStateManager
  * getters) so probing does not perturb the very cache being audited.
  */

@@ -15,11 +15,19 @@ public final class UberCullComponent implements SourceComponent {
     private final int[] cases;
 
     public UberCullComponent(List<InstanceType<?>> types, ShaderSources sources) {
-        cases = TypeCases.of(types, InstanceType::cullShader);
+        this(types, sources, true);
+    }
+
+    /**
+     * {@code structs}: whether types reading them have a case.
+     */
+    public UberCullComponent(List<InstanceType<?>> types, ShaderSources sources, boolean structs) {
+        cases = TypeCases.of(types, InstanceType::cullShader, structs);
         included.add(new Raw(ResourceUtil.rl("uber_instance_buffer").toString(),
                 "layout(std430, binding = " + BufferBindings.INSTANCE + ") restrict readonly buffer InstanceBuffer {\n"
                         + "    uint _flw_instances[];\n"
                         + "};\n"));
+        if (structs) included.addAll(StructComponent.ofTypes(types, HeapComponent.CULL));
         var scoped = new InstanceScopedSources("flw_transformBoundingSphere");
         for (int i = 0; i < types.size(); i++) {
             if (cases[i] != i) continue;

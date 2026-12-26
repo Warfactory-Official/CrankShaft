@@ -8,6 +8,7 @@ import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.FlwBackend;
 import dev.engine_room.flywheel.backend.SodiumClassLoadCheck;
 import dev.engine_room.flywheel.backend.compile.FlwPrograms;
+import dev.engine_room.flywheel.backend.compile.HeapSupport;
 import dev.engine_room.flywheel.backend.compile.ShaderCompilationMode;
 import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
@@ -16,6 +17,7 @@ import dev.engine_room.flywheel.backend.engine.terrain.TerrainDispatchers;
 import dev.engine_room.flywheel.backend.glsl.ShaderSources;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.impl.BackendManagerImpl;
+import dev.engine_room.flywheel.iris.compile.GuestHeap;
 import dev.engine_room.flywheel.iris.compile.ParticleFlattenTargets;
 import dev.engine_room.flywheel.iris.compile.GuestOit;
 import dev.engine_room.flywheel.iris.compile.GuestPipelines;
@@ -81,11 +83,16 @@ public final class GuestWarmup {
         long start = System.nanoTime();
         boolean indirect = backend != IrisBackends.IRIS_INSTANCING;
         ShaderWarmup.seedRegistrations();
+        boolean compute = indirect && GuestHeap.fits(pipeline);
         Runnable instances = () -> {
             GuestPassDrawManager.warm(pipeline, indirect);
-            if (indirect) GuestCulling.warm(InstanceTypeIds.snapshot().types());
+            if (indirect) {
+                GuestInstanceUploads.warm();
+                GuestCulling.warm(HeapSupport.drawn(InstanceTypeIds.snapshot().types(), compute), compute);
+            }
         };
         compile(pipeline, instances);
+        if (compute) GuestComputeDevice.warm();
         if (SodiumClassLoadCheck.PRESENT && GuestTerrainGate.enabled() && TerrainDispatchers.isSupported()) {
             try {
                 compile(pipeline, () -> GuestTerrainDispatcher.warm(pipeline,

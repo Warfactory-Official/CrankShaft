@@ -324,20 +324,14 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
 
     static float[] posedFloats(ModelPart[] parts) {
         float[] out = new float[parts.length * 9];
-        for (int i = 0; i < parts.length; i++) {
-            ModelPart p = parts[i];
-            int b = i * 9;
-            out[b] = p.x;
-            out[b + 1] = p.y;
-            out[b + 2] = p.z;
-            out[b + 3] = p.xRot;
-            out[b + 4] = p.yRot;
-            out[b + 5] = p.zRot;
-            out[b + 6] = p.xScale;
-            out[b + 7] = p.yScale;
-            out[b + 8] = p.zScale;
-        }
+        writePoses(parts, out);
         return out;
+    }
+
+    private static void writePoses(ModelPart[] parts, float[] out) {
+        for (int i = 0; i < parts.length; i++) {
+            writePose(out, i * 9, parts[i]);
+        }
     }
 
     static float[] layerRestPoses(ModelLayerLocation layer) {
@@ -518,94 +512,83 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
     @Nullable
     protected Object captureExtra(LivingEntityRenderState state, EntityModel<LivingEntityRenderState> model,
                                   Matrix4fc _) {
-        // Held items ride the same capture: the apply only needs root x handLocal.
-        HandItems hands = null;
+        var extra = (LivingExtra) reusableExtra();
+        if (extra == null) extra = new LivingExtra(this);
+
         if (heldItemsActive) {
-            ArmedEntityRenderState as = (ArmedEntityRenderState) state;
-            hands = new HandItems(handMatrix(HumanoidArm.RIGHT, as, model), as.rightHandItemStack,
-                    handMatrix(HumanoidArm.LEFT, as, model), as.leftHandItemStack);
+            var armed = (ArmedEntityRenderState) state;
+            captureHand(extra.right, HumanoidArm.RIGHT, armed, model);
+            captureHand(extra.left, HumanoidArm.LEFT, armed, model);
         }
 
-        Equipment equipment = null;
         if (armorActive) {
-            HumanoidRenderState hs = (HumanoidRenderState) state;
-            equipment = new Equipment(hs.headEquipment, hs.chestEquipment, hs.legsEquipment, hs.feetEquipment);
+            var humanoid = (HumanoidRenderState) state;
+            extra.helmet = humanoid.headEquipment;
+            extra.chest = humanoid.chestEquipment;
+            extra.legs = humanoid.legsEquipment;
+            extra.feet = humanoid.feetEquipment;
         }
 
-        BlockState[] dynBlocks = null;
         if (dynamicBlocksActive) {
-            dynBlocks = new BlockState[config.dynamicBlocks.size()];
-            for (int i = 0; i < dynBlocks.length; i++) {
-                dynBlocks[i] = config.dynamicBlocks.get(i).state().apply(entity);
+            for (int i = 0; i < extra.dynamicBlocks.length; i++) {
+                extra.dynamicBlocks[i] = config.dynamicBlocks.get(i).state().apply(entity);
             }
         }
-        boolean heldShown = config.heldItemsVisible == null || config.heldItemsVisible.test(state);
+        extra.heldItemsShown = config.heldItemsVisible == null || config.heldItemsVisible.test(state);
 
-        int[] overlayColors = null;
-        Identifier[] overlayTextures = null;
         if (overlaysActive) {
-            overlayColors = new int[config.overlays.size()];
-            overlayTextures = new Identifier[config.overlays.size()];
-            for (int i = 0; i < config.overlays.size(); i++) {
-                Overlay o = config.overlays.get(i);
-                overlayColors[i] = o.color() == null ? -1 : o.color().applyAsInt(state);
-                overlayTextures[i] = o.textureResolver() == null ? null : o.textureResolver().apply(state);
-                EntityFeatureCompat.observeTexture(entity.getType(), overlayTextures[i]);
+            for (int i = 0; i < extra.overlayColors.length; i++) {
+                Overlay overlay = config.overlays.get(i);
+                extra.overlayColors[i] = overlay.color() == null ? -1 : overlay.color().applyAsInt(state);
+                extra.overlayTextures[i] = overlay.textureResolver() == null ? null : overlay.textureResolver().apply(state);
+                EntityFeatureCompat.observeTexture(entity.getType(), extra.overlayTextures[i]);
             }
         }
 
-        CustomHeldCapture[] customHeld = null;
         if (customHeldActive) {
-            customHeld = new CustomHeldCapture[config.customHeldItems.size()];
-            for (int i = 0; i < customHeld.length; i++) {
-                CustomHeldItem chi = config.customHeldItems.get(i);
-                ItemStack stack = chi.stack().apply(entity);
-                boolean vis = chi.visible() == null || chi.visible().test(state);
-                Matrix4f m = vis && !stack.isEmpty() ? chi.pose().pose(model, state) : null;
-                customHeld[i] = new CustomHeldCapture(m, stack);
+            for (int i = 0; i < extra.customHeld.length; i++) {
+                CustomHeldItem item = config.customHeldItems.get(i);
+                HandCapture hand = extra.customHeld[i];
+                hand.stack = item.stack().apply(entity);
+                boolean visible = item.visible() == null || item.visible().test(state);
+                hand.local = visible && !hand.stack.isEmpty() ? item.pose().pose(model, state) : null;
             }
         }
 
-        ItemStack[] bodyEquipItems = null;
-        boolean[] bodyEquipRidden = null;
-        boolean[] bodyEquipFallback = null;
-        float[][] bodyEquipSelfPose = null;
         if (bodyEquipmentActive) {
-            bodyEquipItems = new ItemStack[config.bodyEquipment.size()];
-            bodyEquipRidden = new boolean[config.bodyEquipment.size()];
-            bodyEquipFallback = new boolean[config.bodyEquipment.size()];
-            for (int i = 0; i < bodyEquipItems.length; i++) {
-                BodyEquipment be = config.bodyEquipment.get(i);
-                bodyEquipItems[i] = be.item().apply(entity);
-                bodyEquipRidden[i] = be.ridden() == null || be.ridden().test(state);
-                bodyEquipFallback[i] = be.fallbackAsset() != null && (be.fallbackWhen() == null || be.fallbackWhen()
-                                                                                                     .test(state));
+            for (int i = 0; i < extra.bodyEquipItems.length; i++) {
+                BodyEquipment equipment = config.bodyEquipment.get(i);
+                extra.bodyEquipItems[i] = equipment.item().apply(entity);
+                extra.bodyEquipRidden[i] = equipment.ridden() == null || equipment.ridden().test(state);
+                extra.bodyEquipFallback[i] = equipment.fallbackAsset() != null
+                        && (equipment.fallbackWhen() == null || equipment.fallbackWhen().test(state));
                 if (equipSelfRigs != null && equipSelfRigs[i] != null) {
-                    if (bodyEquipSelfPose == null) {
-                        bodyEquipSelfPose = new float[bodyEquipItems.length][];
-                    }
                     EntityModelVisual.Rig rig = equipSelfRigs[i].get();
                     ((EntityModel<LivingEntityRenderState>) rig.model()).setupAnim(state);
-                    bodyEquipSelfPose[i] = posedFloats(rig.parts());
+                    if (extra.bodyEquipSelfPose[i] == null) {
+                        extra.bodyEquipSelfPose[i] = new float[rig.parts().length * 9];
+                    }
+                    writePoses(rig.parts(), extra.bodyEquipSelfPose[i]);
                 }
             }
         }
 
-        return new LivingExtra(hands, equipment, evaluateConditions(state), heldShown, dynBlocks, overlayColors,
-                overlayTextures, state.ageInTicks, customHeld, bodyEquipItems, bodyEquipRidden, bodyEquipFallback,
-                bodyEquipSelfPose, headItemActive ? captureHead(model) : null);
+        extra.conditionMask = evaluateConditions(state);
+        extra.ageInTicks = state.ageInTicks;
+        if (headItemActive) extra.head = captureHead(model, extra.head);
+        return extra;
     }
 
     @Nullable
-    private HeadCapture captureHead(EntityModel<LivingEntityRenderState> model) {
+    private HeadCapture captureHead(EntityModel<LivingEntityRenderState> model, @Nullable HeadCapture head) {
         ItemStack stack = entity.getItemBySlot(EquipmentSlot.HEAD);
         if (stack.isEmpty()) {
             return null;
         }
         CustomHeadLayer.Transforms transforms = config.headTransforms;
         if (stack.getItem() instanceof BlockItem block && block.getBlock() instanceof AbstractSkullBlock skull) {
-            SpecialItemModels.SkullKey key = SpecialItemModels.skullKey(skull.getType(),
-                    stack.get(DataComponents.PROFILE));
+            var previous = head != null && head.skull != null ? head.skull.getFirst().key() : null;
+            var key = SpecialItemModels.skullKey(skull.getType(), stack.get(DataComponents.PROFILE), previous);
             if (key == null) {
                 // Modded skull type: no known bake, and vanilla is suppressed -- hidden.
                 return null;
@@ -617,9 +600,14 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
             ((HeadedModel) model).translateToHead(ps);
             ps.translate(0.0F, transforms.skullYOffset(), 0.0F);
             ps.scale(1.1875F, 1.1875F, 1.1875F);
-            return new HeadCapture(null, ItemStack.EMPTY,
-                    List.of(new SpecialItemModels.Resolved(key, new Matrix4f())),
-                    state.wornHeadAnimationPos, new Matrix4f(ps.last().pose()));
+            if (head == null) head = new HeadCapture();
+            if (key != previous) {
+                head.skull = List.of(new SpecialItemModels.Resolved(key, new Matrix4f()));
+            }
+            head.stack = ItemStack.EMPTY;
+            head.skullAnimation = state.wornHeadAnimationPos;
+            head.local.set(ps.last().pose());
+            return head;
         }
         if (HumanoidArmorLayer.shouldRender(stack, EquipmentSlot.HEAD)) {
             return null;
@@ -630,38 +618,42 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
         model.root().translateAndRotate(ps);
         ((HeadedModel) model).translateToHead(ps);
         CustomHeadLayer.translateToHead(ps, transforms);
-        return new HeadCapture(new Matrix4f(ps.last().pose()), stack, null, 0.0F, null);
+        if (head == null) head = new HeadCapture();
+        head.skull = null;
+        head.stack = stack;
+        head.local.set(ps.last().pose());
+        return head;
     }
 
     private long evaluateConditions(LivingEntityRenderState state) {
         long mask = 0L;
-        int bit = 0;
-        for (Overlay overlay : config.overlays) {
+        int overlayCount = config.overlays.size();
+        for (int i = 0; i < overlayCount; i++) {
+            Overlay overlay = config.overlays.get(i);
             if (overlay.visible() == null || overlay.visible().test(state)) {
-                mask |= 1L << bit;
+                mask |= 1L << i;
             }
-            bit++;
         }
-        for (BlockDecoration decoration : config.blockDecorations) {
+        for (int i = 0; i < config.blockDecorations.size(); i++) {
+            BlockDecoration decoration = config.blockDecorations.get(i);
             if (decoration.visible() == null || decoration.visible().test(state)) {
-                mask |= 1L << bit;
+                mask |= 1L << (overlayCount + i);
             }
-            bit++;
         }
         return mask;
     }
 
-    // The model-space item transform for one hand, reproducing submitArmWithItem's prologue; null for an empty hand.
-    @Nullable
-    private Matrix4f handMatrix(HumanoidArm arm, ArmedEntityRenderState as, EntityModel<?> posed) {
-        ItemStack stack = arm == HumanoidArm.RIGHT ? as.rightHandItemStack : as.leftHandItemStack;
-        if (stack.isEmpty()) {
-            return null;
+    // Reproduce submitArmWithItem's prologue. Each capture slot owns its hand matrices.
+    private void captureHand(HandCapture hand, HumanoidArm arm, ArmedEntityRenderState state, EntityModel<?> posed) {
+        hand.stack = arm == HumanoidArm.RIGHT ? state.rightHandItemStack : state.leftHandItemStack;
+        if (hand.stack.isEmpty()) {
+            hand.local = null;
+            return;
         }
-        PoseStack ps = handPose;
-        ps.setIdentity();
-        HeldItemPoses.thirdPersonHand(as, arm, (ArmedModel) posed, stack, ps);
-        return new Matrix4f(ps.last().pose());
+        handPose.setIdentity();
+        HeldItemPoses.thirdPersonHand(state, arm, (ArmedModel) posed, hand.stack, handPose);
+        if (hand.local == null) hand.local = new Matrix4f();
+        hand.local.set(handPose.last().pose());
     }
 
     @Override
@@ -669,11 +661,10 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
                               int light, int overlay) {
         LivingExtra snapshot = (LivingExtra) captured;
         if (heldItemsActive) {
-            if (snapshot.heldItemsShown() && snapshot.hands() != null) {
-                HandItems hands = snapshot.hands();
-                applyHand(rightSlot, ItemDisplayContext.THIRD_PERSON_RIGHT_HAND, hands.rightLocal(), hands.rightStack(),
+            if (snapshot.heldItemsShown) {
+                applyHand(rightSlot, ItemDisplayContext.THIRD_PERSON_RIGHT_HAND, snapshot.right.local, snapshot.right.stack,
                         entity.getItemHeldByArm(HumanoidArm.RIGHT), root, light);
-                applyHand(leftSlot, ItemDisplayContext.THIRD_PERSON_LEFT_HAND, hands.leftLocal(), hands.leftStack(),
+                applyHand(leftSlot, ItemDisplayContext.THIRD_PERSON_LEFT_HAND, snapshot.left.local, snapshot.left.stack,
                         entity.getItemHeldByArm(HumanoidArm.LEFT), root, light);
             } else {
                 hideSlot(rightSlot);
@@ -681,61 +672,56 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
             }
         }
 
-        if (customHeldActive && snapshot.customHeld() != null) {
-            CustomHeldCapture[] caps = snapshot.customHeld();
+        if (customHeldActive) {
             for (int i = 0; i < customSlots.length; i++) {
-                CustomHeldItem chi = config.customHeldItems.get(i);
-                applyHand(customSlots[i], chi.context(), caps[i].local(), caps[i].stack(), caps[i].stack(), root,
-                        light);
+                HandCapture hand = snapshot.customHeld[i];
+                applyHand(customSlots[i], config.customHeldItems.get(i).context(), hand.local, hand.stack, hand.stack,
+                        root, light);
             }
         }
 
         if (headItemActive) {
-            HeadCapture head = snapshot.head();
+            HeadCapture head = snapshot.head;
             if (head == null) {
                 hideSlot(headSlot);
                 hideWornHead();
-            } else if (head.skull() != null) {
+            } else if (head.skull != null) {
                 hideSlot(headSlot);
                 if (wornHead == null) {
                     wornHead = new InstancedSpecialItem(instancerProvider());
                 }
                 // CustomHeadLayer submits worn skulls + head items with NO_OVERLAY.
-                wornHead.apply(head.skull(), head.skullAnimation(), new Matrix4f(root).mul(head.skullLocal()), light,
+                wornHead.apply(head.skull, head.skullAnimation, headSlot.world.set(root).mul(head.local), light,
                         OverlayTexture.NO_OVERLAY);
             } else {
                 hideWornHead();
-                applyHand(headSlot, ItemDisplayContext.HEAD, head.itemLocal(), head.stack(), head.stack(), root, light);
+                applyHand(headSlot, ItemDisplayContext.HEAD, head.local, head.stack, head.stack, root, light);
             }
         }
 
-        if (armorActive && snapshot.equipment() != null) {
-            Equipment eq = snapshot.equipment();
-            armor.apply(eq.head(), eq.chest(), eq.legs(), eq.feet(), t, root, light);
+        if (armorActive) {
+            armor.apply(snapshot.helmet, snapshot.chest, snapshot.legs, snapshot.feet, t, root, light);
         }
 
-        if (bodyEquipmentActive && snapshot.bodyEquipItems() != null) {
-            ItemStack[] items = snapshot.bodyEquipItems();
-            boolean[] ridden = snapshot.bodyEquipRidden();
-            boolean[] fallback = snapshot.bodyEquipFallback();
-            float[][] selfPose = snapshot.bodyEquipSelfPose();
+        if (bodyEquipmentActive) {
+            float[][] selfPose = snapshot.bodyEquipSelfPose;
             for (int i = 0; i < bodyEquip.length; i++) {
-                bodyEquip[i].apply(items[i], ridden[i], fallback[i], selfPose == null ? null : selfPose[i], t, draw,
-                        root, light);
+                bodyEquip[i].apply(snapshot.bodyEquipItems[i], snapshot.bodyEquipRidden[i], snapshot.bodyEquipFallback[i],
+                        selfPose == null ? null : selfPose[i], t, draw, root, light);
             }
         }
 
         if (overlayLayer != null) {
-            overlayLayer.apply(snapshot.conditionMask(), snapshot.overlayColors(), snapshot.overlayTextures(),
-                    snapshot.ageInTicks(), t, root, light, overlay);
+            overlayLayer.apply(snapshot.conditionMask, snapshot.overlayColors, snapshot.overlayTextures,
+                    snapshot.ageInTicks, t, root, light, overlay);
         }
 
         if (blockDecos != null) {
-            blockDecos.apply(snapshot.conditionMask(), config.overlays.size(), t, root, light, overlay);
+            blockDecos.apply(snapshot.conditionMask, config.overlays.size(), t, root, light, overlay);
         }
 
         if (blockDynamics != null) {
-            blockDynamics.apply(snapshot.dynamicBlocks(), t, root, light, overlay);
+            blockDynamics.apply(snapshot.dynamicBlocks, t, root, light, overlay);
         }
     }
 
@@ -780,7 +766,8 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
             hideSlot(slot);
             return;
         }
-        if (slot.visual.draw(visualizationContext, stack, ctx, entity, entity.getId(), new Matrix4f(root).mul(local),
+        Matrix4f world = slot.world.set(root).mul(local);
+        if (slot.visual.draw(visualizationContext, stack, ctx, entity, entity.getId(), world,
                 light, OverlayTexture.NO_OVERLAY, partialTick)) {
             if (slot.instance != null && slot.visible) {
                 slot.instance.setVisible(false);
@@ -799,15 +786,18 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
         TransformedInstance inst = slot.instance;
         if (inst == null) {
             // Re-resolved per frame like vanilla (also picks up async player-skin loads).
-            slot.specials = SpecialItemModels.resolve(live, ctx, entity, entity.getId());
-            if (slot.specials.isEmpty()) {
+            if (slot.specials == null) {
+                slot.specials = new SpecialItemModels.Resolution();
+            }
+            var layers = slot.specials.resolve(live, ctx, entity, entity.getId());
+            if (layers.isEmpty()) {
                 hideSpecial(slot);
                 return;
             }
             if (slot.special == null) {
                 slot.special = new InstancedSpecialItem(instancerProvider());
             }
-            slot.special.apply(slot.specials, 0.0F, new Matrix4f(root).mul(local), light, OverlayTexture.NO_OVERLAY);
+            slot.special.apply(layers, 0.0F, world, light, OverlayTexture.NO_OVERLAY);
             return;
         }
         hideSpecial(slot);
@@ -815,7 +805,7 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
             inst.setVisible(true);
             slot.visible = true;
         }
-        inst.setTransform(new Matrix4f(root).mul(local));
+        inst.setTransform(world);
         inst.light(light);
         inst.overlay(OverlayTexture.NO_OVERLAY);
         inst.setChanged();
@@ -992,7 +982,9 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
                                  ItemDisplayContext context, @Nullable Predicate<LivingEntityRenderState> visible) {
     }
 
-    private record CustomHeldCapture(@Nullable Matrix4f local, ItemStack stack) {
+    private static final class HandCapture {
+        @Nullable Matrix4f local;
+        ItemStack stack;
     }
 
     // context: the vanilla renderer's BLOCK_DISPLAY_CONTEXT (Models.displayBlock).
@@ -1023,13 +1015,14 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
 
     private static final class HandSlot {
         final ItemStackSlot visual = new ItemStackSlot();
+        final Matrix4f world = new Matrix4f();
         @Nullable
         TransformedInstance instance;
         ItemStack stack = ItemStack.EMPTY;
         ItemModels.Baked baked = ItemModels.EMPTY_BAKED;
         ItemModels.@Nullable Resolution resolution;
         boolean visible;
-        List<SpecialItemModels.Resolved> specials = List.of();
+        SpecialItemModels.@Nullable Resolution specials;
         @Nullable
         InstancedSpecialItem special;
 
@@ -1041,25 +1034,54 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
         }
     }
 
-    private record HandItems(@Nullable Matrix4f rightLocal, ItemStack rightStack,
-                             @Nullable Matrix4f leftLocal, ItemStack leftStack) {
+    private static final class LivingExtra {
+        final @Nullable HandCapture right;
+        final @Nullable HandCapture left;
+        boolean heldItemsShown;
+        @Nullable HeadCapture head;
+        ItemStack helmet;
+        ItemStack chest;
+        ItemStack legs;
+        ItemStack feet;
+        long conditionMask;
+        float ageInTicks;
+        final BlockState @Nullable [] dynamicBlocks;
+        final int @Nullable [] overlayColors;
+        final Identifier @Nullable [] overlayTextures;
+        final HandCapture @Nullable [] customHeld;
+        final ItemStack @Nullable [] bodyEquipItems;
+        final boolean @Nullable [] bodyEquipRidden;
+        final boolean @Nullable [] bodyEquipFallback;
+        final float @Nullable [] @Nullable [] bodyEquipSelfPose;
+
+        LivingExtra(LivingEntityVisual<?> visual) {
+            Config config = visual.config;
+            right = visual.heldItemsActive ? new HandCapture() : null;
+            left = visual.heldItemsActive ? new HandCapture() : null;
+            dynamicBlocks = visual.dynamicBlocksActive ? new BlockState[config.dynamicBlocks.size()] : null;
+            overlayColors = visual.overlaysActive ? new int[config.overlays.size()] : null;
+            overlayTextures = visual.overlaysActive ? new Identifier[config.overlays.size()] : null;
+
+            if (visual.customHeldActive) {
+                customHeld = new HandCapture[config.customHeldItems.size()];
+                for (int i = 0; i < customHeld.length; i++) customHeld[i] = new HandCapture();
+            } else {
+                customHeld = null;
+            }
+
+            int equipmentCount = config.bodyEquipment.size();
+            bodyEquipItems = visual.bodyEquipmentActive ? new ItemStack[equipmentCount] : null;
+            bodyEquipRidden = visual.bodyEquipmentActive ? new boolean[equipmentCount] : null;
+            bodyEquipFallback = visual.bodyEquipmentActive ? new boolean[equipmentCount] : null;
+            bodyEquipSelfPose = visual.equipSelfRigs != null ? new float[equipmentCount][] : null;
+        }
     }
 
-    private record Equipment(ItemStack head, ItemStack chest, ItemStack legs, ItemStack feet) {
-    }
-
-    private record LivingExtra(@Nullable HandItems hands, @Nullable Equipment equipment,
-                               long conditionMask, boolean heldItemsShown, BlockState @Nullable [] dynamicBlocks,
-                               int @Nullable [] overlayColors, Identifier @Nullable [] overlayTextures,
-                               float ageInTicks, CustomHeldCapture @Nullable [] customHeld,
-                               ItemStack @Nullable [] bodyEquipItems,
-                               boolean @Nullable [] bodyEquipRidden, boolean @Nullable [] bodyEquipFallback,
-                               float @Nullable [] @Nullable [] bodyEquipSelfPose, @Nullable HeadCapture head) {
-    }
-
-    private record HeadCapture(@Nullable Matrix4f itemLocal, ItemStack stack,
-                               @Nullable List<SpecialItemModels.Resolved> skull, float skullAnimation,
-                               @Nullable Matrix4f skullLocal) {
+    private static final class HeadCapture {
+        final Matrix4f local = new Matrix4f();
+        ItemStack stack;
+        @Nullable List<SpecialItemModels.Resolved> skull;
+        float skullAnimation;
     }
 
     /**
@@ -1164,7 +1186,8 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
                     entity))) {
                 return true;
             }
-            for (CustomHeldItem held : customHeldItems) {
+            for (int i = 0; i < customHeldItems.size(); i++) {
+                CustomHeldItem held = customHeldItems.get(i);
                 if (!drawable(held.stack().apply(entity), held.context(), entity)) {
                     return true;
                 }
@@ -1174,14 +1197,15 @@ public class LivingEntityVisual<T extends LivingEntity> extends EntityModelVisua
             }
             ItemStack head = entity.getItemBySlot(EquipmentSlot.HEAD);
             if (head.getItem() instanceof BlockItem block && block.getBlock() instanceof AbstractSkullBlock skull) {
-                return SpecialItemModels.skullKey(skull.getType(), head.get(DataComponents.PROFILE)) == null;
+                return SpecialItemModels.skullTexture(skull.getType(), head.get(DataComponents.PROFILE)) == null;
             }
             return !HumanoidArmorLayer.shouldRender(head, EquipmentSlot.HEAD)
                     && !drawable(head, ItemDisplayContext.HEAD, entity);
         }
 
         private boolean specialDynamicBlock(LivingEntity entity) {
-            for (DynamicBlock block : dynamicBlocks) {
+            for (int i = 0; i < dynamicBlocks.size(); i++) {
+                DynamicBlock block = dynamicBlocks.get(i);
                 BlockState state = block.state().apply(entity);
                 if (state != null && Models.displayBlock(state, block.context()) == null) {
                     return true;

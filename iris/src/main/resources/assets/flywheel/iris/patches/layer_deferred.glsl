@@ -18,16 +18,29 @@ bool flw_farBehind(float depth, vec2 coord, float front, vec4 plane, bool planar
     return dot(plane, vec4(position, 1.0)) > 1e-4 * (1.0 - position.z);
 }
 
-float flw_farDepth(ivec2 pixel, float front, vec4 plane, bool planar, float opaque) {
+// A refraction target needs the nearest depth for acceptance, then the same node and its predecessor
+// for the next bend. With no qualifying surface, both depths remain the opaque depth.
+uint flw_farNearest(ivec2 pixel, float front, vec4 plane, bool planar, float opaque,
+        out float nearestDepth, out float back) {
     vec2 coord = (vec2(pixel) + 0.5) / screenSize;
-    float back = opaque;
+    uint nearest = 0xffffffffu;
+    nearestDepth = opaque;
+    back = opaque;
     for (uint node = flw_farHead(pixel); node != 0xffffffffu; node = flw_nodes[node].x) {
         float depth = uintBitsToFloat(flw_nodes[node].y);
         if (_FLW_REVERSED_DEPTH ? depth <= opaque : depth >= opaque) continue;
         if (!flw_farBehind(depth, coord, front, plane, planar)) break;
-        back = depth;
+        back = nearestDepth;
+        nearest = node;
+        nearestDepth = depth;
     }
-    return back;
+    return nearest;
+}
+
+float flw_farDepth(ivec2 pixel, float front, vec4 plane, bool planar, float opaque) {
+    float depth, back;
+    flw_farNearest(pixel, front, plane, planar, opaque, depth, back);
+    return depth;
 }
 
 _FLW_FAR_COLOR flw_farComposite(ivec2 pixel, float front, vec4 plane, bool planar, _FLW_FAR_COLOR color) {

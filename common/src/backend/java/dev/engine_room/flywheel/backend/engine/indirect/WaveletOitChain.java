@@ -9,6 +9,7 @@ import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.engine_room.flywheel.backend.NoiseTextures;
+import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.backend.compile.OitMode;
 import dev.engine_room.flywheel.backend.engine.*;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
@@ -50,12 +51,16 @@ public final class WaveletOitChain {
         return framebuffer;
     }
 
-    public boolean render(Matrix4fc renderModelView, @Nullable GpuBuffer vertexBuffer, @Nullable GpuBuffer indexBuffer,
+    /**
+     * {@code sorted}: blocks sorted by view depth, which {@code producer} leaves out while they blend; null: none.
+     */
+    public boolean render(RenderPassUniforms uniforms, Matrix4fc renderModelView,
+                          @Nullable GpuBuffer vertexBuffer, @Nullable GpuBuffer indexBuffer,
                           boolean hasInstanceOit, boolean hasAdditive, @Nullable Runnable prePass,
                           @Nullable ChunkSectionsToRender chunks, @Nullable BerTranslucentCapture ber,
                           #if MC < 26.3 @Nullable FabulousCaptures fabulous, #endif
                           @Nullable SodiumTerrainOitReplay terrain, @Nullable NativeOitReplay nativeReplay,
-                          ProducerGeometry producer) {
+                          ProducerGeometry producer, @Nullable GlSortedLayer sorted) {
         var mainProducer = MainOitHooks.select(null);
         if (mainProducer != null && !mainProducers.borrowedReady()) mainProducer = null;
         boolean hasBer = ber != null && !ber.isEmpty();
@@ -95,7 +100,8 @@ public final class WaveletOitChain {
             prePass.run();
         }
 
-        OitFrame frame = OitFrame.prepare(framebuffer, renderModelView, hasInstanceOit ? vertexBuffer : null,
+        OitFrame frame = OitFrame.prepare(framebuffer, uniforms.dynamicTransforms(renderModelView),
+                hasInstanceOit ? vertexBuffer : null,
                 hasInstanceOit ? indexBuffer : null, blueNoiseView);
         CommandEncoder encoder = frame.encoder();
         if (nativeReplay != null) nativeReplay.prepareWavelet(frame);
@@ -103,12 +109,27 @@ public final class WaveletOitChain {
         if (fabulous != null) {
             LayerOitReplay.prepass(encoder, fabulous, framebuffer);
         }
+        boolean layers = fabulous != null;
+        #else
+        if (hasInstanceOit && ClassicSky.active()) {
+            ClassicSky.prepare(encoder, framebuffer);
+        }
+        boolean layers = ClassicSky.hasLayers();
         #endif
 
         RawOitTarget mainTarget = mainProducer == null ? null
                 : mainProducer.begin(colorView, depthView, target.width, target.height);
         if (mainProducer != null) mainProducers.beginBorrowed(mainTarget);
         float far = FrameUniforms.getDepthFar();
+
+        // The engine's other producers read a block's transmittance through GL 4.3 bindings.
+        // TODO: raw producers of the main view and native ones do not, and keep the blocks in the wavelets.
+        boolean blends = false;
+        if (sorted != null && OitConfig.coefficientArray() && nativeReplay == null && mainProducer == null) {
+            boolean replays = OitPipelines.behindReady(chunks != null, terrain != null, layers);
+            blends = sorted.begin(null, false, hasAdditive, false) & replays;
+            if (!blends) sorted.reset();
+        }
 
         if (OitFramebuffer.SPLIT_INSTANCE_BOUNDS && frame.vertexBuffer() != null) {
             GlCompat.pushDebugGroup("flywheel:gl/oit/producer/instance_depth_range");
@@ -125,19 +146,31 @@ public final class WaveletOitChain {
         submitProducerPass(frame, framebuffer.glCoefficientsDescriptor(depthView), OitMode.GENERATE_COEFFICIENTS, false,
                 chunks, ber, #if MC < 26.3 fabulous, #endif terrain, nativeReplay, producer, mainProducer, mainTarget);
 
+        if (blends) {
+            sorted.render(frame, depthView, target.width, target.height, pass -> {
+                pass.setUniform("_flw_depthRange", framebuffer.depthBoundsView(), frame.oitSampler());
+                framebuffer.bindCoefficients(pass, frame.oitSampler());
+            });
+        }
+
         // Port: no depth-from-transmittance pass (the depth writeback after the composite). Its write lands up to a bin
         // in front of the layer reaching T <= 1e-4 => EVALUATE culls that layer.
-        submitProducerPass(frame, framebuffer.accumulateDescriptor(depthView), OitMode.EVALUATE, false, chunks, ber,
-                #if MC < 26.3 fabulous, #endif terrain, nativeReplay, producer, mainProducer, mainTarget);
+        OitPipelines.behindBlock(blends);
+        try {
+            submitProducerPass(frame, framebuffer.accumulateDescriptor(depthView), OitMode.EVALUATE, false, chunks, ber,
+                    #if MC < 26.3 fabulous, #endif terrain, nativeReplay, producer, mainProducer, mainTarget);
 
-        hasAdditive |= nativeReplay != null && nativeReplay.hasAdditive()
-                || mainProducer != null && mainProducer.hasEmission();
+            hasAdditive |= nativeReplay != null && nativeReplay.hasAdditive()
+                    || mainProducer != null && mainProducer.hasEmission();
 
-        // Before the depth writeback: the nearest OIT depth would cull emission behind it.
-        if (hasAdditive) {
-            framebuffer.prepareEmission();
-            submitProducerPass(frame, framebuffer.emissionDescriptor(depthView), OitMode.EVALUATE, true, null, null,
-                    #if MC < 26.3 null, #endif null, nativeReplay, producer, mainProducer, mainTarget);
+            // Before the depth writeback: the nearest OIT depth would cull emission behind it.
+            if (hasAdditive) {
+                framebuffer.prepareEmission();
+                submitProducerPass(frame, framebuffer.emissionDescriptor(depthView), OitMode.EVALUATE, true, null, null,
+                        #if MC < 26.3 null, #endif null, nativeReplay, producer, mainProducer, mainTarget);
+            }
+        } finally {
+            OitPipelines.behindBlock(false);
         }
 
         if (SharedConstants.IS_RUNNING_IN_IDE) {
@@ -154,7 +187,9 @@ public final class WaveletOitChain {
         try (RenderPass pass = encoder.createRenderPass(compositeDescriptor)) {
             RenderSystem.bindDefaultUniforms(pass);
             pass.setUniform("DynamicTransforms", frame.dynamicTransforms());
-            pass.setRenderPipeline(OitPipelines.composite(hasAdditive));
+            pass.setRenderPipeline(blends ? OitPipelines.sortedComposite(hasAdditive)
+                    : OitPipelines.composite(hasAdditive));
+            if (blends) sorted.bindReads();
             pass.setUniform("_flw_accumulate", framebuffer.accumulateView(), frame.oitSampler());
             if (hasAdditive) {
                 pass.setUniform("_flw_emission", framebuffer.emissionView(), frame.oitSampler());
@@ -166,10 +201,16 @@ public final class WaveletOitChain {
             pass.setUniform("_flw_accumulate", framebuffer.accumulateView(), frame.oitSampler());
             pass.setUniform("_flw_depthRange", framebuffer.depthBoundsView(), frame.oitSampler());
             pass.draw(3, 1, 0, 0);
+            if (blends) {
+                pass.setRenderPipeline(OitPipelines.mlabNearestDepth());
+                pass.setUniform("_flw_mlabNearest", sorted.view(SortedLayer.NEAREST), frame.oitSampler());
+                pass.draw(3, 1, 0, 0);
+            }
         }
         GlCompat.popDebugGroup();
 
-        if (hasAdditive) {
+        // The composite with a block adds emission everywhere.
+        if (hasAdditive && !blends) {
             RenderPassDescriptor emissionDescriptor =
                     RenderPassOps.builder(() -> "flywheel:oit/emission_composite")
                                  .withColorAttachment(colorView)
@@ -235,6 +276,11 @@ public final class WaveletOitChain {
             if (fabulous != null) {
                 LayerOitReplay.replayCaptures(pass, fabulous, mode, framebuffer, f);
             }
+            #else
+            if (!additive && ClassicSky.hasLayers()) {
+                LayerOitReplay.replaySky(pass, mode, framebuffer, f.dynamicTransforms(),
+                        f.blueNoiseView(), f.oitSampler(), f.noiseSampler());
+            }
             #endif
         }
         GlCompat.popDebugGroup();
@@ -254,6 +300,14 @@ public final class WaveletOitChain {
 
     public void delete() {
         mainProducers.close();
+        framebuffer.delete();
+    }
+
+    /**
+     * Frees the targets and keeps the programs; the next frame allocates them again.
+     */
+    public void release() {
+        mainProducers.release();
         framebuffer.delete();
     }
 

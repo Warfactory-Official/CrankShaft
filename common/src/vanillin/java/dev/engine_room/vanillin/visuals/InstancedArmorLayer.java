@@ -147,21 +147,11 @@ final class InstancedArmorLayer {
         #endif
     }
 
-    private static void flattenNamed(InstanceTree node, String name, List<InstanceTree> nodes, List<String> names) {
-        nodes.add(node);
-        names.add(name);
-        for (int i = 0; i < node.childCount(); i++) {
-            flattenNamed(node.child(i), node.childName(i), nodes, names);
-        }
-    }
-
     void apply(ItemStack head, ItemStack chest, ItemStack legs, ItemStack feet, float[] transforms, Matrix4f root,
                int light) {
         if (hidden) {
             for (Slot slot : slots) {
-                for (Draw draw : slot.draws) {
-                    draw.tree.visible(true);
-                }
+                slot.setVisible(true);
             }
             hidden = false;
         }
@@ -176,19 +166,14 @@ final class InstancedArmorLayer {
             return;
         }
         for (Slot slot : slots) {
-            for (Draw draw : slot.draws) {
-                draw.tree.visible(false);
-            }
+            slot.setVisible(false);
         }
         hidden = true;
     }
 
     void delete() {
         for (Slot slot : slots) {
-            for (Draw draw : slot.draws) {
-                draw.tree.delete();
-            }
-            slot.draws = List.of();
+            slot.replaceDraws(List.of());
         }
     }
 
@@ -198,8 +183,8 @@ final class InstancedArmorLayer {
                 slot.stack = stack;
             }
         }
-        for (Draw draw : slot.draws) {
-            pose(draw, slot.rest, transforms, root, light);
+        for (int i = 0; i < slot.draws.size(); i++) {
+            pose(slot.draws.get(i), slot.rest, transforms, root, light);
         }
     }
 
@@ -212,10 +197,7 @@ final class InstancedArmorLayer {
                         BASE_MATERIAL, (tree, color, drawBias) -> addDraw(draws, tree, color, drawBias))) {
             return false;
         }
-        for (Draw draw : slot.draws) {
-            draw.tree.delete();
-        }
-        slot.draws = draws;
+        slot.replaceDraws(draws);
         return true;
     }
 
@@ -292,7 +274,7 @@ final class InstancedArmorLayer {
                 InstanceTree.create(drawBias == 0 ? provider : orderedProvider(provider, drawBias), modelTree);
         List<InstanceTree> nodeList = new ArrayList<>();
         List<String> nameList = new ArrayList<>();
-        flattenNamed(tree, "", nodeList, nameList);
+        LayerInstances.flattenNamed(tree, "", nodeList, nameList);
         int[] map = new int[nodeList.size()];
         for (int i = 0; i < map.length; i++) {
             map[i] = boneIndex.getOrDefault(nameList.get(i), -1);
@@ -352,14 +334,7 @@ final class InstancedArmorLayer {
             node.rotation(transforms[b + 3], transforms[b + 4], transforms[b + 5]);
             node.scale(transforms[b + 6], transforms[b + 7], transforms[b + 8]);
         }
-        draw.tree.updateInstances(root);
-        int color = draw.color;
-        draw.tree.traverse(instance -> {
-            instance.light(light);
-            instance.overlay(OverlayTexture.NO_OVERLAY);
-            instance.colorArgb(color);
-            instance.setChanged();
-        });
+        draw.tree.updateInstances(root, light, OverlayTexture.NO_OVERLAY, draw.color);
     }
 
     private static final class Slot {
@@ -375,6 +350,19 @@ final class InstancedArmorLayer {
             this.layer = layer;
             this.layerType = layerType;
             this.rest = LivingEntityVisual.layerRestPoses(layer);
+        }
+
+        void setVisible(boolean visible) {
+            for (int i = 0; i < draws.size(); i++) {
+                draws.get(i).tree.visible(visible);
+            }
+        }
+
+        void replaceDraws(List<Draw> replacements) {
+            for (int i = 0; i < draws.size(); i++) {
+                draws.get(i).tree.delete();
+            }
+            draws = replacements;
         }
     }
 

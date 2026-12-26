@@ -30,7 +30,11 @@ public record RenderContextImpl(LevelRenderer renderer, ClientLevel level, Rende
         // 26.2 exposes no standalone projection matrix (stored as a GpuBufferSlice); reconstruct it from the
         // camera's combined view-rotation-projection and the (rotation-only) modelView.
         Matrix4f viewProjection = camera.getViewRotationProjectionMatrix(new Matrix4f());
-        Matrix4f projection = new Matrix4f(viewProjection).mul(new Matrix4f(modelView).invert());
+        // The camera writes into our destination. Reuse the three snapshot matrices for the inverse and
+        // the final product, keeping the same multiplication order as create().
+        Matrix4f projection = modelView.invert(new Matrix4f());
+        viewProjection.mul(projection, projection);
+        projection.mul(modelView, viewProjection);
         // The frame's extraction tick, not the live timer: a re-render with its own DeltaTracker extracts with that.
         LevelRenderState levelState = minecraft.gameRenderer.gameRenderState().levelRenderState;
         #if MC >= 26.3
@@ -38,7 +42,7 @@ public record RenderContextImpl(LevelRenderer renderer, ClientLevel level, Rende
         #else
         float partialTick = levelState.flywheel$worldPartialTicks();
         #endif
-        return create(renderer, level, minecraft.gameRenderer.renderBuffers(), modelView, projection, camera,
-                partialTick);
+        return new RenderContextImpl(renderer, level, minecraft.gameRenderer.renderBuffers(), modelView, projection,
+                viewProjection, camera, partialTick);
     }
 }

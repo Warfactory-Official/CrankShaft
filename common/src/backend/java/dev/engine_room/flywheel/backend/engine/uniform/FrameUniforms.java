@@ -18,7 +18,7 @@ import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
 
 public final class FrameUniforms extends UniformWriter {
-    private static final int SIZE = 96 + 64 * 9 + 16 * 5 + 8 * 2 + 8 + 4 * 21;
+    private static final int SIZE = 96 + 64 * 9 + 16 * 5 + 8 * 2 + 8 + 4 * 23;
     static final UniformBuffer BUFFER = new UniformBuffer(Uniforms.FRAME_INDEX, SIZE);
     static final UniformBuffer VIEW_BUFFER = new UniformBuffer(Uniforms.FRAME_INDEX, SIZE);
 
@@ -49,6 +49,7 @@ public final class FrameUniforms extends UniformWriter {
     private static float renderTicks;
     private static float renderSeconds;
     private static int gameMillis;
+    private static int gameMillisPrev;
     private static DoubleSupplier renderScale = () -> 1;
 
     private FrameUniforms() {
@@ -159,13 +160,14 @@ public final class FrameUniforms extends UniformWriter {
         long ptr = VIEW_BUFFER.ptr();
         writePackedFrustumPlanes(ptr, viewProjection);
         writeBody(ptr + 96, context, renderOrigin, view, proj, viewProjection, pos, look, rot, view, proj,
-                viewProjection, pos, look, rot);
+                viewProjection, pos, look, rot, gameMillis);
         return ptr;
     }
 
     public static void update(RenderContext context) {
         partialTick = context.partialTick();
         LongSupplier clock = GameClock.installed();
+        gameMillisPrev = gameMillis;
         gameMillis = (int) (clock != null ? clock.getAsLong()
                 : context.level().getGameTime() * 50L + (long) (partialTick * 50F));
         long ptr = BUFFER.ptr();
@@ -191,6 +193,7 @@ public final class FrameUniforms extends UniformWriter {
 
         if (firstWrite) {
             setPrev();
+            gameMillisPrev = gameMillis;
         }
 
         if (firstWrite || !frustumPaused || frustumCapture) {
@@ -202,7 +205,7 @@ public final class FrameUniforms extends UniformWriter {
         renderSeconds = renderTicks / 20.0f;
         writeBody(ptr + 96, context, renderOrigin, VIEW, PROJECTION, VIEW_PROJECTION, CAMERA_POS, CAMERA_LOOK,
                 CAMERA_ROT, VIEW_PREV, PROJECTION_PREV, VIEW_PROJECTION_PREV, CAMERA_POS_PREV, CAMERA_LOOK_PREV,
-                CAMERA_ROT_PREV);
+                CAMERA_ROT_PREV, gameMillisPrev);
 
         firstWrite = false;
         BUFFER.markDirty();
@@ -212,7 +215,7 @@ public final class FrameUniforms extends UniformWriter {
                                   Matrix4f projection, Matrix4f viewProjection, Vector3f cameraPos,
                                   Vector3f cameraLook, Vector2f cameraRot, Matrix4f viewPrev, Matrix4f projectionPrev,
                                   Matrix4f viewProjectionPrev, Vector3f cameraPosPrev, Vector3f cameraLookPrev,
-                                  Vector2f cameraRotPrev) {
+                                  Vector2f cameraRotPrev, int gameMillisPrev) {
         float depthFar = projection.m32() / projection.m22();
 
         ptr = writeCullData(ptr, projection, depthFar);
@@ -250,7 +253,10 @@ public final class FrameUniforms extends UniformWriter {
 
         ptr = writeInt(ptr, debugMode.ordinal());
 
-        writeFloat(ptr, 0.07f);
+        ptr = writeFloat(ptr, 0.07f);
+
+        ptr = writeInt(ptr, gameMillis);
+        writeInt(ptr, gameMillisPrev);
     }
 
     private static long writeRenderOrigin(long ptr, Vec3i renderOrigin) {

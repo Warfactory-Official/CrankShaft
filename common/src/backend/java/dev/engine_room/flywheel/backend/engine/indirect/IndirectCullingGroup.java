@@ -49,7 +49,7 @@ public class IndirectCullingGroup<I extends Instance> {
 
     public void add(IndirectInstancer<I> instancer, InstancerKey<I> key, MeshPool meshPool,
                     ObjectStorage objectStorage, IndirectDrawManager drawManager) {
-        instancer.mapping = objectStorage.createMapping(instanceType);
+        instancer.map(objectStorage);
         instancer.update(instancers.size(), -1);
 
         instancers.add(instancer);
@@ -71,15 +71,8 @@ public class IndirectCullingGroup<I extends Instance> {
             instancer.ordered |= drawManager.keepsSubmissionOrder(draw);
             drawManager.warmUp(entry.material(), draw.embeddedVariant());
         }
+        if (drawManager.ordersSortedBlocks()) instancer.listNearFirst();
 
         drawsDirty = true;
-    }
-
-    long writeModels(long writePtr) {
-        for (var model : instancers) {
-            model.writeModel(writePtr);
-            writePtr += IndirectBuffers.MODEL_STRIDE;
-        }
-        return writePtr;
     }
 }

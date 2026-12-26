@@ -34,6 +34,7 @@ import java.util.regex.Pattern;
  * Shared pack-role selection without initializing either Iris renderer API.
  */
 public final class GuestProgramResolver {
+    static final int[] DEFAULT_SHADOW_BUFFERS = {0, 1};
     private static final Pattern MC_ENTITY = Pattern.compile("\\bmc_Entity\\b");
 
     private static final BlendModeOverride ENTITY_TRANSLUCENT_BLEND = new BlendModeOverride(new BlendMode(

@@ -63,7 +63,7 @@ public final class SodiumDropdowns {
         backends.forEach(backend -> values.add(Backend.REGISTRY.getIdOrThrow(backend).toString()));
         SodiumOptionTables.registerControl(BACKEND, option -> {
             var integer = (IntegerOption) option;
-            return new DropdownControl(new Model<>(integer, IntStream.range(0, values.size()).boxed().toList(),
+            return new DropdownControl(new Choices<>(integer, IntStream.range(0, values.size()).boxed().toList(),
                     integer::formatValue, index -> index == 0 || supported(backends.get(index - 1))));
         });
         return builder.createOptionGroup().addOption(builder.createIntegerOption(BACKEND)
@@ -84,7 +84,7 @@ public final class SodiumDropdowns {
     public static <E extends Enum<E>> void registerEnum(Identifier id, Class<E> type) {
         SodiumOptionTables.registerControl(id, option -> {
             var enumeration = (EnumOption<E>) option;
-            return new DropdownControl(new Model<>(enumeration, Arrays.asList(type.getEnumConstants()),
+            return new DropdownControl(new Choices<>(enumeration, Arrays.asList(type.getEnumConstants()),
                     enumeration::getElementName, enumeration::isValueAllowed));
         });
     }
@@ -127,31 +127,13 @@ public final class SodiumDropdowns {
     }
 
     static boolean valueAvailable(Option option, @Nullable Object value) {
-        if (option.getControl() instanceof DropdownControl(Choices choices)) {
+        if (option.getControl() instanceof DropdownControl(Choices<?> choices)) {
             return choices.enabled(choices.indexOf(value));
         }
         return true;
     }
 
-    public interface Choices {
-        StatefulOption<?> option();
-
-        int size();
-
-        int selected();
-
-        void choose(int index);
-
-        boolean enabled(int index);
-
-        Component name(int index);
-
-        Object value(int index);
-
-        int indexOf(Object value);
-    }
-
-    private static final class Model<T> implements Choices {
+    public static final class Choices<T> {
         private final StatefulOption<T> option;
         private final List<T> values;
         private final Function<T, Component> names;
@@ -159,7 +141,7 @@ public final class SodiumDropdowns {
         private final Component[] labels;
         private Language language;
 
-        Model(StatefulOption<T> option, List<T> values, Function<T, Component> names, Predicate<T> allowed) {
+        private Choices(StatefulOption<T> option, List<T> values, Function<T, Component> names, Predicate<T> allowed) {
             this.option = option;
             this.values = values;
             this.names = names;
@@ -167,34 +149,28 @@ public final class SodiumDropdowns {
             labels = new Component[values.size()];
         }
 
-        @Override
         public StatefulOption<T> option() {
             return option;
         }
 
-        @Override
         public int size() {
             return values.size();
         }
 
-        @Override
         public int selected() {
             var value = option.getValidatedValue();
             int selected = Objects.checkIndex(values.indexOf(value), values.size());
             return enabled(selected) ? selected : indexOf(SodiumOptionVisibility.effectiveValue(option, value));
         }
 
-        @Override
         public void choose(int index) {
             option.modifyValue(values.get(index));
         }
 
-        @Override
         public boolean enabled(int index) {
             return allowed.test(values.get(index)) && SodiumOptionVisibility.valueAvailable(option, values.get(index));
         }
 
-        @Override
         public Component name(int index) {
             var language = Language.getInstance();
             if (this.language != language) {
@@ -204,18 +180,16 @@ public final class SodiumDropdowns {
             return labels[index];
         }
 
-        @Override
         public Object value(int index) {
             return values.get(index);
         }
 
-        @Override
         public int indexOf(Object value) {
             return Objects.checkIndex(values.indexOf(value), values.size());
         }
     }
 
-    private record DropdownControl(Choices choices) implements Control {
+    private record DropdownControl(Choices<?> choices) implements Control {
         @Override
         public Option getOption() {
             return choices.option();
@@ -234,7 +208,7 @@ public final class SodiumDropdowns {
 
     private static final class DropdownElement extends StatefulControlElement {
         private final Screen screen;
-        private final Choices choices;
+        private final Choices<?> choices;
         private Language language;
         private int contentWidth;
         private int width = -1;
@@ -242,7 +216,7 @@ public final class SodiumDropdowns {
         private int labelWidth = -1;
         private String label;
 
-        DropdownElement(Screen screen, AbstractOptionList list, Dim2i dim, ColorTheme theme, Choices choices) {
+        DropdownElement(Screen screen, AbstractOptionList list, Dim2i dim, ColorTheme theme, Choices<?> choices) {
             super(list, dim, theme);
             this.screen = screen;
             this.choices = choices;

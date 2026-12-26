@@ -2,7 +2,6 @@ package dev.engine_room.vanillin.item;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import dev.engine_room.flywheel.lib.util.ItemFoil;
-import dev.engine_room.flywheel.lib.util.RendererReloadCache;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.PlayerSkinRenderCache;
 import net.minecraft.client.renderer.blockentity.SkullBlockRenderer;
@@ -22,17 +21,12 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Resolves an item stack's special-model layers (in-hand trident/shield/skull/banner) into instanceable draw
  * plans, mirroring {@code ItemStackRenderState}'s special branch; unsupported renderers resolve to nothing.
  */
 public final class SpecialItemModels {
-    private static final RendererReloadCache<Boolean, Map<SupportKey, Boolean>> SUPPORT_CACHE =
-            new RendererReloadCache<>(_ -> new ConcurrentHashMap<>());
-
     private SpecialItemModels() {
     }
 
@@ -41,42 +35,62 @@ public final class SpecialItemModels {
      */
     public static boolean isSupported(ItemStack stack, ItemDisplayContext displayContext, @Nullable ItemOwner owner,
                                       int seed) {
-        return SUPPORT_CACHE.get(true).computeIfAbsent(
-                new SupportKey(stack.getItem(), stack.get(DataComponents.ITEM_MODEL), displayContext),
-                _ -> !resolve(stack, displayContext, owner, seed).isEmpty());
+        var support = ItemModelSupport.of(stack).special;
+        Boolean known = support.get(displayContext);
+        if (known != null) return known;
+        return support.computeIfAbsent(displayContext, context -> !resolve(stack, context, owner, seed).isEmpty());
     }
 
     public static List<Resolved> resolve(ItemStack stack, ItemDisplayContext displayContext, @Nullable ItemOwner owner,
                                          int seed) {
-        Minecraft minecraft = Minecraft.getInstance();
-        ItemStackRenderState renderState = new ItemStackRenderState();
-        minecraft.getItemModelResolver()
-                 .updateForTopItem(renderState, stack, displayContext, minecraft.level, owner, seed);
-        List<Resolved> out = null;
-        PoseStack.Pose pose = new PoseStack.Pose();
-        for (int i = 0; i < renderState.activeLayerCount; i++) {
-            ItemStackRenderState.LayerRenderState layer = renderState.layers[i];
-            if (layer.specialRenderer == null) {
-                continue;
+        return new Resolution().resolve(stack, displayContext, owner, seed);
+    }
+
+    /**
+     * One worker-side item slot. The next resolution reuses the list but never mutates a published layer or matrix.
+     */
+    public static final class Resolution {
+        private final ItemStackRenderState renderState = new ItemStackRenderState();
+        private final PoseStack.Pose pose = new PoseStack.Pose();
+        private final List<Resolved> layers = new ArrayList<>(2);
+
+        public List<Resolved> resolve(ItemStack stack, ItemDisplayContext displayContext, @Nullable ItemOwner owner,
+                                      int seed) {
+            Minecraft minecraft = Minecraft.getInstance();
+            minecraft.getItemModelResolver()
+                     .updateForTopItem(renderState, stack, displayContext, minecraft.level, owner, seed);
+            int count = 0;
+            for (int i = 0; i < renderState.activeLayerCount; i++) {
+                ItemStackRenderState.LayerRenderState layer = renderState.layers[i];
+                if (layer.specialRenderer == null) {
+                    continue;
+                }
+                Resolved previous = count < layers.size() ? layers.get(count) : null;
+                Key key = keyFor(layer.specialRenderer, stack, previous == null ? null : previous.key());
+                if (key == null) {
+                    continue;
+                }
+                pose.setIdentity();
+                layer.applyTransform(pose);
+                if (previous == null) {
+                    layers.add(new Resolved(key, new Matrix4f(pose.pose())));
+                } else if (previous.key() != key || !previous.transform().equals(pose.pose())) {
+                    layers.set(count, new Resolved(key, new Matrix4f(pose.pose())));
+                }
+                count++;
             }
-            Key key = keyFor(layer.specialRenderer, stack, ItemFoil.of(stack));
-            if (key == null) {
-                continue;
+            while (layers.size() > count) {
+                layers.removeLast();
             }
-            pose.setIdentity();
-            layer.applyTransform(pose);
-            if (out == null) {
-                out = new ArrayList<>(2);
-            }
-            out.add(new Resolved(key, new Matrix4f(pose.pose())));
+            return layers;
         }
-        return out == null ? List.of() : out;
     }
 
     @Nullable
-    private static Key keyFor(SpecialModelRenderer<?> renderer, ItemStack stack, boolean foil) {
+    private static Key keyFor(SpecialModelRenderer<?> renderer, ItemStack stack, @Nullable Key previous) {
         if (renderer instanceof TridentSpecialRenderer) {
-            return new TridentKey(foil);
+            boolean foil = ItemFoil.of(stack);
+            return previous instanceof TridentKey trident && trident.foil() == foil ? trident : new TridentKey(foil);
         }
         if (renderer instanceof ShieldSpecialRenderer shield) {
             DataComponentMap components = shield.extractArgument(stack);
@@ -84,30 +98,53 @@ public final class SpecialItemModels {
                     ? components.getOrDefault(DataComponents.BANNER_PATTERNS, BannerPatternLayers.EMPTY)
                     : BannerPatternLayers.EMPTY;
             DyeColor baseColor = components != null ? components.get(DataComponents.BASE_COLOR) : null;
+            boolean foil = ItemFoil.of(stack);
+            if (previous instanceof ShieldKey key && key.baseColor() == baseColor && key.foil() == foil
+                    && key.patterns().equals(patterns)) {
+                return key;
+            }
             return new ShieldKey(baseColor, patterns, foil);
         }
         if (renderer instanceof SkullSpecialRenderer || renderer instanceof PlayerHeadSpecialRenderer) {
             if (stack.getItem() instanceof BlockItem block && block.getBlock() instanceof AbstractSkullBlock skull) {
-                return skullKey(skull.getType(), stack.get(DataComponents.PROFILE));
+                return skullKey(skull.getType(), stack.get(DataComponents.PROFILE), previous);
             }
             return null;
         }
         if (renderer instanceof BannerSpecialRenderer && stack.getItem() instanceof BannerItem banner) {
-            return new BannerKey(banner.getColor(),
-                    stack.getOrDefault(DataComponents.BANNER_PATTERNS, BannerPatternLayers.EMPTY));
+            BannerPatternLayers patterns = stack.getOrDefault(DataComponents.BANNER_PATTERNS, BannerPatternLayers.EMPTY);
+            if (previous instanceof BannerKey key && key.baseColor() == banner.getColor()
+                    && key.patterns().equals(patterns)) {
+                return key;
+            }
+            return new BannerKey(banner.getColor(), patterns);
         }
         return null;
     }
 
     @Nullable
     public static SkullKey skullKey(SkullBlock.Type type, @Nullable ResolvableProfile profile) {
+        return skullKey(type, profile, null);
+    }
+
+    @Nullable
+    public static SkullKey skullKey(SkullBlock.Type type, @Nullable ResolvableProfile profile, @Nullable Key previous) {
+        boolean translucent = type == SkullBlock.Types.PLAYER && profile != null;
+        Identifier texture = skullTexture(type, profile);
+        if (previous instanceof SkullKey key && key.type() == type && key.translucentSkin() == translucent
+                && key.texture().equals(texture)) {
+            return key;
+        }
+        return texture == null ? null : new SkullKey(type, texture, translucent);
+    }
+
+    public static @Nullable Identifier skullTexture(SkullBlock.Type type, @Nullable ResolvableProfile profile) {
         if (type == SkullBlock.Types.PLAYER && profile != null) {
             PlayerSkinRenderCache.RenderInfo info = Minecraft.getInstance().playerSkinRenderCache()
                                                              .getOrDefault(profile);
-            return new SkullKey(type, info.playerSkin().body().texturePath(), true);
+            return info.playerSkin().body().texturePath();
         }
-        Identifier texture = SkullBlockRenderer.SKIN_BY_TYPE.get(type);
-        return texture == null ? null : new SkullKey(type, texture, false);
+        return SkullBlockRenderer.SKIN_BY_TYPE.get(type);
     }
 
     public sealed interface Key permits SkullKey, TridentKey, ShieldKey, BannerKey {
@@ -128,6 +165,4 @@ public final class SpecialItemModels {
     public record Resolved(Key key, Matrix4f transform) {
     }
 
-    private record SupportKey(Item item, @Nullable Identifier modelId, ItemDisplayContext displayContext) {
-    }
 }

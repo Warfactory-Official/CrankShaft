@@ -616,9 +616,7 @@ public final class FarStaticMeshes {
 
         private PoseKey(Matrix4f pose, Matrix3f normal) {
             pose.get(values);
-            float[] normalValues = new float[9];
-            normal.get(normalValues);
-            System.arraycopy(normalValues, 0, values, 16, 9);
+            normal.get(values, 16);
             hash = Arrays.hashCode(values);
         }
 

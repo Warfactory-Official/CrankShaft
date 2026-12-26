@@ -33,6 +33,8 @@ import static dev.engine_room.flywheel.iris.compile.patches.ShaderDeclarations.u
  * Source-checked material variants; only owned shader code is staged, with native libraries read from the pack.
  */
 public final class ForwardOitShaders {
+    private static final String[] WATER_PROGRAMS = {"gbuffers_water", "clrwl_gbuffers_translucent",
+            "clrwl_gbuffers_unlit_translucent"};
     private static final String MATERIAL = "/crankshaft/forward_material.glsl";
     private static final String WATER_FOG = "_flw_forwardNativeWaterFog";
 
@@ -85,12 +87,11 @@ public final class ForwardOitShaders {
             put(root, dir + "prepare99.vsh", lightVertex, overrides, added);
             put(root, dir + "prepare99.fsh", ContractPatches.withDefines(
                     DeferredOitProfile.resource("forward_lighting.frag"), defines), overrides, added);
-            for (String program : List.of("gbuffers_water", "clrwl_gbuffers_translucent",
-                    "clrwl_gbuffers_unlit_translucent")) {
+            for (String program : WATER_PROGRAMS) {
                 String original = program.endsWith("unlit_translucent") ? "clrwl_gbuffers_translucent" : program;
                 var local = new ArrayList<>(defines);
                 if (program.endsWith("unlit_translucent")) local.add("FLW_FORWARD_UNLIT");
-                for (String stage : List.of(".vsh", ".fsh")) {
+                for (String stage : ContractPatches.WRAPPER_STAGES) {
                     String input = source(root, dir + original + stage, overrides);
                     if (input == null) continue;
                     if (stage.equals(".fsh")) input = ContractPatches.withDefines(input, local)
@@ -288,7 +289,7 @@ public final class ForwardOitShaders {
         PackFunctions.copy(target, root, parser, source,
                 functions.stream().map(name -> aliases.getOrDefault(name, name)).toList(), renames, null, true,
                 (library, imports) -> {
-                    if (!root.identifierIndex.has("_flw_forwardSundialVolume")) return;
+                    if (!root.identifierIndex.has("_flw_forwardSundialVolume")) return null;
                     var begin = library.getRoot().nodeIndex.getStream(TypeAndInitDeclaration.class)
                                                            .filter(declaration -> declaration.getMembers().stream()
                                                                                              .anyMatch(
@@ -310,6 +311,7 @@ public final class ForwardOitShaders {
                         imports.dependencies(statement);
                         volume.getStatements().add(volume.getStatements().size() - 2, statement.cloneInto(root));
                     }
+                    return null;
                 });
     }
 }

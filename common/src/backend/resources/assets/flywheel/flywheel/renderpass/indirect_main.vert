@@ -129,6 +129,15 @@ void main() {
     #endif
     uint instanceIndex = _flw_instanceIndices[_flw_farItem];
     uint _flw_farBake = _flw_instanceIndices[_flw_farItem + 1u];
+    #elif defined(_FLW_SORTED_PRODUCER)
+    // From near to far.
+    uint instanceIndex = _flw_instanceIndices[uint(gl_BaseInstanceARB)
+            + _flw_drawCommands[_flw_baseDraw + _FLW_DRAW_ID].instanceCount - 1u - uint(gl_InstanceID)];
+    // sorted_list.glsl's _FLW_SORTED_DROPPED: outside the clip volume.
+    if (instanceIndex == 0xFFFFFFFFu) {
+        gl_Position = vec4(2.0, 2.0, 0.5, 1.0);
+        return;
+    }
     #else
     uint instanceIndex = _flw_instanceIndices[uint(gl_BaseInstanceARB) + uint(gl_InstanceID)];
     #endif

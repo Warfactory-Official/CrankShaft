@@ -72,9 +72,11 @@ public final class GlMeshPipelines implements GlMeshTerrainPrograms {
         List<List<Identifier>> overlays = TerrainOverlayPipelines.warmVariants();
         if (terrain.ownsOpaque()) {
             commandBuilders.warm(globals);
-            for (int features : MeshFeatureConfig.warmKeys()) {
-                for (List<Identifier> sources : overlays) opaquePrograms.warm(new OpaqueKey(globals, features, sources));
-            }
+            // Vanilla filtering can change without another warm-up. Linear filtering overrides RGSS.
+            int base = MeshFeatureConfig.baseKey();
+            int rgss = MeshFeatureConfig.rgssKey(base);
+            warmOpaque(globals, base, overlays);
+            if (rgss != base) warmOpaque(globals, rgss, overlays);
         }
         // Insert OIT frames draw translucent terrain through the MDI producers.
         if (terrain.compositesTranslucent() && OitConfig.resolveInsertMode() == null) {
@@ -84,6 +86,10 @@ public final class GlMeshPipelines implements GlMeshTerrainPrograms {
                 wavelets.warm(new WaveletKey(globals, linear, sources));
             }
         }
+    }
+
+    private void warmOpaque(Globals globals, int features, List<List<Identifier>> overlays) {
+        for (var sources : overlays) opaquePrograms.warm(new OpaqueKey(globals, features, sources));
     }
 
     private void warmGuest(TerrainMode terrain) {

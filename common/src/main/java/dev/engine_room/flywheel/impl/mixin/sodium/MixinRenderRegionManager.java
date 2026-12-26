@@ -1,7 +1,7 @@
 package dev.engine_room.flywheel.impl.mixin.sodium;
 
 import com.llamalad7.mixinextras.sugar.Local;
-import dev.engine_room.flywheel.backend.engine.terrain.TerrainSectionListener;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainSectionRegistry;
 import net.caffeinemc.mods.sodium.client.render.chunk.IntPool;
 import net.caffeinemc.mods.sodium.client.render.chunk.UniformBufferManager;
 import net.caffeinemc.mods.sodium.client.render.chunk.compile.BuilderTaskOutput;
@@ -41,7 +41,7 @@ public class MixinRenderRegionManager {
             at = @At("RETURN"), require = 1)
     private void flywheel$onMeshApplied(RenderRegion region, Collection<BuilderTaskOutput> results,
                                         UniformBufferManager _, CallbackInfo _) {
-        TerrainSectionListener listener = TerrainSectionListener.published();
+        TerrainSectionRegistry listener = TerrainSectionRegistry.published();
         if (listener == null) {
             return;
         }
@@ -55,7 +55,7 @@ public class MixinRenderRegionManager {
                     target = "Lnet/caffeinemc/mods/sodium/client/render/chunk/IntPool;release(I)V"),
             require = 1)
     private void flywheel$onRegionFreed(CallbackInfo _, @Local RenderRegion region) {
-        TerrainSectionListener listener = TerrainSectionListener.attached();
+        TerrainSectionRegistry listener = TerrainSectionRegistry.attached();
         if (listener == null) {
             return;
         }

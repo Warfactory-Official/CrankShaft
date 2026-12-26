@@ -8,15 +8,19 @@ import dev.engine_room.flywheel.backend.engine.BindlessSlots;
 import dev.engine_room.flywheel.backend.engine.MaterialEncoder;
 import dev.engine_room.flywheel.backend.engine.embed.EmbeddedEnvironment;
 import dev.engine_room.flywheel.backend.engine.instancing.InstancedDraw;
+import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
 import dev.engine_room.flywheel.iris.compile.GuestBindless;
 import dev.engine_room.flywheel.iris.compile.GuestPipelines;
+import dev.engine_room.flywheel.lib.math.MoreMath;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
+import dev.engine_room.flywheel.lib.util.ShaderWarmupRegistry;
 import net.irisshaders.iris.Iris;
 import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.joml.Vector3i;
 import org.joml.Vector4f;
+import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -29,7 +33,8 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * One visibility dispatch per type over shared instance, visibility and indirect arenas.
+ * One visibility dispatch per type over shared instance, visibility and indirect arenas, and one more for its
+ * instance blocks.
  */
 final class GuestCulling implements AutoCloseable {
     static final int COMMAND_BYTES = 48;
@@ -39,11 +44,15 @@ final class GuestCulling implements AutoCloseable {
     private static final Identifier RESET = ResourceUtil.rl("iris/guest_reset.comp");
     private static final Identifier ORDER = ResourceUtil.rl("iris/guest_order.comp");
     private static final Set<String> STORAGE = Set.of("InstanceBuffer", "_FlwVisibleInstances", "_FlwGuestCommands",
-            "_FlwGuestModels", "_FlwGuestDrawIndices", "_FlwGuestOrderWords", "_FlwGuestOrders");
-    private final Map<InstanceType<?>, Batch> batches = new HashMap<>();
+            "_FlwGuestModels", "_FlwGuestDrawIndices", "_FlwGuestOrderWords", "_FlwGuestOrders", "_FlwHeap");
+    private final Map<InstanceType<?>, Batch> instanceBatches = new HashMap<>();
+    private final Map<InstanceType<?>, Batch> blockBatches = new HashMap<>();
+    private final List<Batch> batches = new ArrayList<>();
     private final Map<GuestInstancer<?>, Data> data = new HashMap<>();
     private final List<GuestInstancer<?>> ordered = new ArrayList<>();
-    private final ByteBuffer parameters = ByteBuffer.allocateDirect(96).order(ByteOrder.nativeOrder());
+    // The frame's uniforms, then _flw_guestPlanes.
+    private static final int PLANES_OFFSET = MoreMath.align16(FrameUniforms.size());
+    private final ByteBuffer parameters = ByteBuffer.allocateDirect(PLANES_OFFSET + 96).order(ByteOrder.nativeOrder());
     private ByteBuffer commandData = ByteBuffer.allocateDirect(256).order(ByteOrder.nativeOrder());
     private ByteBuffer orderData = ByteBuffer.allocateDirect(ORDER_BYTES).order(ByteOrder.nativeOrder());
     private GpuBuffer visible;
@@ -60,12 +69,18 @@ final class GuestCulling implements AutoCloseable {
     private int drawCount;
 
     /**
-     * Warm-up: every type's visibility kernel, the command reset and the ordered compaction.
+     * Warm-up: every type's visibility kernel, with {@code compute} also those of instance blocks, the command reset
+     * and the ordered compaction.
      */
-    static void warm(Collection<InstanceType<?>> types) {
-        for (var type : types) GuestPipelines.compute(CULL, type, STORAGE);
-        GuestPipelines.compute(RESET, null, STORAGE);
-        GuestPipelines.compute(ORDER, null, STORAGE);
+    static void warm(Collection<InstanceType<?>> types, boolean compute) {
+        for (var type : types) GuestPipelines.cull(CULL, type, false, STORAGE);
+        if (compute) {
+            for (var program : ShaderWarmupRegistry.computePrograms()) {
+                for (var type : program.instances().values()) GuestPipelines.cull(CULL, type, true, STORAGE);
+            }
+        }
+        GuestPipelines.compute(RESET, STORAGE);
+        GuestPipelines.compute(ORDER, STORAGE);
     }
 
     private static GpuBuffer grow(GpuBuffer old, long bytes, String name) {
@@ -75,16 +90,26 @@ final class GuestCulling implements AutoCloseable {
         return next;
     }
 
-    void prepare(Collection<GuestInstancer<?>> instancers, List<InstancedDraw> draws, boolean changed) {
-        batches.values().forEach(batch -> batch.models.clear());
+    private Batch batch(InstanceType<?> type, boolean blocks) {
+        var byType = blocks ? blockBatches : instanceBatches;
+        Batch batch = byType.get(type);
+        if (batch == null) {
+            byType.put(type, batch = new Batch(type, blocks));
+            batches.add(batch);
+        }
+        return batch;
+    }
+
+    void prepare(Collection<GuestInstancer<?>> instancers, List<? extends InstancedDraw> draws, boolean changed,
+                 GpuBufferSlice heap) {
+        batches.forEach(batch -> batch.models.clear());
         ordered.clear();
         int instanceCount = 0;
         int modelDrawCount = 0;
         int orderWordCount = 0;
         for (var instancer : instancers) {
             if (instancer.draws().isEmpty()) continue;
-            Batch batch = batches.computeIfAbsent(instancer.type, Batch::new);
-            batch.models.add(instancer);
+            batch(instancer.type, instancer instanceof GuestBlockInstancer<?>).models.add(instancer);
             Data model = data.computeIfAbsent(instancer, _ -> new Data());
             model.visibleBase = instanceCount;
             // A map resize can reorder surviving instancers without changing the draw list.
@@ -152,7 +177,7 @@ final class GuestCulling implements AutoCloseable {
                 for (var draw : instancer.draws()) drawIndexData.putInt(commandIndices.get(draw));
             encoder.writeToBuffer(drawIndices.slice(0, drawIndexData.position()), drawIndexData.flip());
         }
-        for (var batch : batches.values()) {
+        for (var batch : batches) {
             if (batch.models.isEmpty()) continue;
             int bytes = Math.multiplyExact(batch.models.size(), MODEL_BYTES);
             batch.modelBuffer = grow(batch.modelBuffer, bytes, "flywheel guest culling models");
@@ -172,7 +197,8 @@ final class GuestCulling implements AutoCloseable {
                 batch.modelData.putInt(instancer.baseWord()).putInt(model.visibleBase).putInt(model.commandBase)
                                .putInt(instancer.strideWords());
                 batch.modelData.putInt(instancer.instanceCount()).putInt(instancer.draws().size())
-                               .putInt(instancer.ordered ? 1 : 0).putInt(model.orderWord);
+                               .putInt(instancer instanceof GuestBlockInstancer<?> block ? block.visibilityAddress() : 0)
+                               .putInt(instancer.ordered ? model.orderWord + 1 : 0);
                 batch.maxInstances = Math.max(batch.maxInstances, instancer.instanceCount());
             }
             encoder.writeToBuffer(batch.modelBuffer.slice(0, bytes), batch.modelData.flip());
@@ -182,6 +208,7 @@ final class GuestCulling implements AutoCloseable {
             batch.buffers.put("_FlwGuestModels", List.of(batch.modelBuffer.slice()));
             batch.buffers.put("_FlwGuestDrawIndices", List.of(drawIndices.slice()));
             batch.buffers.put("_FlwGuestOrderWords", List.of(orderWords.slice()));
+            batch.buffers.put("_FlwHeap", List.of(heap));
         }
         if (ordered.isEmpty()) return;
         int orderBytes = Math.multiplyExact(ordered.size(), ORDER_BYTES);
@@ -213,9 +240,10 @@ final class GuestCulling implements AutoCloseable {
     void cull(Matrix4fc viewProjection) {
         if (drawCount == 0) return;
         resetBuffers.put("_FlwGuestCommands", List.of(commands.slice(0, (long) drawCount * COMMAND_BYTES)));
-        GuestPipelines.compute(RESET, null, STORAGE).dispatch(resetBuffers,
+        GuestPipelines.compute(RESET, STORAGE).dispatch(resetBuffers,
                 new Vector3i((drawCount + 63) / 64, 1, 1));
-        parameters.clear();
+        parameters.clear().position(PLANES_OFFSET);
+        MemoryUtil.memCopy(FrameUniforms.ptr(), MemoryUtil.memAddress0(parameters), FrameUniforms.size());
         matrix.set(viewProjection);
         for (int i = 0; i < 6; i++) {
             matrix.frustumPlane(i, plane);
@@ -223,14 +251,14 @@ final class GuestCulling implements AutoCloseable {
         }
         var params = RenderSystem.getDevice().createCommandEncoder().transientMemory().uploadGpu(parameters.flip(),
                 RenderSystem.getDevice().getDeviceInfo().limits().minUniformOffsetAlignment(), GpuBuffer.USAGE_UNIFORM);
-        for (var batch : batches.values()) {
+        for (var batch : batches) {
             if (batch.models.isEmpty()) continue;
-            batch.buffers.put("_FlwGuestCull", List.of(params));
-            GuestPipelines.compute(CULL, batch.type, STORAGE).dispatch(batch.buffers,
+            batch.buffers.put("_FlwFrameUniforms", List.of(params));
+            GuestPipelines.cull(CULL, batch.type, batch.blocks, STORAGE).dispatch(batch.buffers,
                     new Vector3i((batch.maxInstances + 63) / 64, batch.models.size(), 1));
         }
         if (!ordered.isEmpty())
-            GuestPipelines.compute(ORDER, null, STORAGE).dispatch(orderBuffers,
+            GuestPipelines.compute(ORDER, STORAGE).dispatch(orderBuffers,
                     new Vector3i(ordered.size(), 1, 1));
         GuestPipelines.computeToDraws();
     }
@@ -254,12 +282,14 @@ final class GuestCulling implements AutoCloseable {
         if (drawIndices != null) Iris.getRenderBackend().retire(drawIndices::close);
         if (orders != null) Iris.getRenderBackend().retire(orders::close);
         if (orderWords != null) Iris.getRenderBackend().retire(orderWords::close);
-        for (var batch : batches.values()) {
+        for (var batch : batches) {
             if (batch.modelBuffer != null) Iris.getRenderBackend().retire(batch.modelBuffer::close);
         }
         data.clear();
         commandIndices.clear();
         batches.clear();
+        instanceBatches.clear();
+        blockBatches.clear();
     }
 
     static final class Data {
@@ -271,14 +301,16 @@ final class GuestCulling implements AutoCloseable {
     // One type's models, culled by that type's kernel.
     private static final class Batch {
         final InstanceType<?> type;
+        final boolean blocks;
         final List<GuestInstancer<?>> models = new ArrayList<>();
         ByteBuffer modelData = ByteBuffer.allocateDirect(MODEL_BYTES).order(ByteOrder.nativeOrder());
         final Map<String, List<GpuBufferSlice>> buffers = new HashMap<>();
         GpuBuffer modelBuffer;
         int maxInstances;
 
-        Batch(InstanceType<?> type) {
+        Batch(InstanceType<?> type, boolean blocks) {
             this.type = type;
+            this.blocks = blocks;
         }
     }
 }

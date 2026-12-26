@@ -24,6 +24,8 @@ import java.util.stream.IntStream;
 public final class VkGraphicsPipeline implements VkMaterialPipeline {
     public static final int COLOR_WRITE_RGBA = VK10.VK_COLOR_COMPONENT_R_BIT | VK10.VK_COLOR_COMPONENT_G_BIT
             | VK10.VK_COLOR_COMPONENT_B_BIT | VK10.VK_COLOR_COMPONENT_A_BIT;
+    private static final Blend NO_COLOR_WRITE = new Blend(false, 0, 0, 0, 0, 0, 0, 0);
+    private static final Blend[] MATERIAL_BLENDS = materialBlends();
     private static final VertexLayout INTERNAL_LAYOUT = new VertexLayout(36, new int[]{0, 1, 2, 4, 5},
             new int[]{VK10.VK_FORMAT_R32G32B32_SFLOAT, VK10.VK_FORMAT_R8G8B8A8_UNORM, VK10.VK_FORMAT_R32G32_SFLOAT,
                     VK10.VK_FORMAT_R16G16_UINT, VK10.VK_FORMAT_R8G8B8A8_SNORM}, new int[]{0, 12, 16, 28, 32});
@@ -325,7 +327,7 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
     }
 
     public static Blend noColorWrite() {
-        return new Blend(false, 0, 0, 0, 0, 0, 0, 0);
+        return NO_COLOR_WRITE;
     }
 
     /**
@@ -385,7 +387,7 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
      * {@code material}'s blend class for a pipeline whose blend stays static on any device: several attachments.
      */
     public static Blend staticBlend(Material material) {
-        return material.writeMask().color() ? blendFor(material.transparency(), true) : noColorWrite();
+        return material.writeMask().color() ? MATERIAL_BLENDS[material.transparency().ordinal()] : noColorWrite();
     }
 
     // Dynamic blend extends the dynamic depth state; without VK_EXT_extended_dynamic_state both are baked.
@@ -393,8 +395,17 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
         return VkCaps.DYNAMIC_COLOR_BLEND_NEGOTIATED && VkCaps.EXTENDED_DYNAMIC_STATE_NEGOTIATED;
     }
 
-    private static Blend blendFor(Transparency transparency, boolean colorWrite) {
-        int wm = colorWrite ? COLOR_WRITE_RGBA : 0;
+    private static Blend[] materialBlends() {
+        var modes = Transparency.values();
+        var blends = new Blend[modes.length];
+        for (var mode : modes) {
+            blends[mode.ordinal()] = blendFor(mode);
+        }
+        return blends;
+    }
+
+    private static Blend blendFor(Transparency transparency) {
+        int wm = COLOR_WRITE_RGBA;
         int one = VK10.VK_BLEND_FACTOR_ONE;
         int zero = VK10.VK_BLEND_FACTOR_ZERO;
         int sa = VK10.VK_BLEND_FACTOR_SRC_ALPHA;
@@ -678,7 +689,7 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
     /**
      * Render thread: the {@link Dynamic#MATERIAL} pipeline bound in one command sequence and the dynamic values recorded
      * since its bind. A sequence starts with {@link #begin}; each draw binds through {@link #rebind}, then calls the
-     * setter of the pipeline's family, which records every dynamic value when any differs from the last recorded.
+     * setter of the pipeline's family. The first draw records every dynamic value and later draws update changes.
      */
     public static final class MaterialState {
         private long pipeline;
@@ -686,10 +697,9 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
         private int cullMode;
         private boolean depthWrite;
         private int depthCompareOp;
-        private boolean depthBias;
         private float depthBiasConstant;
         private float depthBiasSlope;
-        private @Nullable Transparency transparency;
+        private Blend blend = NO_COLOR_WRITE;
         private boolean colorWrite;
 
         public void begin() {
@@ -752,38 +762,55 @@ public final class VkGraphicsPipeline implements VkMaterialPipeline {
                             @Nullable Transparency transparency, boolean colorWrite) {
             int cullMode = cull ? VK10.VK_CULL_MODE_BACK_BIT : VK10.VK_CULL_MODE_NONE;
             int depthCompareOp = compareOp(depthTest);
-            if (recorded && this.cullMode == cullMode && this.depthWrite == depthWrite
-                    && this.depthCompareOp == depthCompareOp && this.depthBias == depthBias
-                    && this.depthBiasConstant == depthBiasConstant && this.depthBiasSlope == depthBiasSlope
-                    && this.transparency == transparency && this.colorWrite == colorWrite) {
-                return;
+            if (VkCaps.EXTENDED_DYNAMIC_STATE_NEGOTIATED) {
+                if (!recorded || this.cullMode != cullMode) {
+                    EXTExtendedDynamicState.vkCmdSetCullModeEXT(cmd, cullMode);
+                    this.cullMode = cullMode;
+                }
+                if (!recorded || this.depthWrite != depthWrite) {
+                    EXTExtendedDynamicState.vkCmdSetDepthWriteEnableEXT(cmd, depthWrite);
+                    this.depthWrite = depthWrite;
+                }
+                if (!recorded || this.depthCompareOp != depthCompareOp) {
+                    EXTExtendedDynamicState.vkCmdSetDepthCompareOpEXT(cmd, depthCompareOp);
+                    this.depthCompareOp = depthCompareOp;
+                }
+            }
+            float constant = depthBias ? depthBiasConstant : 0.0F;
+            float slope = depthBias ? depthBiasSlope : 0.0F;
+            if (!recorded || this.depthBiasConstant != constant || this.depthBiasSlope != slope) {
+                VK10.vkCmdSetDepthBias(cmd, constant, 0.0F, slope);
+                this.depthBiasConstant = constant;
+                this.depthBiasSlope = slope;
+            }
+            if (transparency != null) {
+                recordBlend(cmd, MATERIAL_BLENDS[transparency.ordinal()], colorWrite);
             }
             recorded = true;
-            this.cullMode = cullMode;
-            this.depthWrite = depthWrite;
-            this.depthCompareOp = depthCompareOp;
-            this.depthBias = depthBias;
-            this.depthBiasConstant = depthBiasConstant;
-            this.depthBiasSlope = depthBiasSlope;
-            this.transparency = transparency;
-            this.colorWrite = colorWrite;
-            if (VkCaps.EXTENDED_DYNAMIC_STATE_NEGOTIATED) {
-                EXTExtendedDynamicState.vkCmdSetCullModeEXT(cmd, cullMode);
-                EXTExtendedDynamicState.vkCmdSetDepthWriteEnableEXT(cmd, depthWrite);
-                EXTExtendedDynamicState.vkCmdSetDepthCompareOpEXT(cmd, depthCompareOp);
-            }
-            VK10.vkCmdSetDepthBias(cmd, depthBias ? depthBiasConstant : 0.0F, 0.0F, depthBias ? depthBiasSlope : 0.0F);
-            if (transparency == null) return;
-            Blend blend = blendFor(transparency, colorWrite);
+        }
+
+        private void recordBlend(VkCommandBuffer cmd, Blend next, boolean colorWrite) {
+            boolean updateEquation = !recorded || next != blend && !next.equals(blend);
+            boolean updateMask = !recorded || this.colorWrite != colorWrite;
+            if (!updateEquation && !updateMask) return;
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                var equation = VkColorBlendEquationEXT.calloc(1, stack);
-                equation.get(0).srcColorBlendFactor(blend.srcColor()).dstColorBlendFactor(blend.dstColor())
-                        .colorBlendOp(blend.colorOp()).srcAlphaBlendFactor(blend.srcAlpha())
-                        .dstAlphaBlendFactor(blend.dstAlpha()).alphaBlendOp(blend.alphaOp());
-                EXTExtendedDynamicState3.vkCmdSetColorBlendEnableEXT(cmd, 0,
-                        stack.ints(blend.enable() ? VK10.VK_TRUE : VK10.VK_FALSE));
-                EXTExtendedDynamicState3.vkCmdSetColorBlendEquationEXT(cmd, 0, equation);
-                EXTExtendedDynamicState3.vkCmdSetColorWriteMaskEXT(cmd, 0, stack.ints(blend.writeMask()));
+                if (updateEquation) {
+                    if (!recorded || next.enable() != blend.enable()) {
+                        EXTExtendedDynamicState3.vkCmdSetColorBlendEnableEXT(cmd, 0,
+                                stack.ints(next.enable() ? VK10.VK_TRUE : VK10.VK_FALSE));
+                    }
+                    var equation = VkColorBlendEquationEXT.calloc(1, stack);
+                    equation.get(0).srcColorBlendFactor(next.srcColor()).dstColorBlendFactor(next.dstColor())
+                            .colorBlendOp(next.colorOp()).srcAlphaBlendFactor(next.srcAlpha())
+                            .dstAlphaBlendFactor(next.dstAlpha()).alphaBlendOp(next.alphaOp());
+                    EXTExtendedDynamicState3.vkCmdSetColorBlendEquationEXT(cmd, 0, equation);
+                    blend = next;
+                }
+                if (updateMask) {
+                    EXTExtendedDynamicState3.vkCmdSetColorWriteMaskEXT(cmd, 0,
+                            stack.ints(colorWrite ? COLOR_WRITE_RGBA : 0));
+                    this.colorWrite = colorWrite;
+                }
             }
         }
     }

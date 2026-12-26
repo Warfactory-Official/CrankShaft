@@ -100,6 +100,13 @@ public abstract class AbstractEntityVisual<T extends Entity> extends AbstractVis
                 (float) (Mth.lerp(partialTick, entity.zOld, pos.z) - renderOrigin.getZ()));
     }
 
+    /**
+     * Refresh the culling origin before a retained visual poses its instances for the new frame.
+     */
+    protected final void resetRenderOrigin() {
+        visibilityTester.resetRenderOrigin(renderOrigin());
+    }
+
     public boolean isVisible(FrustumIntersection frustum) {
         if (isFirstPersonCameraEntity()) {
             return false;

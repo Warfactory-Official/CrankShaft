@@ -1,12 +1,13 @@
 package dev.engine_room.flywheel.backend.vk.descriptor;
 
-import com.mojang.renderpearl.backend.vulkan.VulkanGpuSampler;
-import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
+import com.mojang.renderpearl.api.textures.GpuSampler;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.engine_room.flywheel.backend.engine.BindlessSlots;
 import dev.engine_room.flywheel.backend.engine.MaterialSamplers;
 import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import net.minecraft.client.renderer.texture.TextureManager;
+import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
@@ -21,10 +22,9 @@ public final class VkBindlessTable {
     public static final int SLOT_DEPTH_RANGE = 4;
     public static final int SLOT_COEFFICIENTS_BASE = 5;
     private static final long[] set = new long[2];
-    private static long[][] writtenView;
-    private static long[][] writtenSampler;
-    private static VulkanGpuTextureView[][] writtenOwnerView;
-    private static VulkanGpuSampler[][] writtenOwnerSampler;
+    // Objects, not handles: the driver can give a new view the handle of a destroyed one, whose descriptor is stale.
+    private static @Nullable GpuTextureView[][] writtenView;
+    private static @Nullable GpuSampler[][] writtenSampler;
     // Volatile: read by pipeline-layout creation off the render thread (existingSetLayout).
     private static volatile long setLayout;
     private static long pool;
@@ -36,13 +36,10 @@ public final class VkBindlessTable {
     /**
      * Point a reserved frame-resource slot at {@code view} + {@code sampler}. MUST run outside any render pass.
      */
-    public static void setReserved(int slot, long view, long sampler) {
+    public static void setReserved(int slot, GpuTextureView view, GpuSampler sampler) {
         ensureInit();
         parity = currentParity();
-        if (writtenView[parity][slot] == view && writtenSampler[parity][slot] == sampler) {
-            return;
-        }
-        writeSlot(parity, slot, view, sampler);
+        writeSlot(slot, view, sampler);
     }
 
     public static void refresh(TextureManager textureManager) {
@@ -55,26 +52,9 @@ public final class VkBindlessTable {
         }
         for (int i = 0; i < count; i++) {
             BindlessSlots.Key key = BindlessSlots.key(i);
-            var viewObject = (VulkanGpuTextureView) textureManager.getTexture(key.texture()).getTextureView();
-            var samplerObject = (VulkanGpuSampler) MaterialSamplers.get(key.texture(), key.blur(),
-                    key.mipmap(), key.useTextureSampler());
-            long view = viewObject.vkImageView();
-            long sampler = samplerObject.vkSampler();
-            if (key.useTextureSampler() && writtenOwnerView == null) {
-                writtenOwnerView = new VulkanGpuTextureView[2][VkCaps.BINDLESS_TABLE_CAPACITY];
-                writtenOwnerSampler = new VulkanGpuSampler[2][VkCaps.BINDLESS_TABLE_CAPACITY];
-            }
-            int s = i + BindlessSlots.FIRST_MATERIAL_SLOT;
-            if (writtenView[parity][s] == view && writtenSampler[parity][s] == sampler
-                    && (!key.useTextureSampler() || writtenOwnerView[parity][s] == viewObject
-                    && writtenOwnerSampler[parity][s] == samplerObject)) {
-                continue;
-            }
-            writeSlot(parity, s, view, sampler);
-            if (key.useTextureSampler()) {
-                writtenOwnerView[parity][s] = viewObject;
-                writtenOwnerSampler[parity][s] = samplerObject;
-            }
+            var texture = textureManager.getTexture(key.texture());
+            writeSlot(i + BindlessSlots.FIRST_MATERIAL_SLOT, texture.getTextureView(), key.useTextureSampler()
+                    ? texture.getSampler() : MaterialSamplers.get(key.texture(), key.blur(), key.mipmap()));
         }
     }
 
@@ -90,7 +70,7 @@ public final class VkBindlessTable {
      * Point material slot {@code slot}'s companion map {@code channel} at {@code view} + {@code sampler}. MUST run
      * outside any render pass.
      */
-    public static void setCompanion(int slot, int channel, long view, long sampler) {
+    public static void setCompanion(int slot, int channel, GpuTextureView view, GpuSampler sampler) {
         ensureInit();
         parity = currentParity();
         int index = companionSlot(slot, channel);
@@ -98,21 +78,22 @@ public final class VkBindlessTable {
             throw new IllegalStateException(
                     "Bindless texture table exhausted (" + VkCaps.BINDLESS_TABLE_CAPACITY + " slots)");
         }
-        if (writtenView[parity][index] == view && writtenSampler[parity][index] == sampler) {
-            return;
-        }
-        writeSlot(parity, index, view, sampler);
+        writeSlot(index, view, sampler);
     }
 
     private static int currentParity() {
         return (int) (VkContext.encoder().currentSubmitIndex & 1L);
     }
 
-    private static void writeSlot(int parity, int slot, long view, long sampler) {
+    // Skips what the slot holds.
+    private static void writeSlot(int slot, GpuTextureView view, GpuSampler sampler) {
+        if (writtenView[parity][slot] == view && writtenSampler[parity][slot] == sampler) {
+            return;
+        }
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorImageInfo.Buffer info = VkDescriptorImageInfo.calloc(1, stack)
-                                                                     .imageView(view)
-                                                                     .sampler(sampler)
+                                                                     .imageView(VkContext.imageView(view))
+                                                                     .sampler(VkContext.sampler(sampler))
                                                                      .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
             VkWriteDescriptorSet.Buffer write = VkWriteDescriptorSet.calloc(1, stack)
                                                                     .sType$Default()
@@ -167,8 +148,6 @@ public final class VkBindlessTable {
         set[1] = 0L;
         writtenView = null;
         writtenSampler = null;
-        writtenOwnerView = null;
-        writtenOwnerSampler = null;
     }
 
     private static void ensureInit() {
@@ -176,17 +155,20 @@ public final class VkBindlessTable {
             return;
         }
         int capacity = VkCaps.BINDLESS_TABLE_CAPACITY;
-        writtenView = new long[2][capacity];
-        writtenSampler = new long[2][capacity];
+        int stages = VK10.VK_SHADER_STAGE_VERTEX_BIT | VK10.VK_SHADER_STAGE_FRAGMENT_BIT;
+        #if MC >= 26.3
+        // Iris shadow geometry can read the draw's texture while emitting a voxel primitive.
+        if (VkCaps.GEOMETRY_SHADER_NEGOTIATED) stages |= VK10.VK_SHADER_STAGE_GEOMETRY_BIT;
+        #endif
+        writtenView = new GpuTextureView[2][capacity];
+        writtenSampler = new GpuSampler[2][capacity];
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkDescriptorSetLayoutBinding.Buffer binding = VkDescriptorSetLayoutBinding.calloc(1, stack)
                                                                                       .binding(0)
                                                                                       .descriptorType(
                                                                                               VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                                                                                       .descriptorCount(capacity)
-                                                                                      .stageFlags(
-                                                                                              VK10.VK_SHADER_STAGE_VERTEX_BIT
-                                                                                                      | VK10.VK_SHADER_STAGE_FRAGMENT_BIT);
+                                                                                      .stageFlags(stages);
             VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlags = VkDescriptorSetLayoutBindingFlagsCreateInfo.calloc(
                                                                                                                           stack)
                                                                                                                   .sType$Default()

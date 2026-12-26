@@ -52,6 +52,9 @@ public record FarVisualState(List<Space> spaces) {
      * the visual. It must assign the desired state, rather than copy a live instance or perform visual lifecycle
      * operations. The renderer owns serialization and does not retain the initializer or its captured references.
      * Group and embedding transforms apply outside the instance's own shader animation.
+     *
+     * <p>A type with {@link InstanceType#structs()} is rejected: the memory its instances point at is deleted with the
+     * visual.
      */
     public record InstanceState<I extends Instance>(InstanceType<I> type, Model model, int bias,
                                                     Consumer<? super I> initializer) implements Node {

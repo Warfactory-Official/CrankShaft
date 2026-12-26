@@ -22,7 +22,7 @@ abstract class ShaderPackSourceNamesMixin {
             target = "Lcom/google/common/collect/ImmutableList$Builder;build()Lcom/google/common/collect/ImmutableList;"))
     private static void flywheel$addContractStarts(CallbackInfoReturnable<ImmutableList<String>> _,
                                                    @Local ImmutableList.Builder<String> potentialFileNames) {
-        for (ContractProgram program : ContractProgram.values()) {
+        for (ContractProgram program : ContractProgram.VALUES) {
             addStarts(potentialFileNames, program.sourceName);
         }
     }

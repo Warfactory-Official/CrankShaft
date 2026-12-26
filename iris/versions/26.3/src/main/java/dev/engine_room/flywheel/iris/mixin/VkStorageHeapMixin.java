@@ -24,7 +24,7 @@ import java.util.stream.Collectors;
  */
 @Mixin(VulkanShaderPatcher.class)
 abstract class VkStorageHeapMixin {
-    @WrapOperation(method = "lambda$lowerStorageBufferHeap$1", at = @At(value = "INVOKE",
+    @WrapOperation(method = "lowerStorageBufferHeap -> run()V", at = @At(value = "INVOKE",
             target = "Lnet/irisshaders/iris/pipeline/transform/Glsl;hasStorage(Lio/github/douira/glsl_transformer/ast/node/type/qualifier/TypeQualifier;Lio/github/douira/glsl_transformer/ast/node/type/qualifier/StorageQualifier$StorageType;)Z"))
     private static boolean flywheel$drawStorage(TypeQualifier qualifier, StorageQualifier.StorageType storage,
                                                 Operation<Boolean> original, @Local InterfaceBlockDeclaration block,

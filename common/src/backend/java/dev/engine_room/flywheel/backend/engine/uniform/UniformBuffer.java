@@ -28,6 +28,10 @@ public class UniformBuffer {
         return clientBuffer.ptr();
     }
 
+    public long size() {
+        return clientBuffer.size();
+    }
+
     public void markDirty() {
         needsUpload = true;
     }

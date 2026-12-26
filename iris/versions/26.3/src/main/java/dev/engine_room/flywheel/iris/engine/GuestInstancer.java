@@ -9,6 +9,7 @@ import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
 import dev.engine_room.flywheel.backend.engine.instancing.InstancedInstancer;
 
 import org.joml.Vector4fc;
+import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
@@ -18,18 +19,18 @@ import java.util.BitSet;
 /**
  * Shared slab/handle lifecycle with Iris-native uploads.
  */
-public final class GuestInstancer<I extends Instance> extends InstancedInstancer<I> {
+public class GuestInstancer<I extends Instance> extends InstancedInstancer<I> {
     final Vector4fc bounds;
     final int typeId;
     /**
      * Whether a draw blends in submission order: the cull then keeps visible instances in instance order.
      */
     boolean ordered;
-    private final InstanceArena arena;
+    final InstanceArena arena;
     private final ByteBuffer rangeData = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder());
     GpuBufferSlice range;
     private long allocatedBytes;
-    private long offset;
+    long offset;
     private boolean uploaded;
     private boolean motionHistoryReady;
     private long previousOffset;
@@ -89,6 +90,10 @@ public final class GuestInstancer<I extends Instance> extends InstancedInstancer
 
     @Override
     public void updateBuffer() {
+        updateBuffer(null);
+    }
+
+    void updateBuffer(@Nullable GuestInstanceUploads uploads) {
         if (prepareUpload() == null) return;
         long bytes = Math.multiplyExact(instanceCount(), instanceStride);
         if (bytes == 0) return;
@@ -97,6 +102,7 @@ public final class GuestInstancer<I extends Instance> extends InstancedInstancer
         boolean grew = allocatedBytes < bytes;
         // The gather copies from the old range: it stays allocated until the copies are recorded.
         boolean gather = keepHistory && motionHistoryReady;
+        boolean seed = keepHistory && !motionHistoryReady;
         if (grew) {
             if (oldBytes != 0 && !gather) arena.free(offset, oldBytes);
             allocatedBytes = Math.max(bytes, Math.max(256, allocatedBytes * 2));
@@ -106,26 +112,31 @@ public final class GuestInstancer<I extends Instance> extends InstancedInstancer
             gatherMovedHistory(instanceCount());
             if (grew && oldBytes != 0) arena.free(previousOffset, oldBytes);
         }
+        if (keepHistory) arena.markFresh(offset, instanceStride, seed ? 0 : keptInstances(instanceCount()), instanceCount());
         if (compactedFrom < instanceCount()) changed.set(compactedFrom, instanceCount());
         compactedFrom = Integer.MAX_VALUE;
         if (!uploaded || grew) {
+            // A fresh allocation can seed motion history immediately below.
             RenderSystem.getDevice().createCommandEncoder().writeToBuffer(arena.buffer().slice(offset, bytes),
                     MemoryUtil.memByteBuffer(slabBlocks[0], Math.toIntExact(bytes)));
             changed.clear();
             uploaded = true;
         } else if (!changed.isEmpty()) {
-            var encoder = RenderSystem.getDevice().createCommandEncoder();
             for (int start = changed.nextSetBit(0); start >= 0; ) {
                 int end = Math.min(instanceCount(), changed.nextClearBit(start));
                 long begin = start * instanceStride;
                 long size = (end - start) * instanceStride;
-                encoder.writeToBuffer(arena.buffer().slice(offset + begin, size),
-                        MemoryUtil.memByteBuffer(slabBlocks[0] + begin, Math.toIntExact(size)));
+                if (uploads != null && !seed) {
+                    uploads.add(arena.buffer(), offset + begin, slabBlocks[0] + begin, size);
+                } else {
+                    RenderSystem.getDevice().createCommandEncoder().writeToBuffer(arena.buffer().slice(offset + begin, size),
+                            MemoryUtil.memByteBuffer(slabBlocks[0] + begin, Math.toIntExact(size)));
+                }
                 start = changed.nextSetBit(end);
             }
             changed.clear();
         }
-        if (keepHistory && !motionHistoryReady) arena.seedHistory(offset, bytes);
+        if (seed) arena.seedHistory(offset, bytes);
         motionHistoryReady = keepHistory;
         finishInstanceUpload(instanceCount());
     }

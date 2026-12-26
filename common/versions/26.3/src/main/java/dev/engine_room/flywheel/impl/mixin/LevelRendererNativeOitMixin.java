@@ -22,7 +22,7 @@ import dev.engine_room.flywheel.backend.engine.indirect.VkFoldedOitReplay;
 import dev.engine_room.flywheel.backend.engine.indirect.VkMlabBuffers;
 import dev.engine_room.flywheel.backend.engine.indirect.VkNativeOitPass;
 import dev.engine_room.flywheel.backend.vk.VkContext;
-import dev.engine_room.flywheel.impl.FlwImplXplat;
+import dev.engine_room.flywheel.compat.main.LoaderLevelEffects;
 import dev.engine_room.flywheel.impl.compat.LodCompat;
 import dev.engine_room.flywheel.impl.event.NativeOitLevelFrame;
 import dev.engine_room.flywheel.impl.visualization.VisualizationManagerImpl;
@@ -55,6 +55,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -81,9 +82,9 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
     protected abstract void executeDepthBoundsCull();
 
     @Unique private @Nullable NativeOitLevelFrame flywheel$level;
+    @Unique private GpuTextureView[] flywheel$transmittanceTargets;
     @Unique private Runnable flywheel$drawStage;
     @Unique private Runnable flywheel$drawVulkanCategory;
-    @Unique private VkNativeOitPass.BackendFactory flywheel$vulkanBackendFactory;
 
     @ModifyExpressionValue(method = "render", at = @At(value = "FIELD", opcode = Opcodes.GETSTATIC,
             target = "Lcom/mojang/renderpearl/api/GpuFormat;RGBA32_FLOAT:Lcom/mojang/renderpearl/api/GpuFormat;"),
@@ -95,9 +96,9 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
     @Inject(method = "<init>", at = @At("RETURN"))
     private void flywheel$initializeNativeOitCallbacks(CallbackInfo _) {
         // Mixin infers field initializer ranges from line numbers; cache callbacks explicitly after construction.
+        flywheel$transmittanceTargets = new GpuTextureView[LevelRenderer.OIT_TRANSMITTANCE_TARGET_COUNT];
         flywheel$drawStage = this::flywheel$replayScopedStage;
         flywheel$drawVulkanCategory = this::flywheel$replayVulkanCategory;
-        flywheel$vulkanBackendFactory = FlwImplXplat.INSTANCE::createNativeOitVulkanPass;
     }
 
     // Preserve entry callbacks before taking ownership, while still preceding all native OIT work.
@@ -122,10 +123,11 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
             }
             LodCompat.captureTerrainDepth(2);
         } finally {
+            Arrays.fill(flywheel$transmittanceTargets, null);
             flywheel$level = null;
         }
         // Compat with Fabric rendering: cancelling executeOit skips its original RETURN callback.
-        FlwImplXplat.INSTANCE.dispatchNativeOitComplete((LevelRenderer) (Object) this);
+        LoaderLevelEffects.dispatchNativeOitComplete((LevelRenderer) (Object) this);
         ci.cancel();
     }
 
@@ -182,7 +184,8 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
         }
         GpuTextureView bounds = targets.depthBounds.get().getColorTextureView();
         GpuTextureView accumulate = targets.accumulate.get().getColorTextureView();
-        GpuTextureView[] coefficients = new GpuTextureView[targets.transmittance.size()];
+        // The main, terrain and cloud parameters borrow this renderer's slots until executeOit returns.
+        GpuTextureView[] coefficients = flywheel$transmittanceTargets;
         for (int i = 0; i < coefficients.length; i++) {
             coefficients[i] = targets.transmittance.get(i).get().getColorTextureView();
         }
@@ -223,20 +226,13 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
     @Override
     public VkNativeOitPass.Targets vulkanTargets(OitFramebuffer framebuffer, boolean insert) {
         var parameters = flywheel$level().parameters();
-        GpuTextureView[] coefficients = new GpuTextureView[insert ? 0 : 4];
-        for (int i = 0; i < coefficients.length; i++) coefficients[i] = framebuffer.coefficientsView(i);
         return new VkNativeOitPass.Targets(insert ? targets.depthBounds.get().getColorTextureView()
                 : framebuffer.depthBoundsView(),
-                targets.depthBoundsCulled.get().getColorTextureView(), coefficients,
+                targets.depthBoundsCulled.get().getColorTextureView(), framebuffer.coefficientViews(),
                 insert ? null : framebuffer.accumulateView(), parameters.mainDepth(),
                 parameters.waterMask() ? targets.oitTerrainWithWaterPatchDepth.get().getDepthTextureView() : null,
                 parameters.renderClouds() ? targets.oitCloudDepth.get().getDepthTextureView() : null,
-                parameters.renderClouds() && !FlwImplXplat.INSTANCE.vanillaOwnsClouds(), framebuffer.emissionView());
-    }
-
-    @Override
-    public VkNativeOitPass.BackendFactory vulkanBackendFactory() {
-        return flywheel$vulkanBackendFactory;
+                parameters.renderClouds() && !LoaderLevelEffects.vanillaOwnsClouds(), framebuffer.emissionView());
     }
 
     @Override
@@ -273,7 +269,7 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
                 case DEPTH_MAIN, COEFFICIENT_MAIN, EVALUATE_MAIN, INSERT_MAIN, EMISSION_MAIN -> {
                     flywheel$replayMainFeatures(stage, pass);
                     if (parameters.renderClouds() && stage != OitStage.DEPTH_BOUNDS) {
-                        level.customCloudHandled = FlwImplXplat.INSTANCE.renderCustomCloudsOit(levelRenderState,
+                        level.customCloudHandled = LoaderLevelEffects.renderCustomCloudsOit(levelRenderState,
                                 optionsRenderState.cloudStatus, stage, parameters.mainDepth(), parameters.main());
                     }
                 }
@@ -293,7 +289,7 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
                     level.customCloudHandled = false;
                 }
                 case DEPTH_CUSTOM_CLOUD -> level.customCloudHandled =
-                        FlwImplXplat.INSTANCE.renderCustomCloudsOit(levelRenderState, optionsRenderState.cloudStatus,
+                        LoaderLevelEffects.renderCustomCloudsOit(levelRenderState, optionsRenderState.cloudStatus,
                                 stage, parameters.mainDepth(), parameters.main());
                 case DEPTH_CLOUD, COEFFICIENT_CLOUD, EVALUATE_CLOUD, INSERT_CLOUD -> {
                     if (!level.customCloudHandled) cloudRenderer.renderOit(optionsRenderState.cloudStatus,
@@ -316,10 +312,10 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
         flywheel$level().prepared.executeOit(stage, pass);
         worldBorderRenderer.renderOit(levelRenderState.worldBorderRenderState, levelRenderState.cameraRenderState.pos,
                 optionsRenderState.renderDistance * 16, stage, pass);
-        if (!FlwImplXplat.INSTANCE.renderCustomWeatherOit(levelRenderState, stage, pass)) {
+        if (!LoaderLevelEffects.renderCustomWeatherOit(levelRenderState, stage, pass)) {
             weatherEffectRenderer.renderOit(stage, levelRenderState.weatherRenderState, pass);
         }
-        FlwImplXplat.INSTANCE.dispatchNativeOitStage((LevelRenderer) (Object) this, levelRenderState,
+        LoaderLevelEffects.dispatchNativeOitStage((LevelRenderer) (Object) this, levelRenderState,
                 visibleSections, stage, pass);
     }
 
@@ -370,7 +366,7 @@ abstract class LevelRendererNativeOitMixin implements NativeOitReplay {
             parameters.main().setDepthBoundsTargetView(culled);
             parameters.terrain().setDepthBoundsTargetView(culled);
         }
-        if (parameters.renderClouds() && !FlwImplXplat.INSTANCE.renderCustomCloudsOit(levelRenderState,
+        if (parameters.renderClouds() && !LoaderLevelEffects.renderCustomCloudsOit(levelRenderState,
                 optionsRenderState.cloudStatus, stage, parameters.mainDepth(), parameters.main())
                 && !replay.emission()) {
             cloudRenderer.renderOit(optionsRenderState.cloudStatus, stage, parameters.mainDepth(), parameters.cloud());

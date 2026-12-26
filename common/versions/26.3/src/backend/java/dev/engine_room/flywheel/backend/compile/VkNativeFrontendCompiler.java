@@ -1,12 +1,12 @@
 package dev.engine_room.flywheel.backend.compile;
 
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
+#if NEOFORGE
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
+#endif
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.ShaderSource;
 import com.mojang.renderpearl.backend.vulkan.VulkanConst;
-import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanRenderPipeline;
 import com.mojang.renderpearl.frontend.FrontendRenderPipeline;
 import dev.engine_room.flywheel.backend.vk.VkCaps;
@@ -16,7 +16,6 @@ import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout;
 import dev.engine_room.flywheel.backend.vk.shader.VkGraphicsPipeline;
 import dev.engine_room.flywheel.backend.vk.shader.VkShaderCompiler;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
-import it.unimi.dsi.fastutil.longs.LongList;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
@@ -33,22 +32,7 @@ import java.util.Map;
  * CPU compilation state. Owners close pipelines and join compilation jobs before closing the compiler.
  */
 public final class VkNativeFrontendCompiler implements AutoCloseable {
-    private static BackendFactory backendFactory;
     private final VkNativePipelineCompiler stages = new VkNativePipelineCompiler();
-
-    /** Loader initialization, before any loading/configuration pipeline compilation begins. */
-    public static void registerBackendFactory(BackendFactory factory) {
-        backendFactory = factory;
-    }
-
-    /** Loader-specific ABI and stencil state; invoked only while compiling a new GPU pipeline. */
-    public interface BackendFactory {
-        VulkanRenderPipeline create(VulkanDevice device, long withDepthStencil, long withDepth, long withoutDepth,
-                                    long layout, long descriptorSetLayout, LongList modules,
-                                    List<BindGroupLayout.UniformDescription> uniforms);
-
-        void configureStencil(DepthStencilState nativeState, VkPipelineDepthStencilStateCreateInfo target);
-    }
 
     public CompiledPipeline compile(RenderPipeline base, ShaderSource source,
                                     Map<String, VkNativePipelineCompiler.EngineBinding> engineBindings,
@@ -123,7 +107,9 @@ public final class VkNativeFrontendCompiler implements AutoCloseable {
                         .depthBiasSlopeFactor(nativeDepth.depthBiasScaleFactor());
                 depth.depthTestEnable(true).depthWriteEnable(nativeDepth.writeDepth())
                         .depthCompareOp(VulkanConst.toVk(nativeDepth.depthTest()));
-                backendFactory.configureStencil(nativeDepth, depth);
+                #if NEOFORGE
+                configureStencil(nativeDepth, depth);
+                #endif
             }
             List<ColorTargetState> colors = compatibility.colorTargets();
             int[] formats = new int[colors.size()];
@@ -154,10 +140,12 @@ public final class VkNativeFrontendCompiler implements AutoCloseable {
             pipeline = pointer.get(0);
             VkCaps.checkPipelineResult(result, "native Vulkan producer pipeline " + base.getLocation());
             VkShaderCompiler.namePipeline(pipeline, base.getLocation().toString());
-            long stencilPipeline = VkContext.stencilFormat(compatibility.depthFormat()) == 0 ? 0 : pipeline;
+            #if NEOFORGE
             // One exact-depth handle also serves the native stencil selector. The native destructor frees
             // withDepthPipeline, so this alias avoids a second format variant and its separate ownership.
-            var backend = backendFactory.create(VkContext.device(), stencilPipeline,
+            long stencilPipeline = VkContext.stencilFormat(compatibility.depthFormat()) == 0 ? 0 : pipeline;
+            #endif
+            var backend = new VulkanRenderPipeline(VkContext.device(), #if NEOFORGE 0L, stencilPipeline, #endif
                     depthless ? 0 : pipeline, depthless ? pipeline : 0, layout.pipelineLayout(), layout.setLayout(),
                     modules, compiled.nativeUniforms());
             var frontend = new FrontendRenderPipeline(base.getLocation().toString(), backend,
@@ -173,6 +161,26 @@ public final class VkNativeFrontendCompiler implements AutoCloseable {
             throw failure;
         }
     }
+
+    #if NEOFORGE
+    private static void configureStencil(DepthStencilState nativeState, VkPipelineDepthStencilStateCreateInfo target) {
+        var stencil = nativeState.stencilTest();
+        if (stencil == null) return;
+        target.stencilTestEnable(true);
+        target.front().failOp(VulkanConst.toVk(stencil.front().fail()))
+              .passOp(VulkanConst.toVk(stencil.front().pass()))
+              .depthFailOp(VulkanConst.toVk(stencil.front().depthFail()))
+              .compareOp(VulkanConst.toVk(stencil.front().compare()))
+              .compareMask(stencil.readMask()).writeMask(stencil.writeMask())
+              .reference(stencil.referenceValue());
+        target.back().failOp(VulkanConst.toVk(stencil.back().fail()))
+              .passOp(VulkanConst.toVk(stencil.back().pass()))
+              .depthFailOp(VulkanConst.toVk(stencil.back().depthFail()))
+              .compareOp(VulkanConst.toVk(stencil.back().compare()))
+              .compareMask(stencil.readMask()).writeMask(stencil.writeMask())
+              .reference(stencil.referenceValue());
+    }
+    #endif
 
     private static VkGraphicsPipeline.Blend blend(@Nullable ColorTargetState color) {
         if (color == null) return VkGraphicsPipeline.noColorWrite();

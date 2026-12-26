@@ -23,25 +23,20 @@ public final class MeshFeatureConfig {
     }
 
     public static int currentKey() {
-        int key = 0;
-        if (TerrainAtlasFilter.linear()) {
-            key |= BIT_LINEAR;
-        } else if (Minecraft.getInstance().options.textureFiltering().get() == TextureFilteringMethod.RGSS) {
-            key |= BIT_RGSS;
-        }
-        if (barycentricEnabled) {
-            key |= BIT_BARYCENTRIC;
-        }
+        int key = baseKey();
+        if ((key & BIT_LINEAR) != 0) return key;
+        if (Minecraft.getInstance().options.textureFiltering().get() == TextureFilteringMethod.RGSS) return key | BIT_RGSS;
         return key;
     }
 
-    /**
-     * Every key a draw can select until the next configuration warm-up: vanilla's texture filtering changes without
-     * one.
-     */
-    public static int[] warmKeys() {
-        int key = currentKey();
-        return (key & BIT_LINEAR) != 0 ? new int[]{key} : new int[]{key & ~BIT_RGSS, key | BIT_RGSS};
+    static int baseKey() {
+        int key = TerrainAtlasFilter.linear() ? BIT_LINEAR : 0;
+        if (barycentricEnabled) key |= BIT_BARYCENTRIC;
+        return key;
+    }
+
+    static int rgssKey(int base) {
+        return (base & BIT_LINEAR) != 0 ? base : base | BIT_RGSS;
     }
 
     public static void applyFeatureDefines(Compilation ctx, int key) {

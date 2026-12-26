@@ -1,5 +1,5 @@
 // gl_mesh_shader task-cull helpers. Included ONLY by the task stage (visual_task.task).
-#include "flywheel:meshvisual/cull_uniforms.glsl"
+#include "flywheel:internal/uniforms/frame.glsl"
 #include "flywheel:internal/indirect/scene_occlusion.glsl"
 
 layout(std430, binding = 16) restrict readonly buffer _FlwMeshletBoundsBuffer {

@@ -15,7 +15,6 @@ import dev.engine_room.flywheel.lib.model.part.InstanceTree;
 import dev.engine_room.flywheel.lib.model.part.ModelTree;
 import dev.engine_room.flywheel.lib.model.part.ModelTrees;
 import dev.engine_room.flywheel.lib.util.RendererReloadCache;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import dev.engine_room.flywheel.lib.visual.component.ShadowComponent;
 import net.minecraft.client.Minecraft;
@@ -53,7 +52,7 @@ import java.util.function.Function;
  * frame later.
  */
 public abstract class EntityModelVisual<T extends Entity, S extends EntityRenderState>
-        extends AbstractEntityVisual<T> implements SimpleDynamicVisual {
+        extends VanillinEntityVisual<T> implements SimpleDynamicVisual {
     // Layer bakes follow resource reloads: each map rides one RendererReloadCache entry.
     private static final RendererReloadCache<Boolean, Map<ModelLayerLocation, EntityModel<?>>> SHARED_MODELS =
             new RendererReloadCache<>(_ -> new ConcurrentHashMap<>());
@@ -70,6 +69,7 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
     private final Rigs[] rigs;
     private final boolean concurrentCapture;
     private final PoseStack capturePose = new PoseStack();
+    private final Matrix4f rootPose = new Matrix4f();
     private final ModelPart[][] partsByVariant;
     private final String[][] namesByVariant;
     private final int[][] parentIndexByVariant;
@@ -93,6 +93,9 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
     private int currentFoilVariant = -1;
     private boolean hiddenFoil;
     private volatile @Nullable Snapshot published;
+    // Only capture touches this slot. In-frame capture reuses one pose. Deferred capture alternates
+    // two poses, publishing only after all writes and leaving the current reader's pose alone.
+    private @Nullable Snapshot reusable;
     private volatile boolean deleted;
     private boolean hiddenBody;
 
@@ -328,6 +331,10 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
         return null;
     }
 
+    final @Nullable Object reusableExtra() {
+        return reusable == null ? null : reusable.extra;
+    }
+
     protected void applyExtra(@Nullable Object _, int _, float[] _, boolean[] _,
                               Matrix4f _, int _, int _) {
     }
@@ -389,7 +396,11 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
         if (concurrentCapture || Minecraft.getInstance().isSameThread()) {
             capture(partialTick);
         } else if (capturePending.compareAndSet(false, true)) {
-            Minecraft.getInstance().execute(() -> capture(partialTick));
+            // A second publication during apply could recycle the pose the worker is still reading.
+            Minecraft.getInstance().execute(() -> {
+                capture(partialTick);
+                capturePending.set(false);
+            });
         }
 
         Snapshot snapshot = published;
@@ -399,22 +410,25 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
     }
 
     private void capture(float partialTick) {
-        capturePending.set(false);
         if (deleted) {
             return;
         }
 
         renderer.extractRenderState(entity, state, partialTick);
-        if (isHidden(state)) {
-            published = Snapshot.HIDDEN;
-            return;
-        }
+        Snapshot next = reusable;
+        if (next == null) next = new Snapshot();
+        next.hidden = isHidden(state);
+        if (!next.hidden) captureVisible(next);
 
+        reusable = concurrentCapture ? next : published;
+        published = next;
+    }
+
+    private void captureVisible(Snapshot next) {
         Vec3 offset = renderer.getRenderOffset(state);
-        PoseStack pose = capturePose;
-        pose.setIdentity();
-        setupRootPose(pose, state);
-        Matrix4f local = new Matrix4f(pose.last().pose());
+        capturePose.setIdentity();
+        setupRootPose(capturePose, state);
+        next.local.set(capturePose.last().pose());
 
         int variant = Math.clamp(modelVariant(state), 0, models.length - 1);
         Rig rig = rigs[variant].get();
@@ -424,48 +438,60 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
         int[] parentIndex = parentIndexByVariant[variant];
         model.setupAnim(state);
         int n = partsInOrder.length;
-        float[] transforms = new float[n * 9];
-        boolean[] draw = new boolean[n];
-        boolean[] effVisible = new boolean[n];
+        if (next.variant != variant) {
+            next.transforms = new float[n * 9];
+            next.draw = new boolean[n];
+            next.variant = variant;
+        }
+        float[] transforms = next.transforms;
+        boolean[] draw = next.draw;
+        boolean[] effVisible = rig.visible();
         for (int i = 0; i < n; i++) {
             ModelPart p = partsInOrder[i];
-            int b = i * 9;
-            transforms[b] = p.x;
-            transforms[b + 1] = p.y;
-            transforms[b + 2] = p.z;
-            transforms[b + 3] = p.xRot;
-            transforms[b + 4] = p.yRot;
-            transforms[b + 5] = p.zRot;
-            transforms[b + 6] = p.xScale;
-            transforms[b + 7] = p.yScale;
-            transforms[b + 8] = p.zScale;
+            writePose(transforms, i * 9, p);
             // Vanilla ModelPart.render: an invisible part hides its whole subtree, skipDraw hides only its own cubes.
             boolean vis = p.visible && (parentIndex[i] < 0 || effVisible[parentIndex[i]]);
             effVisible[i] = vis;
             draw[i] = vis && !p.skipDraw;
         }
 
-        Object extra = captureExtra(state, model, local);
-        Identifier texture = texture(state);
-        EntityFeatureCompat.observeTexture(entity.getType(), texture);
-        published = new Snapshot(local, state.x + offset.x, state.y + offset.y, state.z + offset.z,
-                transforms, draw, state.lightCoords, overlay(state), texture, variant, bodyColor(state),
-                foilMaterial(state), extra);
+        next.extra = captureExtra(state, model, next.local);
+        next.texture = texture(state);
+        EntityFeatureCompat.observeTexture(entity.getType(), next.texture);
+        next.x = state.x + offset.x;
+        next.y = state.y + offset.y;
+        next.z = state.z + offset.z;
+        next.light = state.lightCoords;
+        next.overlay = overlay(state);
+        next.bodyColor = bodyColor(state);
+        next.foil = foilMaterial(state);
+    }
+
+    static void writePose(float[] out, int offset, ModelPart part) {
+        out[offset] = part.x;
+        out[offset + 1] = part.y;
+        out[offset + 2] = part.z;
+        out[offset + 3] = part.xRot;
+        out[offset + 4] = part.yRot;
+        out[offset + 5] = part.zRot;
+        out[offset + 6] = part.xScale;
+        out[offset + 7] = part.yScale;
+        out[offset + 8] = part.zScale;
     }
 
     private void apply(Snapshot snapshot) {
-        if (!snapshot.visible()) {
+        if (snapshot.hidden) {
             hideBody();
             return;
         }
-        ensureBody(snapshot.variant(), snapshot.texture());
+        ensureBody(snapshot.variant, snapshot.texture);
         if (hiddenBody) {
             instances.visible(true);
             hiddenBody = false;
         }
 
-        float[] t = snapshot.transforms();
-        boolean[] draw = snapshot.draw();
+        float[] t = snapshot.transforms;
+        boolean[] draw = snapshot.draw;
         for (int i = 0; i < nodesInOrder.length; i++) {
             InstanceTree node = nodesInOrder[i];
             if (node == null) {
@@ -479,24 +505,13 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
         }
 
         Vec3i origin = renderOrigin();
-        Matrix4f root = new Matrix4f()
-                .translate((float) (snapshot.x() - origin.getX()), (float) (snapshot.y() - origin.getY()),
-                        (float) (snapshot.z() - origin.getZ()))
-                .mul(snapshot.local());
-        instances.updateInstances(root);
+        rootPose.translation((float) (snapshot.x - origin.getX()), (float) (snapshot.y - origin.getY()),
+                        (float) (snapshot.z - origin.getZ()))
+                .mul(snapshot.local);
+        instances.updateInstances(rootPose, snapshot.light, snapshot.overlay, snapshot.bodyColor);
 
-        int light = snapshot.light();
-        int overlay = snapshot.overlay();
-        int bodyColor = snapshot.bodyColor();
-        instances.traverse(instance -> {
-            instance.light(light);
-            instance.overlay(overlay);
-            instance.colorArgb(bodyColor);
-            instance.setChanged();
-        });
-
-        applyFoil(snapshot.foil(), snapshot.variant(), t, draw, root, light, overlay);
-        applyExtra(snapshot.extra(), snapshot.variant(), t, draw, root, light, overlay);
+        applyFoil(snapshot.foil, snapshot.variant, t, draw, rootPose, snapshot.light, snapshot.overlay);
+        applyExtra(snapshot.extra, snapshot.variant, t, draw, rootPose, snapshot.light, snapshot.overlay);
     }
 
     private void applyFoil(@Nullable Material material, int variant, float[] t, boolean[] draw, Matrix4f root,
@@ -537,12 +552,7 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
             node.scale(t[b + 6], t[b + 7], t[b + 8]);
             node.skipDraw(!draw[i]);
         }
-        foilInstances.updateInstances(root);
-        foilInstances.traverse(instance -> {
-            instance.light(light);
-            instance.overlay(overlay);
-            instance.setChanged();
-        });
+        foilInstances.updateInstances(root, light, overlay, -1);
     }
 
     private void hideFoil() {
@@ -623,7 +633,7 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
                 copyVisibility(visibility, model.root());
                 List<ModelPart> parts = new ArrayList<>();
                 flattenModel(model.root(), "", -1, parts, new ArrayList<>(), new ArrayList<>());
-                return new Rig(model, parts.toArray(new ModelPart[0]));
+                return new Rig(model, parts.toArray(new ModelPart[0]), new boolean[parts.size()]);
             });
         }
 
@@ -649,17 +659,23 @@ public abstract class EntityModelVisual<T extends Entity, S extends EntityRender
         }
     }
 
-    record Rig(EntityModel<?> model, ModelPart[] parts) {
+    record Rig(EntityModel<?> model, ModelPart[] parts, boolean[] visible) {
     }
 
-    private record Snapshot(@Nullable Matrix4f local, double x, double y, double z,
-                            float @Nullable [] transforms, boolean @Nullable [] draw, int light, int overlay,
-                            @Nullable Identifier texture, int variant, int bodyColor,
-                            @Nullable Material foil, @Nullable Object extra) {
-        static final Snapshot HIDDEN = new Snapshot(null, 0, 0, 0, null, null, 0, 0, null, 0, -1, null, null);
-
-        boolean visible() {
-            return local != null;
-        }
+    private static final class Snapshot {
+        final Matrix4f local = new Matrix4f();
+        double x;
+        double y;
+        double z;
+        int variant = -1;
+        float[] transforms;
+        boolean[] draw;
+        boolean hidden;
+        int light;
+        int overlay;
+        int bodyColor;
+        Identifier texture;
+        @Nullable Material foil;
+        @Nullable Object extra;
     }
 }

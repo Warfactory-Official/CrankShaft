@@ -62,6 +62,27 @@ public final class ContractProperties {
     }
 
     /**
+     * Compat with Photon 1.4: the pack supplies its own Colorwheel wrapper around the certified water shader.
+     * Both producers emit premultiplied light. Use the water pass's accumulation rules for the shared resolve
+     * while keeping the pack's vertex and material hooks.
+     */
+    public @Nullable ContractProperties wrappedWaterOit(ProgramSource water, ProgramSource wrapper) {
+        int[] buffers = water.getDirectives().getDrawBuffers();
+        if (!Arrays.equals(buffers, wrapper.getDirectives().getDrawBuffers())) return null;
+        var nativeOit = nativeForwardOit(water, true, gbuffersOit);
+        if (nativeOit == null || !Arrays.equals(gbuffersOit.ranks(), nativeOit.gbuffersOit.ranks())) return null;
+        for (var override : bufferBlend(ContractProgram.GBUFFERS_TRANSLUCENT)) {
+            var signal = nativeOit.gbuffersOit.accumulate(override.index());
+            var blend = override.blendMode();
+            if (signal.premultiplied() && blend != null && blend.srcRgb() == GL11C.GL_ONE
+                    && blend.dstRgb() == GL11C.GL_ONE_MINUS_SRC_ALPHA && sourceOverAlpha(blend)) {
+                return nativeOit;
+            }
+        }
+        return null;
+    }
+
+    /**
      * {@code authored}: an adapter's declared targets, {@code frontmost} ones taken whatever their blend or format;
      * needs {@code certifiedAlpha}. Undeclared, every target must be a source-over signal.
      */

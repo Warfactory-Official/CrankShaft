@@ -25,9 +25,6 @@ import java.util.Objects;
  * Exact native water stages, asynchronously specialized for the selected OIT graph and owned with the host program.
  */
 public final class NativeWaterShaders implements AutoCloseable {
-    private static final OitMode[] WAVELET = {
-            OitMode.DEPTH_RANGE, OitMode.GENERATE_COEFFICIENTS, OitMode.EVALUATE
-    };
     private final String label;
     private final int nativeProgram;
     private final String vertex;
@@ -57,7 +54,7 @@ public final class NativeWaterShaders implements AutoCloseable {
         OitInsertMode selected = OitConfig.resolveInsertMode();
         if (selected != null) return insert.computeIfAbsent(selected, mode -> build(null, mode)).get() != null;
         boolean ready = true;
-        for (OitMode mode : WAVELET) {
+        for (OitMode mode : OitMode.PRODUCERS) {
             ready &= wavelet.computeIfAbsent(mode, stage -> build(stage, null)).get() != null;
         }
         return ready;

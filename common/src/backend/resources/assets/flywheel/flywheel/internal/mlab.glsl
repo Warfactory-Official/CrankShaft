@@ -3,6 +3,8 @@ layout(std140, binding = 26) uniform _FlwMlabUniforms {
     uint _flw_mlabMaxNodes;
     uint _flw_mlabK;
     uint _flw_mlabLayerMask;
+    // Whether _FLW_MLAB_FRONTS holds a block's.
+    uint _flw_mlabFront;
 };
 
 uint _flw_mlabPixelIndex() {
@@ -222,14 +224,26 @@ void _flw_mlabInsertPrepared(uint p, uvec2 cur) {
 
 #define _FLW_ABUF_NULL 0xFFFFFFFFu
 
+// 12 bytes in std430.
+struct _FlwAbufNode {
+    uint depth;
+    uint color;
+    uint next;
+};
+
 #ifdef _FLW_MLAB_PRODUCER
 layout(std430, binding = 24) restrict buffer _FlwAbufHead { uint _flw_abufHead[]; };
-layout(std430, binding = 25) restrict buffer _FlwAbufNodes { uvec4 _flw_abufNodes[]; };
+layout(std430, binding = 25) restrict buffer _FlwAbufNodes { _FlwAbufNode _flw_abufNodes[]; };
 layout(std430, binding = 27) coherent restrict buffer _FlwAbufCounter { uint _flw_abufCounter; };
 #else
 layout(std430, binding = 24) readonly restrict buffer _FlwAbufHead { uint _flw_abufHead[]; };
-layout(std430, binding = 25) readonly restrict buffer _FlwAbufNodes { uvec4 _flw_abufNodes[]; };
+layout(std430, binding = 25) readonly restrict buffer _FlwAbufNodes { _FlwAbufNode _flw_abufNodes[]; };
 layout(std430, binding = 27) readonly restrict buffer _FlwAbufCounter { uint _flw_abufCounter; };
+
+// Helper pixels past an odd edge of the view have no list: what lies there names nodes that may link to themselves.
+uint _flw_abufFirst(uint p) {
+    return any(greaterThanEqual(uvec2(gl_FragCoord.xy), _flw_mlabSize)) ? _FLW_ABUF_NULL : _flw_abufHead[p];
+}
 #endif
 
 #ifdef _FLW_MLAB_PRODUCER
@@ -248,7 +262,7 @@ void _flw_mlabInsertPremul(vec3 rgb, float a, float deviceZ) {
     }
     uint p = _flw_mlabPixelIndex();
     uint prevHead = atomicExchange(_flw_abufHead[p], node);
-    _flw_abufNodes[node] = uvec4(floatBitsToUint(deviceZ), encoded, prevHead, 0u);
+    _flw_abufNodes[node] = _FlwAbufNode(floatBitsToUint(deviceZ), encoded, prevHead);
 }
 void _flw_mlabInsert(vec4 color, float deviceZ) { _flw_mlabInsertPremul(color.rgb * color.a, color.a, deviceZ); }
 #endif
@@ -276,10 +290,26 @@ float _flw_mlabLayerTransmittance(sampler2D color, sampler2D depth, ivec2 px, fl
 }
 #endif
 
+// Past the counts or list heads: per pixel the nearest depth and the transmittance of a block blended by sorted.glsl,
+// which emission without _FLW_SORTED_EMISSION takes for one layer.
+#ifdef _FLW_OIT_ABUFFER
+#define _FLW_MLAB_FRONTS _flw_abufHead
+#else
+#define _FLW_MLAB_FRONTS _flw_mlabCount
+#endif
+
 // Transmittance of the finished samples (and layers) in front of deviceZ; 0 behind MLAB's opaque sample.
 float _flw_mlabFrontTransmittance(float deviceZ) {
     uint p = _flw_mlabPixelIndex();
     float t = 1.0;
+    #ifndef _FLW_SORTED_EMISSION
+    if (_flw_mlabFront != 0u) {
+        uint front = _flw_mlabPixelCount() + 2u * p;
+        if (uintBitsToFloat(_FLW_MLAB_FRONTS[front]) > deviceZ) {
+            t = uintBitsToFloat(_FLW_MLAB_FRONTS[front + 1u]);
+        }
+    }
+    #endif
     #ifdef _FLW_OIT_KBUFFER
     uint count = min(_flw_mlabCount[p], _flw_mlabK);
     for (uint i = 0u; i < count; ++i) {
@@ -304,12 +334,12 @@ float _flw_mlabFrontTransmittance(float deviceZ) {
     }
     #else
     // Every pool node in front, including any beyond the resolve's nearest-K cap.
-    for (uint node = _flw_abufHead[p]; node != _FLW_ABUF_NULL;) {
-        uvec4 rec = _flw_abufNodes[node];
-        if (uintBitsToFloat(rec.x) > deviceZ) {
-            t *= 1.0 - unpackUnorm4x8(rec.y).a;
+    for (uint node = _flw_abufFirst(p); node != _FLW_ABUF_NULL;) {
+        _FlwAbufNode rec = _flw_abufNodes[node];
+        if (uintBitsToFloat(rec.depth) > deviceZ) {
+            t *= 1.0 - unpackUnorm4x8(rec.color).a;
         }
-        node = rec.z;
+        node = rec.next;
     }
     #endif
     #ifdef _FLW_MLAB_LAYERS

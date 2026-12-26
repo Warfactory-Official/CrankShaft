@@ -203,5 +203,9 @@ public class GuestEngine extends EngineImpl {
     public void delete() {
         FarStaticShadows.releaseSource();
         super.delete();
+        // Closing tasks may upload, which binds engine buffers deleted right after.
+        if (Iris.getPipelineManager().getPipelineNullable() instanceof IrisRenderingPipeline pipeline) {
+            GuestSsbos.restore(pipeline);
+        }
     }
 }

@@ -109,11 +109,12 @@ public class GlStateTracker {
     }
 
     public static void bindBuffer(GlBufferType type, int buffer) {
-        // ELEMENT_ARRAY_BUFFER is VAO state and DRAW_INDIRECT_BUFFER is raw-bound by the mesh tier --
-        // both change behind the cache.
+        // ELEMENT_ARRAY_BUFFER is VAO state; the mesh tier binds DRAW_INDIRECT_BUFFER raw, other mods and the far
+        // engine DISPATCH_INDIRECT_BUFFER: all change behind the cache.
         if (!TRACKED || BUFFERS[type.ordinal()] != buffer
                 || type == GlBufferType.ELEMENT_ARRAY_BUFFER
-                || type == GlBufferType.DRAW_INDIRECT_BUFFER) {
+                || type == GlBufferType.DRAW_INDIRECT_BUFFER
+                || type == GlBufferType.DISPATCH_INDIRECT_BUFFER) {
             GL15.glBindBuffer(type.glEnum, buffer);
             BUFFERS[type.ordinal()] = buffer;
         }

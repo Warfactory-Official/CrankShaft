@@ -27,8 +27,7 @@ import org.joml.Matrix4f;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.vulkan.VK10;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.EnumMap;
 
 /**
  * Native shading of each retained hit on Vulkan, inside a chain's borrowed {@link VkRawOitPass} window: near-tier
@@ -39,6 +38,11 @@ public final class VkFarLayerProducers {
     private static final int DRAW_BYTES = 48;
     private static final int DRAW_ARRAYS_BYTES = 16;
     private static final int SAMPLER_OPAQUE = 16 + VkShaderTransform.FAR_SAMPLER_BASE;
+    private static final EnumMap<OitInsertMode, Window[]> INSERT_WINDOWS = new EnumMap<>(OitInsertMode.class);
+    private static final Window[] FOLDED_WINDOWS = windows(null, true);
+    #if MC < 26.4
+    private static final Window[] SEPARATE_WINDOWS = windows(null, false);
+    #endif
     private final VkDescriptorWriter writer = new VkDescriptorWriter();
     private final VkUniformRing uniforms = new VkUniformRing();
     private final VkGraphicsPipeline.MaterialState materialState = new VkGraphicsPipeline.MaterialState();
@@ -53,49 +57,57 @@ public final class VkFarLayerProducers {
         var pipelines = VkPrograms.get().farPipelines();
         int depthFormat = VkContext.colorFormat(Minecraft.getInstance().gameRenderer.mainRenderTarget()
                                                          .getDepthTextureView());
-        boolean[] ready = {true};
-        var windows = windows(mode, store.hasEmissiveLayers());
-        for (var window : windows) {
-            ready[0] &= pipelines.boxProducers(window.output(), window.route(), depthFormat) != null;
+        boolean ready = true;
+        var windows = windows(mode);
+        // The optional emission window is always last.
+        int count = store.hasEmissiveLayers() ? windows.length : windows.length - 1;
+        for (int i = 0; i < count; i++) {
+            var window = windows[i];
+            ready &= pipelines.boxProducers(window.output(), window.route(), depthFormat) != null;
         }
         var smoothness = BackendConfig.INSTANCE.lightSmoothness();
-        store.forEachTranslucentMaterial(material -> {
+        boolean meshesReady = store.prepareTranslucentMaterials(material -> {
             boolean emissive = FarStore.layerClass(material) == FarStore.LayerClass.EMISSIVE;
-            for (var window : windows) {
+            boolean covered = true;
+            for (int i = 0; i < count; i++) {
+                var window = windows[i];
                 if (window.output().emission() != emissive) continue;
-                var generation = new ProgramGeneration[1];
                 var producers = pipelines.meshProducers(material, smoothness, window.output(), window.route(),
-                        depthFormat, generation);
-                if (complete) ready[0] &= producers != null && generation[0].covers(ProgramGeneration.current());
+                        depthFormat);
+                if (complete) covered &= producers != null && producers.generation().covers(ProgramGeneration.current());
             }
+            return covered;
         });
-        return ready[0];
+        return ready && meshesReady;
+    }
+
+    private static Window[] windows(@Nullable OitInsertMode mode) {
+        if (mode != null) return INSERT_WINDOWS.computeIfAbsent(mode, insert -> windows(insert, false));
+        #if MC < 26.4
+        if (!VkPrograms.get().localRead()) return SEPARATE_WINDOWS;
+        #endif
+        return FOLDED_WINDOWS;
     }
 
     // The windows a main chain of mode opens on this device.
-    private static List<Window> windows(@Nullable OitInsertMode mode, boolean emission) {
-        List<Window> windows = new ArrayList<>();
+    private static Window[] windows(@Nullable OitInsertMode mode, boolean folded) {
+        var occluding = new FarLayerProducerShaders.Output(mode, false);
+        var emissive = new FarLayerProducerShaders.Output(mode, true);
         if (mode != null) {
-            windows.add(new Window(new FarLayerProducerShaders.Output(mode, false), VkRawOitPass.Route.INSERT));
-            if (emission) {
-                windows.add(new Window(new FarLayerProducerShaders.Output(mode, true), VkRawOitPass.Route.EMISSION));
-            }
-            return windows;
+            return new Window[]{new Window(occluding, VkRawOitPass.Route.INSERT),
+                    new Window(emissive, VkRawOitPass.Route.EMISSION)};
         }
-        var occluding = new FarLayerProducerShaders.Output(null, false);
         #if MC >= 26.4
-        windows.add(new Window(occluding, VkRawOitPass.Route.FOLDED));
         // 26.4: emission accumulates in the stage subpass.
-        if (emission) windows.add(new Window(new FarLayerProducerShaders.Output(null, true), VkRawOitPass.Route.FOLDED));
+        return new Window[]{new Window(occluding, VkRawOitPass.Route.FOLDED),
+                new Window(emissive, VkRawOitPass.Route.FOLDED)};
         #else
         // The classic graph folds only foldable replays.
-        if (VkPrograms.get().localRead()) windows.add(new Window(occluding, VkRawOitPass.Route.FOLDED));
-        windows.add(new Window(occluding, VkRawOitPass.Route.SEPARATE));
-        if (emission) {
-            windows.add(new Window(new FarLayerProducerShaders.Output(null, true), VkRawOitPass.Route.EMISSION));
-        }
+        var separate = new Window(occluding, VkRawOitPass.Route.SEPARATE);
+        var emission = new Window(emissive, VkRawOitPass.Route.EMISSION);
+        if (!folded) return new Window[]{separate, emission};
+        return new Window[]{new Window(occluding, VkRawOitPass.Route.FOLDED), separate, emission};
         #endif
-        return windows;
     }
 
     public void draw(FarStore store, FarLayerView view, VkRawOitPass pass, float radius, boolean main) {
@@ -109,18 +121,15 @@ public final class VkFarLayerProducers {
         store.forEachTranslucentMesh(batch -> {
             Material material = batch.material();
             if ((FarStore.layerClass(material) == FarStore.LayerClass.EMISSIVE) != pass.emission()) return;
-            var generation = new ProgramGeneration[1];
-            var producers = pipelines.meshProducers(material, smoothness, output, pass.route(), pass.depthFormat(),
-                    generation);
-            if (producers == null || !generation[0].covers(batch.required())) return;
-            var built = producers[stage];
+            var producers = pipelines.meshProducers(material, smoothness, output, pass.route(), pass.depthFormat());
+            if (producers == null || !producers.generation().covers(batch.required())) return;
+            var built = producers.stage(stage);
             long handle = built.pipeline().variant(pass.subpass(), VkGraphicsPipeline.DepthState.undepthed(material));
             if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.producer(cmd, material);
             writeParameters(built, view, pass, radius, main, material);
             pass.reads().accept(writer);
             var mc = Minecraft.getInstance();
-            var frame = store.frameBlocks();
             var uniforms = store.renderPassUniforms();
             long lightSampler = VkContext.sampler(RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
             for (var declared : built.bindings().entrySet()) {
@@ -139,7 +148,7 @@ public final class VkFarLayerProducers {
                     case 11 -> writer.sampler(binding,
                             VkContext.imageView(mc.gameRenderer.overlayTexture().getTextureView()), lightSampler);
                     case 12 -> writer.sampler(binding, VkContext.imageView(mc.gameRenderer.lightmap()), lightSampler);
-                    case 16, 17, 18, 19 -> writer.uniform(binding, frame[binding - 16]);
+                    case 16, 17, 18, 19 -> writer.uniform(binding, store.frameBlock(binding - 16));
                     case 20 -> writer.uniform(binding, RenderSystem.getGlobalSettingsUniform());
                     case 21 -> writer.uniform(binding, uniforms.material(MaterialEncoder.packProperties(material)));
                     case 22 -> writer.uniform(binding, uniforms.renderOriginSlice());
@@ -159,7 +168,7 @@ public final class VkFarLayerProducers {
         });
         var boxes = pipelines.boxProducers(output, pass.route(), pass.depthFormat());
         if (boxes == null || !store.layers().published()) return;
-        var built = boxes[stage];
+        var built = boxes.stage(stage);
         long handle = built.pipeline().variant(pass.subpass(), null);
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
         materialState.begin();

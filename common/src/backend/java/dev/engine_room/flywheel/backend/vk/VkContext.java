@@ -39,18 +39,20 @@ import dev.engine_room.flywheel.backend.vk.shader.VkShaderCompiler;
 import net.minecraft.client.Minecraft;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.*;
 
-#if MC >= 26.4
 import java.util.HashMap;
 import java.util.Map;
-#endif
 import java.util.Objects;
+import java.util.function.Supplier;
 
 public final class VkContext {
     #if MC >= 26.4
     private static final Map<RenderPassLayout.Subpass, VkGraphicsPipeline.Subpass> SUBPASSES = new HashMap<>();
     #endif
+    private static final Supplier<String> RAW_COMMANDS = () -> "flw/raw";
+    private static final Map<String, Label> LABELS = new HashMap<>();
     private static boolean labelsUnavailable;
 
     private VkContext() {
@@ -203,6 +205,8 @@ public final class VkContext {
             NoiseTextures.BLUE_NOISE.close();
             NoiseTextures.BLUE_NOISE = null;
         }
+        LABELS.values().forEach(Label::free);
+        LABELS.clear();
     }
 
     public static VkCommandBuffer beginCommands() {
@@ -211,27 +215,32 @@ public final class VkContext {
             throw new IllegalStateException("Flywheel raw commands must not record inside an open vanilla RenderPass");
         }
         VkCommandBuffer cmd = encoder.commandBuffer();
-        checkpoint(cmd, CheckpointExtension.CheckpointType.BEGIN_RENDER_PASS, "flw/raw");
+        checkpoint(cmd, CheckpointExtension.CheckpointType.BEGIN_RENDER_PASS, RAW_COMMANDS);
         return cmd;
     }
 
     public static void submitCommands(VkCommandBuffer cmd) {
-        checkpoint(cmd, CheckpointExtension.CheckpointType.END_RENDER_PASS, "flw/raw");
+        checkpoint(cmd, CheckpointExtension.CheckpointType.END_RENDER_PASS, RAW_COMMANDS);
     }
 
-    private static void checkpoint(VkCommandBuffer cmd, CheckpointExtension.CheckpointType type, String name) {
-        encoder().checkpointStorage.recordCheckpoint(cmd, type, () -> name);
+    private static void checkpoint(VkCommandBuffer cmd, CheckpointExtension.CheckpointType type,
+                                   Supplier<String> name) {
+        encoder().checkpointStorage.recordCheckpoint(cmd, type, name);
     }
 
+    /**
+     * Render thread. Each distinct {@code name} is encoded once and retained until {@link #shutdown}: pass only names
+     * from a fixed set.
+     */
     public static void pushLabel(VkCommandBuffer cmd, String name) {
-        checkpoint(cmd, CheckpointExtension.CheckpointType.BEGIN_RENDER_PASS, name);
+        Label label = LABELS.computeIfAbsent(name, Label::new);
+        checkpoint(cmd, CheckpointExtension.CheckpointType.BEGIN_RENDER_PASS, label.name);
         VkGpuTimer.push(cmd, name);
         if (labelsUnavailable) {
             return;
         }
-        try (MemoryStack stack = MemoryStack.stackPush()) {
-            EXTDebugUtils.vkCmdBeginDebugUtilsLabelEXT(cmd,
-                    VkDebugUtilsLabelEXT.calloc(stack).sType$Default().pLabelName(stack.UTF8(name)));
+        try {
+            EXTDebugUtils.vkCmdBeginDebugUtilsLabelEXT(cmd, label.info);
         } catch (Throwable _) {
             labelsUnavailable = true;
         }
@@ -246,6 +255,21 @@ public final class VkContext {
             EXTDebugUtils.vkCmdEndDebugUtilsLabelEXT(cmd);
         } catch (Throwable _) {
             labelsUnavailable = true;
+        }
+    }
+
+    private static final class Label {
+        final Supplier<String> name;
+        final VkDebugUtilsLabelEXT info;
+
+        Label(String name) {
+            this.name = () -> name;
+            info = VkDebugUtilsLabelEXT.calloc().sType$Default().pLabelName(MemoryUtil.memUTF8(name));
+        }
+
+        void free() {
+            MemoryUtil.memFree(info.pLabelName());
+            info.free();
         }
     }
 

@@ -65,8 +65,8 @@ final class FarStaticShadows implements AutoCloseable {
      * Warm-up: the kernels and every caster material's shadow program.
      */
     static void warm(List<Material> materials) {
-        GuestPipelines.compute(RESET, null, STORAGE);
-        GuestPipelines.compute(CULL, null, STORAGE);
+        GuestPipelines.compute(RESET, STORAGE);
+        GuestPipelines.compute(CULL, STORAGE);
         for (var material : materials) {
             if (casts(material)) GuestPipelines.warmStaticShadow(material);
         }
@@ -221,9 +221,9 @@ final class FarStaticShadows implements AutoCloseable {
         computeBuffers.put("_FlwStaticShadowInputs", List.of(inputs.slice()));
         computeBuffers.put("_FlwStaticInstances", List.of(meshes.instanceBuffer().slice()));
         computeBuffers.put("_FlwStaticMapping", List.of(mapping.slice()));
-        GuestPipelines.compute(RESET, null, STORAGE).dispatch(computeBuffers,
+        GuestPipelines.compute(RESET, STORAGE).dispatch(computeBuffers,
                 new Vector3i((templates.size() + 63) / 64, 1, 1));
-        GuestPipelines.compute(CULL, null, STORAGE).dispatch(computeBuffers,
+        GuestPipelines.compute(CULL, STORAGE).dispatch(computeBuffers,
                 new Vector3i((inputCount + 127) / 128, 1, 1));
         GuestPipelines.computeToDraws();
     }
@@ -239,8 +239,9 @@ final class FarStaticShadows implements AutoCloseable {
     public void close() {
         if (meshes != null) meshes.removeListener(listener);
         meshes = null;
-        for (var buffer : new GpuBuffer[]{inputs, groups, mapping, commands}) {
-            if (buffer != null) Iris.getRenderBackend().retire(buffer::close);
-        }
+        GuestTerrainBuffers.retire(inputs);
+        GuestTerrainBuffers.retire(groups);
+        GuestTerrainBuffers.retire(mapping);
+        GuestTerrainBuffers.retire(commands);
     }
 }

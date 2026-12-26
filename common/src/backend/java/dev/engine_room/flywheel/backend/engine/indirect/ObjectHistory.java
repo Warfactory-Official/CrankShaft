@@ -1,6 +1,5 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
-import dev.engine_room.flywheel.backend.engine.Slab;
 import dev.engine_room.flywheel.lib.memory.MemoryBlock;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -12,31 +11,23 @@ import org.lwjgl.opengl.GL45C;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 
 /**
  * The GL indirect object buffer as the previous frame drew it, at the same object offsets: shaderpack motion vectors
  * run each moved instance's vertex shader over both. Before this frame's uploads, the ranges written last frame are
- * copied over (any range copied then still holds last frame's data, so runs merge across short gaps); instances new
- * at their offset are then uploaded here too, so they carry no motion of their own. A bit per object uint marks the
- * first uint of each instance changed since last frame; only pages moved last frame or this frame are rewritten.
- * Render thread only.
+ * copied over; instances new at their offset are then uploaded here too, so they carry no motion of their own. A bit
+ * per object uint marks the first uint of each instance changed since last frame, another one, half the buffer later,
+ * those new at their offset; only pages marked last frame or this frame are rewritten. Render thread only.
  */
-final class ObjectHistory implements IndirectInstancer.History {
-    private static final long MERGE_GAP = 4096;
-    // Object offset << SIZE_BITS | size: a page's live range is below 2^SIZE_BITS bytes (strideUints < 2^16).
-    private static final int SIZE_BITS = 24;
-    private static final long SIZE_MASK = (1L << SIZE_BITS) - 1;
-
+final class ObjectHistory {
     private final GlSlabArena arena;
     private @Nullable ResizableStorageBuffer buffer;
     private @Nullable ResizableStorageBuffer moved;
-    private long[] written = new long[64];
-    private int writtenCount;
-    // Pages are 32 instances of whole uints, so each starts on a bit word: (word, strideUints, mask) this frame,
-    // (word, words) last frame.
-    private final IntArrayList movedPages = new IntArrayList();
-    private final IntArrayList lastMovedPages = new IntArrayList();
+    private final WrittenRanges written = new WrittenRanges();
+    // Pages are 32 instances of whole uints, so each starts on a bit word: (word, strideUints, moved, fresh) this
+    // frame, (word, words) last frame.
+    private final IntArrayList markedPages = new IntArrayList();
+    private final IntArrayList lastMarkedPages = new IntArrayList();
     private final IntOpenHashSet rewritten = new IntOpenHashSet();
     private @Nullable MemoryBlock scratch;
 
@@ -61,89 +52,100 @@ final class ObjectHistory implements IndirectInstancer.History {
         if (buffer.capacity() < objects.capacity()) {
             buffer.ensureCapacity(objects.capacity());
         }
-        long bitBytes = (objects.capacity() + 127) / 128 * Integer.BYTES;
+        long bitBytes = (objects.capacity() + 127) / 128 * Integer.BYTES * 2;
         if (moved.capacity() < bitBytes) {
-            long cleared = moved.capacity();
             moved.ensureCapacity(bitBytes);
-            GL45C.glClearNamedBufferSubData(moved.handle(), GL30C.GL_R32UI, cleared, bitBytes - cleared,
-                    GL30C.GL_RED_INTEGER, GL30C.GL_UNSIGNED_INT, (ByteBuffer) null);
+            GL45C.glClearNamedBufferSubData(moved.handle(), GL30C.GL_R32UI, 0, bitBytes, GL30C.GL_RED_INTEGER,
+                    GL30C.GL_UNSIGNED_INT, (ByteBuffer) null);
+            lastMarkedPages.clear();
         }
         if (whole) {
-            copy(objects, 0, storage.bytesUsed());
-        } else {
-            Arrays.sort(written, 0, writtenCount);
-            for (int i = 0; i < writtenCount; ) {
-                long start = written[i] >>> SIZE_BITS;
-                long end = start + (written[i] & SIZE_MASK);
-                for (i++; i < writtenCount && (written[i] >>> SIZE_BITS) <= end + MERGE_GAP; i++) {
-                    end = Math.max(end, (written[i] >>> SIZE_BITS) + (written[i] & SIZE_MASK));
-                }
-                copy(objects, start, end - start);
+            if (storage.bytesUsed() > 0) {
+                GL45C.glCopyNamedBufferSubData(objects.handle(), buffer.handle(), 0, 0, storage.bytesUsed());
             }
+        } else {
+            written.copy(objects.handle(), buffer.handle());
         }
-        writtenCount = 0;
-        movedPages.clear();
+        markedPages.clear();
         return true;
     }
 
     void record(long offset, long size) {
-        if (writtenCount == written.length) {
-            written = Arrays.copyOf(written, writtenCount * 2);
-        }
-        written[writtenCount++] = offset << SIZE_BITS | size;
-    }
-
-    @Override
-    public void fresh(Slab slab, long srcByteOffset, long dstByteOffset, long byteSize) {
-        arena.enqueue(slab, srcByteOffset, dstByteOffset, byteSize, buffer.handle());
-    }
-
-    @Override
-    public void moved(long pageByteOffset, int strideUints, int mask) {
-        movedPages.add((int) (pageByteOffset >>> 7));
-        movedPages.add(strideUints);
-        movedPages.add(mask);
+        written.record(offset, size);
     }
 
     /**
-     * After this frame's object uploads, before {@code staging} flushes: the moved bits of every page moved last
-     * frame or this frame.
+     * Instances new at their object offset since their page's last upload (added, revealed, stolen, merged): their
+     * previous-frame data is this frame's.
+     */
+    void fresh(long sourceAddress, long dstByteOffset, long byteSize) {
+        arena.enqueue(sourceAddress, dstByteOffset, byteSize, buffer.handle());
+    }
+
+    /**
+     * Of the page at {@code pageByteOffset}, {@code moved}: the instances written since last frame at an unchanged
+     * offset; {@code fresh}: those new at theirs.
+     */
+    void mark(long pageByteOffset, int strideUints, int moved, int fresh) {
+        markedPages.add((int) (pageByteOffset >>> 7));
+        markedPages.add(strideUints);
+        markedPages.add(moved);
+        markedPages.add(fresh);
+    }
+
+    /**
+     * After this frame's object uploads, before {@code staging} flushes: the bits of every page marked last frame or
+     * this frame.
      */
     void uploadMoved(StagingBuffer staging) {
         rewritten.clear();
-        for (int i = 0; i < movedPages.size(); i += 3) {
-            rewritten.add(movedPages.getInt(i));
+        for (int i = 0; i < markedPages.size(); i += 4) {
+            rewritten.add(markedPages.getInt(i));
         }
-        for (int i = 0; i < lastMovedPages.size(); i += 2) {
-            int word = lastMovedPages.getInt(i);
+        for (int i = 0; i < lastMarkedPages.size(); i += 2) {
+            int word = lastMarkedPages.getInt(i);
             if (!rewritten.contains(word)) {
-                long bytes = (long) lastMovedPages.getInt(i + 1) * Integer.BYTES;
-                long ptr = scratch(bytes);
-                MemoryUtil.memSet(ptr, 0, bytes);
-                staging.enqueueCopy(ptr, bytes, moved.handle(), (long) word * Integer.BYTES);
+                int words = lastMarkedPages.getInt(i + 1);
+                uploadBits(staging, word, words, 0);
+                uploadBits(staging, word + noPastWords(), words, 0);
             }
         }
-        lastMovedPages.clear();
-        for (int i = 0; i < movedPages.size(); i += 3) {
-            int word = movedPages.getInt(i);
-            int strideUints = movedPages.getInt(i + 1);
-            int mask = movedPages.getInt(i + 2);
-            long bytes = (long) strideUints * Integer.BYTES;
-            long ptr = scratch(bytes);
-            MemoryUtil.memSet(ptr, 0, bytes);
-            for (int bits = mask; bits != 0; bits &= bits - 1) {
-                int uint = Integer.numberOfTrailingZeros(bits) * strideUints;
-                long at = ptr + (long) (uint >>> 5) * Integer.BYTES;
-                MemoryUtil.memPutInt(at, MemoryUtil.memGetInt(at) | 1 << (uint & 31));
-            }
-            staging.enqueueCopy(ptr, bytes, moved.handle(), (long) word * Integer.BYTES);
-            lastMovedPages.add(word);
-            lastMovedPages.add(strideUints);
+        lastMarkedPages.clear();
+        for (int i = 0; i < markedPages.size(); i += 4) {
+            int word = markedPages.getInt(i);
+            int strideUints = markedPages.getInt(i + 1);
+            uploadBits(staging, word, strideUints, markedPages.getInt(i + 2));
+            uploadBits(staging, word + noPastWords(), strideUints, markedPages.getInt(i + 3));
+            lastMarkedPages.add(word);
+            lastMarkedPages.add(strideUints);
         }
     }
 
-    int handle() {
-        return buffer.handle();
+    // One page's words of either set: as many as its instances' stride in uints.
+    private void uploadBits(StagingBuffer staging, int word, int strideUints, int mask) {
+        long bytes = (long) strideUints * Integer.BYTES;
+        long ptr = scratch(bytes);
+        MemoryUtil.memSet(ptr, 0, bytes);
+        for (int bits = mask; bits != 0; bits &= bits - 1) {
+            int uint = Integer.numberOfTrailingZeros(bits) * strideUints;
+            long at = ptr + (long) (uint >>> 5) * Integer.BYTES;
+            MemoryUtil.memPutInt(at, MemoryUtil.memGetInt(at) | 1 << (uint & 31));
+        }
+        staging.enqueueCopy(ptr, bytes, moved.handle(), (long) word * Integer.BYTES);
+    }
+
+    /**
+     * The moved and no-past bits, 0 while no history is kept.
+     */
+    int movedHandle() {
+        return moved == null ? 0 : moved.handle();
+    }
+
+    /**
+     * Words from an instance's moved bit to its no-past bit; {@code guest_indirect.vert} takes it from the length.
+     */
+    int noPastWords() {
+        return moved == null ? 0 : (int) (moved.capacity() / (2 * Integer.BYTES));
     }
 
     /**
@@ -170,9 +172,9 @@ final class ObjectHistory implements IndirectInstancer.History {
             scratch.free();
             scratch = null;
         }
-        writtenCount = 0;
-        movedPages.clear();
-        lastMovedPages.clear();
+        written.clear();
+        markedPages.clear();
+        lastMarkedPages.clear();
     }
 
     private long scratch(long bytes) {
@@ -182,11 +184,5 @@ final class ObjectHistory implements IndirectInstancer.History {
             scratch = scratch.realloc(bytes);
         }
         return scratch.ptr();
-    }
-
-    private void copy(ResizableStorageBuffer objects, long offset, long size) {
-        if (size > 0) {
-            GL45C.glCopyNamedBufferSubData(objects.handle(), buffer.handle(), offset, offset, size);
-        }
     }
 }

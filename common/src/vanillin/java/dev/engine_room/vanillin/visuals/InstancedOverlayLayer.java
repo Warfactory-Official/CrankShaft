@@ -2,7 +2,6 @@ package dev.engine_room.vanillin.visuals;
 
 import dev.engine_room.flywheel.api.instance.InstancerProvider;
 import dev.engine_room.flywheel.lib.instance.InstanceTypes;
-import dev.engine_room.flywheel.lib.instance.UvTransformedInstance;
 import dev.engine_room.flywheel.lib.model.part.InstanceTree;
 import dev.engine_room.vanillin.visuals.LivingEntityVisual.OverlayKind;
 import net.minecraft.client.model.geom.ModelLayerLocation;
@@ -62,28 +61,11 @@ final class InstancedOverlayLayer {
             }
             draw.inflation.pose(nodes[i], i, transforms, bi * 9, rotation);
         }
-        draw.tree.updateInstances(root);
         int drawLight = draw.emissive ? LightCoordsUtil.FULL_BRIGHT : light;
         boolean scrolls = draw.scrollU != 0.0F || draw.scrollV != 0.0F;
         float offU = ageInTicks * draw.scrollU % 1.0F;
         float offV = ageInTicks * draw.scrollV % 1.0F;
-        draw.tree.traverse(instance -> {
-            instance.light(drawLight);
-            instance.overlay(overlayCoords);
-            instance.colorArgb(color);
-            if (scrolls) {
-                ((UvTransformedInstance) instance).uvRegion(offU, offV, 1.0F, 1.0F);
-            }
-            instance.setChanged();
-        });
-    }
-
-    private static void flattenNamed(InstanceTree node, String name, List<InstanceTree> nodes, List<String> names) {
-        nodes.add(node);
-        names.add(name);
-        for (int i = 0; i < node.childCount(); i++) {
-            flattenNamed(node.child(i), node.childName(i), nodes, names);
-        }
+        draw.tree.updateInstances(root, drawLight, overlayCoords, color, scrolls, offU, offV);
     }
 
     void apply(long conditionMask, int @Nullable [] colors, Identifier @Nullable [] textures, float ageInTicks,
@@ -139,7 +121,7 @@ final class InstancedOverlayLayer {
     private void build(Draw draw, InstanceTree tree) {
         List<InstanceTree> nodeList = new ArrayList<>();
         List<String> nameList = new ArrayList<>();
-        flattenNamed(tree, "", nodeList, nameList);
+        LayerInstances.flattenNamed(tree, "", nodeList, nameList);
         int[] map = new int[nodeList.size()];
         for (int j = 0; j < map.length; j++) {
             map[j] = boneIndex.getOrDefault(nameList.get(j), -1);

@@ -83,8 +83,12 @@ final class ContainerVisualModels {
     }
 
     static Matrix4f chestPose(BlockState state, BlockPos position) {
+        return chestPose(state, position, new Matrix4f());
+    }
+
+    static Matrix4f chestPose(BlockState state, BlockPos position, Matrix4f pose) {
         float horizontalAngle = state.getValue(ChestBlock.FACING).toYRot();
-        return new Matrix4f().translate(position.getX(), position.getY(), position.getZ())
+        return pose.translation(position.getX(), position.getY(), position.getZ())
                              .translate(0.5f, 0.5f, 0.5f)
                              .rotateY(-horizontalAngle * Mth.DEG_TO_RAD)
                              .translate(-0.5f, -0.5f, -0.5f);
@@ -97,9 +101,13 @@ final class ContainerVisualModels {
     }
 
     static Matrix4f shulkerPose(BlockState state, BlockPos position) {
+        return shulkerPose(state, position, new Matrix4f());
+    }
+
+    static Matrix4f shulkerPose(BlockState state, BlockPos position, Matrix4f pose) {
         Direction direction = state.getBlock() instanceof ShulkerBoxBlock ? state.getValue(
                 ShulkerBoxBlock.FACING) : Direction.UP;
-        return new Matrix4f().translate(position.getX(), position.getY(), position.getZ())
+        return pose.translation(position.getX(), position.getY(), position.getZ())
                              .translate(0.5f, 0.5f, 0.5f)
                              .scale(0.9995f)
                              .rotate(direction.getRotation())

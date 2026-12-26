@@ -7,31 +7,40 @@ import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 final class VkAbufferOitChain extends VkInsertOitChain {
-    private static final int ABUF_DEPTH = 8;
+    /**
+     * Nodes per pixel where the sorted blocks blend among its samples instead of the wavelets'. Surfaces past that
+     * average over the view are lost.
+     */
+    static final int STAND_IN_DEPTH = 4;
 
+    private final int depth;
     @Nullable
     private VkBuffer nodes;
     @Nullable
     private VkBuffer counter;
 
-    VkAbufferOitChain(VkIndirectDrawManager m, OitFramebuffer framebuffer) {
+    /**
+     * {@code depth}: nodes per pixel.
+     */
+    VkAbufferOitChain(VkIndirectDrawManager m, OitFramebuffer framebuffer, int depth) {
         super(m, framebuffer, OitInsertMode.ABUFFER);
+        this.depth = depth;
     }
 
     @Override
     int maxNodes(long pixels) {
-        return (int) Math.min(pixels * ABUF_DEPTH, Integer.MAX_VALUE);
+        return (int) Math.min(pixels * depth, Integer.MAX_VALUE);
     }
 
     @Override
     void ensurePayload(long _, int _, int maxNodes) {
-        long nodesBytes = (long) maxNodes * 16L; // uvec4 per node
+        long nodesBytes = maxNodes * GlInsertOitChain.ABUF_NODE_BYTES;
         if (nodes == null) {
             nodes = new VkBuffer(VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nodesBytes, true);
             counter = new VkBuffer(VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                     Integer.BYTES, true);
         } else {
-            nodes.ensureCapacity(nodesBytes);
+            nodes.ensureCapacityExact(nodesBytes);
         }
     }
 

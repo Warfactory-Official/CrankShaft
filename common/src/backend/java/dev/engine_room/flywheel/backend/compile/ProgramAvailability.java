@@ -14,6 +14,7 @@ public final class ProgramAvailability {
         INSERT_MLAB,
         INSERT_KBUFFER,
         INSERT_ABUFFER,
+        SORTED_BLOCKS,
         LOCAL_READ,
         BINDLESS,
         DESCRIPTOR_BUFFER,

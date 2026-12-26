@@ -71,6 +71,10 @@ public final class DynamicLights {
         SOURCES.add(source);
     }
 
+    static boolean isEmpty() {
+        return count == 0 && segmentCount == 0;
+    }
+
     static void collect(Vec3 camera) {
         collected = 0;
         segmentsCollected = 0;

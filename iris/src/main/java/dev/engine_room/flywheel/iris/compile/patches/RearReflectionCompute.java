@@ -59,9 +59,8 @@ final class RearReflectionCompute {
      * vertex-only inputs (position, vertex index) are dropped with everything they feed; the pass sets those outputs.
      */
     static void vertexInputs(TranslationUnit tree, Root root, ASTParser parser, String vertex) {
-        CompoundStatement[] body = {null};
         // Vertex helpers may share names with the fragment's; stage outputs keep theirs.
-        PackFunctions.copy(tree, root, parser, vertex, List.of(), Map.of(), "_flw_vs_", false, (library, importer) -> {
+        var body = PackFunctions.copy(tree, root, parser, vertex, List.of(), Map.of(), "_flw_vs_", false, (library, importer) -> {
             var main = function(library.getRoot(), "main");
             Set<String> tainted = new HashSet<>(VERTEX_ONLY);
             boolean changed = true;
@@ -83,10 +82,10 @@ final class RearReflectionCompute {
                                                      .anyMatch(identifier -> identifier.hasAncestor(main)))
                     throw unsupported("vertex stage reads " + builtin + " below its top level");
             importer.dependencies(main);
-            body[0] = (CompoundStatement) main.getBody().cloneInto(root);
+            return (CompoundStatement) main.getBody().cloneInto(root);
         });
         tree.parseAndInjectNode(parser, ASTInjectionPoint.END, "void _flw_vertexInputs() {}");
-        ((FunctionDefinition) tree.getChildren().getLast()).getBody().replaceByAndDelete(body[0]);
+        ((FunctionDefinition) tree.getChildren().getLast()).getBody().replaceByAndDelete(body);
     }
 
     private static boolean reads(Root root, Statement statement, Set<String> names) {

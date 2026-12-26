@@ -26,7 +26,7 @@
     "flywheel.impl.sodium.mixins.json",
     "flywheel.backend.mixins.json"
   ],
-  "accessWidener": "crankshaft.accesswidener",
+  "accessWidener": "crankshaft.classtweaker",
   "depends": {
     "minecraft": "${minecraft_fabric_range}",
     "fabricloader": "${fabric_loader_range}",
@@ -38,6 +38,7 @@
   "breaks": {
     "distanthorizons": "<3.4.0",
     "entityculling": "<1.12.0",
+    "hbm": "<1.2.0-",
     "sodium": [
       "<${sodium_minimum}",
       ">=${sodium_maximum}"

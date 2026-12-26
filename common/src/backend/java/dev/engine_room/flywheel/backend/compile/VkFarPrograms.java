@@ -169,7 +169,7 @@ public final class VkFarPrograms {
             compilation.requireExtension("GL_KHR_shader_subgroup_ballot");
         }
         List<SourceComponent> roots = snapshot == null ? List.of(sources.get(source.id))
-                : List.of(sources.get(CULL_API_IMPL), new UberCullComponent(snapshot.types(), sources),
+                : List.of(sources.get(CULL_API_IMPL), new UberCullComponent(snapshot.types(), sources, false),
                 sources.get(source.id));
         ShaderCache.expand(roots, compilation::appendComponent);
         String glsl = compilation.assembledSource();

@@ -14,8 +14,8 @@ import net.minecraft.client.renderer.texture.TextureManager;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
-#if MC >= 26.3
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+#if MC >= 26.3
 import com.mojang.renderpearl.backend.vulkan.VulkanConst;
 #endif
 import dev.engine_room.flywheel.backend.compile.OitMode;
@@ -117,7 +117,8 @@ final class VkWaveletOitChain extends VkOitChain {
             producerPass(in, depthRange, OitMode.DEPTH_RANGE, frame);
             if (nativeReplay != null) {
                 nativeReplay.replayWavelet(depthRange, OitMode.DEPTH_RANGE, false, framebuffer, in.nativeFrame());
-                frame = withCulledBounds(frame);
+                frame = frame.withDepthBounds(VkContext.imageView(framebuffer.depthBoundsView()));
+                bindBounds(in, framebuffer.depthBoundsView());
             }
             RenderPassDescriptor coefficients = framebuffer.coefficientsDescriptor(in.depthView());
             producerPass(in, coefficients, OitMode.GENERATE_COEFFICIENTS, frame);
@@ -154,7 +155,7 @@ final class VkWaveletOitChain extends VkOitChain {
             var targets = nativeReplay.vulkanTargets(framebuffer, false);
             GpuTextureView mainDepth = targets.mainDepth();
             VkNativeOitPass.getEmission(VulkanConst.toVk(mainDepth.texture().getFormat())).record(targets,
-                    nativeReplay.vulkanBackendFactory(), false, mainDepth.getWidth(0), mainDepth.getHeight(0), 0.0f,
+                    false, mainDepth.getWidth(0), mainDepth.getHeight(0), 0.0f,
                     owner -> {
                         if (in.hasInstanceOit() && owner.phase() == VkNativeOitPass.Phase.EMISSION_MAIN) {
                             bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
@@ -232,6 +233,9 @@ final class VkWaveletOitChain extends VkOitChain {
                 #if MC < 26.3
                 boolean hasFabulous = replay.fabulous() != null && replay.fabulous().hasAny();
                 replays |= hasFabulous;
+                #else
+                boolean hasSky = in.hasInstanceOit() && ClassicSky.hasLayers();
+                replays |= hasSky;
                 #endif
                 if (replays) {
                     RenderSystem.bindDefaultUniforms(pass);
@@ -297,6 +301,11 @@ final class VkWaveletOitChain extends VkOitChain {
                             VkContext.popLabel(cmd);
                         }
                     }
+                    #else
+                    if (hasSky) {
+                        LayerOitReplay.replaySky(pass, mode, framebuffer, replay.dynamicTransforms(),
+                                replay.blueNoiseView(), replay.oitSampler(), replay.noiseSampler());
+                    }
                     #endif
                 }
             } finally {
@@ -353,20 +362,19 @@ final class VkWaveletOitChain extends VkOitChain {
                         | VK10.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK10.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            long[] views = {frame.depthRangeView(), frame.coefficientViews()[0], frame.coefficientViews()[1],
-                    frame.coefficientViews()[2], frame.coefficientViews()[3], frame.accumulateView()};
             VkRenderingAttachmentInfo.Buffer color = VkRenderingAttachmentInfo.calloc(6, stack);
-            for (int i = 0; i < 6; i++) {
-                VkClearValue clear = VkClearValue.calloc(stack);
-                clear.color().float32(0, i == 0 ? -far : 0.0f).float32(1, i == 0 ? -far : 0.0f).float32(2, 0.0f)
-                     .float32(3, 0.0f);
+            color.get(0).imageView(frame.depthRangeView());
+            color.get(0).clearValue().color().float32(0, -far).float32(1, -far);
+            for (int i = 0; i < 4; i++) {
+                color.get(i + 1).imageView(frame.coefficientViews()[i]);
+            }
+            color.get(5).imageView(frame.accumulateView());
+            for (int i = 0; i < color.capacity(); i++) {
                 color.get(i)
                      .sType$Default()
-                     .imageView(views[i])
                      .imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
                      .loadOp(VK10.VK_ATTACHMENT_LOAD_OP_CLEAR)
-                     .storeOp(VK10.VK_ATTACHMENT_STORE_OP_STORE)
-                     .clearValue(clear);
+                     .storeOp(VK10.VK_ATTACHMENT_STORE_OP_STORE);
             }
             VkRenderingInfo rendering = VkRenderingInfo.calloc(stack).sType$Default();
             rendering.renderArea().extent().set(width, height);
@@ -460,36 +468,36 @@ final class VkWaveletOitChain extends VkOitChain {
     private VkOitRenderer.OitFrame nativeFoldedProducers(VkOitRenderer.ChainInputs in, NativeOitReplay replay) {
         #if MC >= 26.3
         var targets = replay.vulkanTargets(framebuffer, false);
-        VkOitRenderer.OitFrame[] frame = {in.frame()};
-        VkNativeOitPass.get(VkNativeOitPass.spec(targets, false)).record(targets, replay.vulkanBackendFactory(), false,
+        GpuTextureView culledBounds = targets.culledBounds();
+        var culled = in.frame().withDepthBounds(VkContext.imageView(culledBounds));
+        VkNativeOitPass.get(VkNativeOitPass.spec(targets, false)).record(targets, false,
                 in.width(), in.height(), in.far(), owner -> {
                     var phase = owner.phase();
+                    // Only the first main producer runs before the depth-bounds cull.
+                    var frame = phase == VkNativeOitPass.Phase.DEPTH_MAIN ? in.frame() : culled;
                     if (phase == VkNativeOitPass.Phase.DEPTH_MAIN && splitBounds(in)) {
-                        mergeInstanceBounds(owner.commandBuffer(), frame[0], true);
+                        mergeInstanceBounds(owner.commandBuffer(), frame, true);
                     } else if (in.hasInstanceOit() && phase.main()) {
                         bindInstances(owner.commandBuffer(), in.vertexVk(), in.indexVk());
-                        m.drawOitProducerGeometry(owner.commandBuffer(), phase.mode(), frame[0], true, false);
+                        m.drawOitProducerGeometry(owner.commandBuffer(), phase.mode(), frame, true, false);
                     }
                     if (phase.main()) {
-                        var current = frame[0];
                         in.producers().draw(owner.commandBuffer(), phase.mode(), null, false, VkRawOitPass.Route.FOLDED,
-                                writer -> rawReads(writer, current, phase.mode(), true), null);
+                                writer -> rawReads(writer, frame, phase.mode(), true), null);
                     }
                     replay.replayVulkanCategory(owner, null, null, framebuffer, in.nativeFrame());
-                    if (phase == VkNativeOitPass.Phase.CULL_BOUNDS) frame[0] = withCulledBounds(frame[0]);
+                    if (phase == VkNativeOitPass.Phase.CULL_BOUNDS) bindBounds(in, culledBounds);
                 });
-        return frame[0];
+        return culled;
         #else
         throw new UnsupportedOperationException("Native OIT categories require Minecraft 26.3");
         #endif
     }
 
-    private VkOitRenderer.OitFrame withCulledBounds(VkOitRenderer.OitFrame frame) {
-        VkOitRenderer.OitFrame culled = frame.withDepthBounds(VkContext.imageView(framebuffer.depthBoundsView()));
+    private static void bindBounds(VkOitRenderer.ChainInputs in, GpuTextureView culled) {
         if (VkPrograms.bindlessTexturesEnabled()) {
-            VkBindlessTable.setReserved(VkBindlessTable.SLOT_DEPTH_RANGE, culled.depthRangeView(), culled.oitSampler());
+            VkBindlessTable.setReserved(VkBindlessTable.SLOT_DEPTH_RANGE, culled, in.replay().oitSampler());
         }
-        return culled;
     }
 
     private void foldedStage(VkCommandBuffer cmd, OitMode mode, VkOitRenderer.ChainInputs in) {
@@ -516,7 +524,11 @@ final class VkWaveletOitChain extends VkOitChain {
         }
         #if MC < 26.3
         if (replay.fabulous() != null && replay.fabulous().hasAny()) {
-            foldedFabulous(cmd, mode, frame, replay.fabulous());
+            foldedLayers(cmd, mode, frame, replay.fabulous());
+        }
+        #else
+        if (in.hasInstanceOit() && ClassicSky.hasLayers()) {
+            foldedLayers(cmd, mode, frame);
         }
         #endif
     }
@@ -609,18 +621,28 @@ final class VkWaveletOitChain extends VkOitChain {
         VkContext.popLabel(cmd);
     }
 
-    #if MC < 26.3
-    private void foldedFabulous(VkCommandBuffer cmd, OitMode mode, VkOitRenderer.OitFrame frame, FabulousCaptures fab) {
+    private void foldedLayers(VkCommandBuffer cmd, OitMode mode, VkOitRenderer.OitFrame frame
+                              #if MC < 26.3 , FabulousCaptures fab #endif) {
         VkContext.pushLabel(cmd, "flywheel:vk/oit/fabulous/" + mode.name);
         boolean nonDepthRange = mode != OitMode.DEPTH_RANGE;
-        if (fab.hasClouds() || fab.hasItemLayer() || fab.hasParticleLayer()) {
+        #if MC < 26.3
+        boolean clouds = fab.hasClouds();
+        boolean weather = fab.hasWeather() && !OitConfig.exactFabulous();
+        boolean layers = clouds || weather || fab.hasItemLayer() || fab.hasParticleLayer();
+        #else
+        boolean clouds = ClassicSky.clouds();
+        boolean weather = ClassicSky.weather();
+        boolean layers = clouds || weather;
+        #endif
+        if (layers) {
             VkGraphicsPipeline pipeline = m.programs.oit().fabulous().layerFoldedPipeline(mode);
             VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
-            if (fab.hasClouds()) {
+            if (clouds) {
                 drawFoldedLayer(cmd, mode, frame, pipeline, nonDepthRange,
                         VkContext.imageView(framebuffer.cloudsColorView()),
                         VkContext.imageView(framebuffer.cloudsDepthView()));
             }
+            #if MC < 26.3
             if (fab.hasItemLayer()) {
                 drawFoldedLayer(cmd, mode, frame, pipeline, nonDepthRange,
                         VkContext.imageView(fab.itemLayerColor),
@@ -631,37 +653,40 @@ final class VkWaveletOitChain extends VkOitChain {
                         VkContext.imageView(fab.particleLayerColor),
                         VkContext.imageView(fab.particleLayerDepth));
             }
-        }
-        if (fab.hasWeather()) {
-            if (!OitConfig.exactFabulous()) {
-                VkGraphicsPipeline pipeline = m.programs.oit().fabulous().layerFoldedPipeline(mode);
-                VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
+            #endif
+            if (weather) {
                 drawFoldedLayer(cmd, mode, frame, pipeline, nonDepthRange,
                         VkContext.imageView(framebuffer.weatherColorView()),
                         VkContext.imageView(framebuffer.weatherDepthView()));
-            } else {
-                VkGraphicsPipeline pipeline = m.programs.oit().fabulous().weatherFoldedPipeline(mode);
-                VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
-                bindVertexBuffer(cmd, VkContext.buffer(fab.weatherVertices));
-                RenderSystem.AutoStorageIndexBuffer indices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
-                GpuBuffer indexGpu = indices.getBuffer(6 * (fab.rainColumns + fab.snowColumns));
-                int indexType = indices.type() == IndexType.SHORT ? VK10.VK_INDEX_TYPE_UINT16 : VK10.VK_INDEX_TYPE_UINT32;
-                VK10.vkCmdBindIndexBuffer(cmd, VkContext.buffer(indexGpu), 0L, indexType);
-
-                TextureManager textureManager = frame.textureManager();
-                drawFoldedWeatherRange(cmd, mode, frame, fab, pipeline,
-                        textureManager.getTexture(WeatherOitReplay.RAIN_LOCATION), 0, fab.rainColumns, nonDepthRange);
-                drawFoldedWeatherRange(cmd, mode, frame, fab, pipeline,
-                        textureManager.getTexture(WeatherOitReplay.SNOW_LOCATION), fab.rainColumns, fab.snowColumns,
-                        nonDepthRange);
             }
         }
+        #if MC < 26.3
+        if (fab.hasWeather() && OitConfig.exactFabulous()) {
+            VkGraphicsPipeline pipeline = m.programs.oit().fabulous().weatherFoldedPipeline(mode);
+            VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
+            bindVertexBuffer(cmd, VkContext.buffer(fab.weatherVertices));
+            RenderSystem.AutoStorageIndexBuffer indices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+            GpuBuffer indexGpu = indices.getBuffer(6 * (fab.rainColumns + fab.snowColumns));
+            int indexType = indices.type() == IndexType.SHORT ? VK10.VK_INDEX_TYPE_UINT16 : VK10.VK_INDEX_TYPE_UINT32;
+            VK10.vkCmdBindIndexBuffer(cmd, VkContext.buffer(indexGpu), 0L, indexType);
+
+            TextureManager textureManager = frame.textureManager();
+            drawFoldedWeatherRange(cmd, mode, frame, fab, pipeline,
+                    textureManager.getTexture(WeatherLayer.RAIN), 0, fab.rainColumns, nonDepthRange);
+            drawFoldedWeatherRange(cmd, mode, frame, fab, pipeline,
+                    textureManager.getTexture(WeatherLayer.SNOW), fab.rainColumns, fab.snowColumns,
+                    nonDepthRange);
+        }
+        #endif
         VkContext.popLabel(cmd);
     }
 
     private void drawFoldedLayer(VkCommandBuffer cmd, OitMode mode, VkOitRenderer.OitFrame frame,
                                  VkGraphicsPipeline pipeline,
                                  boolean nonDepthRange, long colorView, long depthView) {
+        #if MC >= 26.3
+        m.writer.uniform(16, frame.projection());
+        #endif
         m.writer.sampler(29, colorView, frame.oitSampler());
         m.writer.sampler(30, depthView, frame.oitSampler());
         if (nonDepthRange) {
@@ -671,6 +696,7 @@ final class VkWaveletOitChain extends VkOitChain {
         VK10.vkCmdDraw(cmd, 3, 1, 0, 0);
     }
 
+    #if MC < 26.3
     private void drawFoldedWeatherRange(VkCommandBuffer cmd, OitMode mode, VkOitRenderer.OitFrame frame,
                                         FabulousCaptures fab,
                                         VkGraphicsPipeline pipeline, GameTexture texture, int startColumn,

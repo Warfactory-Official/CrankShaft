@@ -1,18 +1,20 @@
 package dev.engine_room.flywheel.lib.task;
 
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 public final class Synchronizer implements Runnable {
-    private final AtomicInteger countDown;
+    private static final AtomicIntegerFieldUpdater<Synchronizer> REMAINING =
+            AtomicIntegerFieldUpdater.newUpdater(Synchronizer.class, "countDown");
+    private volatile int countDown;
     private final Runnable onCompletion;
 
     public Synchronizer(int countDown, Runnable onCompletion) {
-        this.countDown = new AtomicInteger(countDown);
+        this.countDown = countDown;
         this.onCompletion = onCompletion;
     }
 
     public void decrementAndEventuallyRun() {
-        if (countDown.decrementAndGet() == 0) {
+        if (REMAINING.decrementAndGet(this) == 0) {
             onCompletion.run();
         }
     }

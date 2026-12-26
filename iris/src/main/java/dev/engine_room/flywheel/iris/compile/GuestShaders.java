@@ -12,8 +12,10 @@ import dev.engine_room.flywheel.backend.FlwBackend;
 import dev.engine_room.flywheel.backend.compile.FlwPrograms;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
 import dev.engine_room.flywheel.backend.compile.component.BufferTextureInstanceComponent;
+import dev.engine_room.flywheel.backend.compile.component.HeapComponent;
 import dev.engine_room.flywheel.backend.compile.component.InstanceStructComponent;
 import dev.engine_room.flywheel.backend.compile.component.SsboInstanceComponent;
+import dev.engine_room.flywheel.backend.compile.component.StructComponent;
 import dev.engine_room.flywheel.backend.compile.component.UberInstanceComponent;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticDraw;
@@ -310,21 +312,23 @@ public final class GuestShaders {
         return early && depthTested ? Capture.EARLY : Capture.TESTED;
     }
 
-    /**
-     * One state of {@code material} per depth test and depth write class {@link #capture} tells apart; any material of
-     * a registered variant may draw any class.
-     */
-    static List<Material> depthStates(Material material) {
-        List<Material> states = new ArrayList<>(4);
-        for (DepthTest test : new DepthTest[]{DepthTest.LEQUAL, DepthTest.ALWAYS}) {
-            for (boolean depthWrite : new boolean[]{true, false}) {
-                WriteMask mask = material.writeMask().color() ? depthWrite ? WriteMask.COLOR_DEPTH : WriteMask.COLOR
-                        : depthWrite ? WriteMask.DEPTH : null;
-                if (mask != null)
-                    states.add(SimpleMaterial.builder().copyFrom(material).depthTest(test).writeMask(mask));
-            }
+    record DepthState(DepthTest test, WriteMask mask) {
+        Material apply(Material material) {
+            return SimpleMaterial.builder().copyFrom(material).depthTest(test).writeMask(mask);
         }
-        return states;
+    }
+
+    private static final DepthState[] COLOR_STATES = {
+            new DepthState(DepthTest.LEQUAL, WriteMask.COLOR_DEPTH), new DepthState(DepthTest.LEQUAL, WriteMask.COLOR),
+            new DepthState(DepthTest.ALWAYS, WriteMask.COLOR_DEPTH), new DepthState(DepthTest.ALWAYS, WriteMask.COLOR)
+    };
+    private static final DepthState[] DEPTH_ONLY_STATES = {
+            new DepthState(DepthTest.LEQUAL, WriteMask.DEPTH), new DepthState(DepthTest.ALWAYS, WriteMask.DEPTH)
+    };
+
+    /** All depth classes {@link #capture} tells apart for this registered variant. */
+    static DepthState[] depthStates(Material material) {
+        return material.writeMask().color() ? COLOR_STATES : DEPTH_ONLY_STATES;
     }
 
     /**
@@ -449,17 +453,22 @@ public final class GuestShaders {
         boolean frozen = staticGeometry || key.farLayer();
         // Frozen casters and retained layers carry no instance clip plane.
         int clipDistances = frozen ? 0 : key.clip().distances;
+        boolean heapHistory = false;
         List<SourceComponent> body = new ArrayList<>();
         if (!frozen && key.indirect() && !key.crumbling()) {
             List<InstanceType<?>> types = InstanceTypeIds.snapshot().types();
+            boolean structs = GuestHeap.fits(pipeline);
             body.add(FlwPrograms.SOURCES.get(DRAW_COMMAND));
             body.add(FlwPrograms.SOURCES.get(MATRICES));
-            body.add(new UberInstanceComponent(types, FlwPrograms.SOURCES));
+            body.add(new UberInstanceComponent(types, FlwPrograms.SOURCES, structs));
             if (history) {
-                body.add(UberInstanceComponent.history(types, BufferBindings.HISTORY_INSTANCE, STATIC_GEOMETRY));
+                body.add(UberInstanceComponent.history(types, BufferBindings.HISTORY_INSTANCE, STATIC_GEOMETRY, structs));
+                heapHistory = structs && HeapComponent.readBy(types);
             }
         } else if (!frozen) {
             InstanceType<?> type = Objects.requireNonNull(key.type());
+            heapHistory = history && !type.structs().isEmpty();
+            body.addAll(StructComponent.of(type.structs(), HeapComponent.DRAW));
             body.add(new InstanceStructComponent(type));
             body.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.vertexShader())));
             body.add(#if MC >= 26.3 new SsboInstanceComponent(type) #else key.indirect()
@@ -507,10 +516,11 @@ public final class GuestShaders {
         }
         #if MC >= 26.3
         if (key.bindless()) {
-            if (geometry != null || tessControl != null || tessEval != null) return null;
-            GuestAlbedoTable.Conversion table = GuestAlbedoTable.convert(vertex, fragment);
+            if (tessControl != null || tessEval != null || geometry != null && !shadow) return null;
+            var table = GuestAlbedoTable.convert(vertex, geometry, fragment);
             if (table == null) return null;
             vertex = table.vertex();
+            geometry = table.geometry();
             fragment = table.fragment();
             Map<String, String> assignments = new LinkedHashMap<>(table.assignments());
             assignments.putAll(albedo);
@@ -523,7 +533,7 @@ public final class GuestShaders {
                 !frozen && !contract && !key.crumbling() && !emissive && key.role() != PackRole.GLINT
                         ? source.getParent().getPackDirectives() : null, contract, oit != null, proxy, emissive,
                 emissive && ((IrisRenderingPipelineAccessor) pipeline).flywheel$pack().flywheel$deferredEmissive(),
-                visibleInstances, velocity, history, frozen, clipDistances);
+                visibleInstances, velocity, history, heapHistory, frozen, clipDistances);
         SourceComponent entry = vertexEntry(inputs, particleHandoff ? HANDOFF_INPUT_SOURCES : INPUT_SOURCES, albedo,
                 key.sortedBlendPass(), key.farLayer() && !particleHandoff, clipDistances > 0);
         String vertexStage = stage(library.directives(), List.of(), name, vertex, library.components().andThen(ctx -> {
@@ -804,12 +814,12 @@ public final class GuestShaders {
 
     /**
      * {@code velocity}: compute {@code _flw_guestVelocity}; {@code history}: from the previous frame's instances and
-     * embedding poses, else from this frame's (camera motion only).
+     * embedding poses, else from this frame's (camera motion only); {@code heapHistory}: and from its compute heap.
      */
     private static Library library(List<SourceComponent> body, ProgramKey key, @Nullable PackDirectives vertexLight,
                                    boolean contract, boolean oit, boolean proxy, boolean emissive, boolean emissivePeak,
-                                   boolean visibleInstances, boolean velocity, boolean history, boolean frozen,
-                                   int clipDistances) {
+                                   boolean visibleInstances, boolean velocity, boolean history, boolean heapHistory,
+                                   boolean frozen, int clipDistances) {
         boolean crumbling = key.crumbling();
         boolean indirect = key.indirect();
         Consumer<Compilation> directives = ctx -> {
@@ -855,10 +865,11 @@ public final class GuestShaders {
                 ctx.define("_FLW_PREV_MATRICES_BINDING", Integer.toString(BufferBindings.HISTORY_MATRICES));
                 ctx.define("_FLW_PREV_MOVED_BINDING", Integer.toString(BufferBindings.HISTORY_MOVED));
                 // An indirect uber program asks _flw_timeAnimatedUber for its instance types instead.
-                if (key.timeAnimated()
-                        || (crumbling || !indirect) && Objects.requireNonNull(key.type()).timeAnimated()) {
+                if (key.timeAnimated() || (crumbling || !indirect) && (heapHistory
+                        || Objects.requireNonNull(key.type()).timeAnimated())) {
                     ctx.define("_FLW_GUEST_TIME_ANIMATED");
                 }
+                if (heapHistory) ctx.define("_FLW_GUEST_PREV_HEAP");
             }
             if (contract) {
                 ctx.define("_FLW_GUEST_CONTRACT");
@@ -919,7 +930,7 @@ public final class GuestShaders {
             roots.add(FlwPrograms.SOURCES.get(SORTED_BLEND_VERTEX));
         }
         return new Library(directives, ctx -> {
-            ShaderAssembly.appendComponents(ctx, roots);
+            ShaderAssembly.appendComponents(ctx, heapHistory ? HeapHistory.of(roots) : roots);
             if (key.farLayer()) {
                 FarLayerGuestShaders.vertex(ctx, key.role() == PackRole.ADDITIVE);
                 return;
@@ -1205,12 +1216,17 @@ public final class GuestShaders {
     static Map<Integer, String> demoteOutputs(TranslationUnit tree, Root root) {
         Map<Integer, String> outputs = new HashMap<>();
         outputs(tree).forEach((location, typed) -> {
-            outputs.put(location, typed.getMembers()
-                                       .getFirst()
-                                       .getName()
-                                       .getName());
-            typed.getType()
-                 .setTypeQualifier(null);
+            String name = typed.getMembers().getFirst().getName().getName();
+            // Compat with Super Duper Vanilla: the pack writes vec3 material targets. Keep the original
+            // variables for its assignments and widen only the reads by the RGBA accumulators.
+            String value = switch (ASTPrinter.printSimple(typed.getType().getTypeSpecifier()).strip()) {
+                case "float" -> "vec4(" + name + ", 0.0, 0.0, 1.0)";
+                case "vec2" -> "vec4(" + name + ", 0.0, 1.0)";
+                case "vec3" -> "vec4(" + name + ", 1.0)";
+                default -> name;
+            };
+            outputs.put(location, value);
+            typed.getType().setTypeQualifier(null);
         });
         root.rename("main", "_flw_irisMain");
         return outputs;

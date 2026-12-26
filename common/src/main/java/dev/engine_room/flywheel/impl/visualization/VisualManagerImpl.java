@@ -7,6 +7,7 @@ import dev.engine_room.flywheel.api.visualization.VisualManager;
 import dev.engine_room.flywheel.api.visualization.VisualizationContext;
 import dev.engine_room.flywheel.impl.visualization.storage.Storage;
 import dev.engine_room.flywheel.impl.visualization.storage.Transaction;
+import dev.engine_room.flywheel.lib.task.IfElsePlan;
 import dev.engine_room.flywheel.lib.task.SimplePlan;
 import it.unimi.dsi.fastutil.longs.LongSet;
 
@@ -71,14 +72,22 @@ public class VisualManagerImpl<T, S extends Storage<T>> implements VisualManager
     }
 
     public Plan<DynamicVisual.Context> framePlan(VisualizationContext visualizationContext) {
-        return SimplePlan.<DynamicVisual.Context>of(
-                                 context -> processQueue(visualizationContext, context.partialTick()))
-                         .then(storage.framePlan());
+        var drain = SimplePlan.<DynamicVisual.Context>of(
+                context -> processQueue(visualizationContext, context.partialTick()));
+        return drainBefore(drain, storage.framePlan());
     }
 
     public Plan<TickableVisual.Context> tickPlan(VisualizationContext visualizationContext) {
-        return SimplePlan.<TickableVisual.Context>of(_ -> processQueue(visualizationContext, 1))
-                         .then(storage.tickPlan());
+        var drain = SimplePlan.<TickableVisual.Context>of(_ -> processQueue(visualizationContext, 1));
+        return drainBefore(drain, storage.tickPlan());
+    }
+
+    private <C> Plan<C> drainBefore(Plan<C> drain, Plan<C> update) {
+        // As with a final null poll, offers after an empty observation stay queued for the next frame or tick.
+        return IfElsePlan.<C>on(this::hasQueuedTransactions)
+                         .ifTrue(drain.then(update))
+                         .ifFalse(update)
+                         .plan();
     }
 
     public void onLightUpdate(long section) {

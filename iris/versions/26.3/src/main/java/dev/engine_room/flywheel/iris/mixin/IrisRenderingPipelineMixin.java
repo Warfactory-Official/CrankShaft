@@ -1,5 +1,8 @@
 package dev.engine_room.flywheel.iris.mixin;
 
+#if MC >= 26.4
+import dev.engine_room.flywheel.iris.IrisPassDescriptors;
+#endif
 import dev.engine_room.flywheel.iris.compile.ParticleFlattenTargets;
 import dev.engine_room.flywheel.iris.compile.GuestOit;
 import dev.engine_room.flywheel.iris.compile.GuestPipelines;
@@ -37,6 +40,15 @@ abstract class IrisRenderingPipelineMixin {
         ParticleFlattenTargets.registerSamplers((IrisRenderingPipeline) (Object) this);
     }
 
+    #if MC >= 26.4
+    // Iris recalculates the swap passes when the size or depth target changes.
+    @Inject(method = "beginLevelRendering", at = @At(value = "INVOKE",
+            target = "Lnet/irisshaders/iris/pipeline/FinalPassRenderer;recalculateSwapPassSize()V"))
+    private void flywheel$discardResizedPasses(CallbackInfo _) {
+        IrisPassDescriptors.clear();
+    }
+    #endif
+
     @Inject(method = "destroy", at = @At("HEAD"))
     private void flywheel$releaseGuestPrograms(CallbackInfo _) {
         GuestPipelines.release((IrisRenderingPipeline) (Object) this);
@@ -45,5 +57,8 @@ abstract class IrisRenderingPipelineMixin {
         ParticleFlattenTargets.release((IrisRenderingPipeline) (Object) this);
         GuestWarmup.released((IrisRenderingPipeline) (Object) this);
         PhotonSharedMemory.clear();
+        #if MC >= 26.4
+        IrisPassDescriptors.clear();
+        #endif
     }
 }

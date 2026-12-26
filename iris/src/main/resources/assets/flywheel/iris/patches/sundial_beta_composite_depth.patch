@@ -1,0 +1,53 @@
+diff --git a/programs/composite/Composite2.frag b/programs/composite/Composite2.frag
+--- a/programs/composite/Composite2.frag
++++ b/programs/composite/Composite2.frag
+@@ -40,2 +40,2 @@
+-        waterDepth += float(waterDepth == 1.0) * getLodDepthWater(texcoord);
+-        solidDepth += float(solidDepth == 1.0) * getLodDepthSolid(texcoord);
++        waterDepth += float(waterDepth == 0.0) * (getLodDepthWater(texcoord) - 1.0);
++        solidDepth += float(solidDepth == 0.0) * (getLodDepthSolid(texcoord) - 1.0);
+@@ -54,1 +54,1 @@
+-    if (waterDepth < solidDepth) {
++    if (waterDepth > solidDepth) {
+diff --git a/programs/composite/Composite3.frag b/programs/composite/Composite3.frag
+--- a/programs/composite/Composite3.frag
++++ b/programs/composite/Composite3.frag
+@@ -18,1 +18,1 @@
+-    if (depth < getSolidDepth(texcoord) && originData.w > 0.0025)
++    if (depth > getSolidDepth(texcoord) && originData.w > 0.0025)
+diff --git a/programs/composite/Composite4.frag b/programs/composite/Composite4.frag
+--- a/programs/composite/Composite4.frag
++++ b/programs/composite/Composite4.frag
+@@ -18,1 +18,1 @@
+-    if (depth < getSolidDepth(texcoord) && originData.w > 0.0025) {
++    if (depth > getSolidDepth(texcoord) && originData.w > 0.0025) {
+diff --git a/programs/composite/Composite5.frag b/programs/composite/Composite5.frag
+--- a/programs/composite/Composite5.frag
++++ b/programs/composite/Composite5.frag
+@@ -32,1 +32,1 @@
+-        if (waterDepth < texelFetch(depthtex1, texel, 0).r) {
++        if (waterDepth > texelFetch(depthtex1, texel, 0).r) {
+@@ -48,1 +48,1 @@
+-        if (waterDepth == 1.0) {
++        if (waterDepth == 0.0) {
+@@ -51,1 +51,1 @@
+-            waterDepth += 1.0;
++            waterDepth -= 1.0;
+@@ -57,1 +57,1 @@
+-    waterDepth -= float(waterDepth > 1.0);
++    waterDepth += float(waterDepth < 0.0);
+@@ -60,1 +60,1 @@
+-    float waterViewDepth = mix(waterViewDepthNoLimit, 114514.0, step(0.999999, waterDepth));
++    float waterViewDepth = mix(waterViewDepthNoLimit, 114514.0, step(waterDepth, 1e-6));
+@@ -70,1 +70,1 @@
+-            if (waterDepth > 0.999999) {
++            if (waterDepth < 1e-6) {
+@@ -79,1 +79,1 @@
+-                    float isSky = step(0.999999, waterDepth);
++                    float isSky = step(waterDepth, 1e-6);
+diff --git a/programs/composite/Composite6.frag b/programs/composite/Composite6.frag
+--- a/programs/composite/Composite6.frag
++++ b/programs/composite/Composite6.frag
+@@ -30,1 +30,1 @@
+-                if (waterDepth == 1.0) {
++                if (waterDepth == 0.0) {

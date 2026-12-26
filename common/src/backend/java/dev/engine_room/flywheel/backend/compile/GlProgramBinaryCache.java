@@ -1,7 +1,11 @@
 package dev.engine_room.flywheel.backend.compile;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import dev.engine_room.flywheel.api.backend.BackendManager;
+import dev.engine_room.flywheel.backend.Backends;
 import dev.engine_room.flywheel.backend.FlwBackend;
+import dev.engine_room.flywheel.backend.gl.Driver;
+import dev.engine_room.flywheel.backend.gl.GlCompat;
 import net.minecraft.client.Minecraft;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.opengl.GL;
@@ -50,10 +54,17 @@ public final class GlProgramBinaryCache {
     }
 
     /**
-     * The program's binary key, or null when this context cannot load binaries.
+     * The program's binary key, or null when this context cannot load binaries or links better without.
      */
     public static @Nullable String key(int[] types, String[] sources, String[] attributes) {
-        return available() ? digest(types, sources, attributes) : null;
+        return !finishesLate() && available() ? digest(types, sources, attributes) : null;
+    }
+
+    // NVIDIA compiles a program loaded from a binary at its first draw or dispatch, on the render thread; one linked
+    // from source is complete. Backends whose programs multiply by instance type or shaderpack target have too many to
+    // link at every start.
+    private static boolean finishesLate() {
+        return GlCompat.DRIVER == Driver.NVIDIA && BackendManager.currentBackend() == Backends.INDIRECT;
     }
 
     public static String digest(int[] types, String[] sources, String[] attributes) {

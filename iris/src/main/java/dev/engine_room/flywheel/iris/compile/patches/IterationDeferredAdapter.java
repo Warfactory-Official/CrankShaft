@@ -27,6 +27,7 @@ import java.util.stream.Collectors;
 import static dev.engine_room.flywheel.iris.compile.patches.ShaderDeclarations.uniform;
 
 final class IterationDeferredAdapter implements DeferredOitAdapter {
+    private static final String[] COMPUTE_PASSES = {"begin99", "composite1", "composite49", "composite49_a"};
     private static final DeferredPoolSpec POOL = new DeferredPoolSpec(2, 3, 7, 16, 1 << 16, 1 << 18, 16);
 
     private static String captureMaterial(String source) {
@@ -43,7 +44,7 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
                                                            CompoundStatement.class)
                                                    .getStatements().add(parser.parseStatement(root,
                                           "_flw_waterDepth = vec2(parallaxWaterDist, waterDist);")));
-            inject(tree, parser, DeferredOitProfile.resource("iteration_layers.glsl")
+            inject(tree, parser, DeferredOitProfile.independentNodes("iteration_layers.glsl")
                     + DeferredOitProfile.resource("iteration_materials.glsl"));
             inject(tree, parser, DeferredOitProfile.snapshot(POOL.snapshotBinding()), ASTInjectionPoint.END);
             DeferredCaptureAllocator.coalesce(tree, parser);
@@ -73,7 +74,7 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
             uniform(tree, root, parser, "sampler2D", "depthtex1");
             uniform(tree, root, parser, "vec2", "screenSize");
             boolean interlock = additive && !early && DeferredLightDemand.simpleInterlock();
-            String layers = DeferredOitProfile.resource("iteration_layers.glsl");
+            String layers = DeferredOitProfile.independentNodes("iteration_layers.glsl");
             inject(tree, parser, layers.replace("buffer FlwHeads",
                     interlock ? "coherent buffer FlwHeads" : "buffer FlwHeads"));
             inject(tree, parser, DeferredOitProfile.snapshot(POOL.snapshotBinding()), ASTInjectionPoint.END);
@@ -108,7 +109,8 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
             }
             uniform(tree, root, parser, "sampler2D", "pixelData2D");
             inject(tree, parser,
-                    DeferredOitProfile.independentNodeAccess(DeferredOitProfile.resource("iteration_layers.glsl"))
+                    DeferredOitProfile.independentNodes("iteration_layers.glsl")
+                            + IterationDeferredPatch.LIGHT_HEAD_TEST
                             + DeferredOitProfile.resource("iteration_light_resolve.glsl"));
             var statements = tree.getOneMainDefinitionBody().getStatements();
             int unlit = -1;
@@ -125,7 +127,8 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
             String body = old.stream().map(ASTPrinter::printSimple).collect(Collectors.joining());
             old.forEach(Statement::detachAndDelete);
             String resolve = "if (!flw_oitActive || flw_overflow != 0u || !flw_ownLightSplit(texelCoord, uvec2(screenSize))) {" + body
-                    + "} else {color = flw_resolveLight(color, texelCoord, _FLW_REVERSED_DEPTH ? 1.0 : 0.0, " + front
+                    + "} else if (flw_hasIterationLight(texelCoord, uvec2(screenSize))) {"
+                    + " color = flw_resolveLight(color, texelCoord, _FLW_REVERSED_DEPTH ? 1.0 : 0.0, " + front
                     + ", uvec2(screenSize)); }";
             if (SortedBillboardBlend.enabled()) {
                 uniform(tree, root, parser, "sampler2D", "colortex19");
@@ -185,7 +188,7 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
             String dir = path.substring(0, path.length() - "gbuffers_water.fsh".length());
             // Placeholders for the layer programs, generated once the pack's depth convention is known, and for
             // IterationRearReflection, generated from the specular pass.
-            for (String program : List.of("begin99", "composite1", "composite49", "composite49_a")) {
+            for (String program : COMPUTE_PASSES) {
                 AbsolutePackPath target = AbsolutePackPath.fromAbsolutePath(dir + program + ".csh");
                 if (present.contains(target.getPathString()))
                     throw new IllegalStateException("Layer stage is occupied: " + target);
@@ -248,11 +251,11 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
                         + " flw_heads[flw_summary + 4u * flw_stride] = floatBitsToUint(flw_lightFarthest);"
                         + " flw_heads[flw_pixel] |= FLW_LIGHT_UNSORTED; } else if (flw_length > 0u) {"));
         // Rear layers resolve back to front: material lists run farthest first.
-        source = source.replace("_FLW_MATERIAL_SORT", sort.replace("flw_heads", "flw_materialHeads")
-                                                          .replace("flw_layerBefore(flw_left, flw_right)",
-                                                                  "flw_materialBefore(flw_right, flw_left)")
-                                                          .replace("_FLW_SORT_COUNTS_LAYERS", "true")
-                                                          .replace("_FLW_SORT_LAYER_BIAS", "1u"));
+        String materials = sort.replace("flw_heads", "flw_materialHeads")
+                               .replace("flw_layerBefore(flw_left, flw_right)", "flw_materialBefore(flw_right, flw_left)")
+                               .replace("_FLW_SORT_COUNTS_LAYERS", "true")
+                               .replace("_FLW_SORT_LAYER_BIAS", "1u");
+        source = source.replace("_FLW_MATERIAL_SORT", RearReflectionTiles.ITERATION.collect(materials));
         if (Boolean.parseBoolean(System.getProperty("crankshaft.iris.relaxedSortNodes", "true"))) {
             String declaration = "coherent buffer FlwNodes";
             if (!source.contains(declaration))
@@ -272,7 +275,8 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
                 bufferObject.3 = 144
                 bufferObject.6 = 4 true 1.0 1.0
                 bufferObject.7 = 4 true 1.0 1.0
-                """ + (SortedBillboardBlend.enabled() ? "bufferObject.8 = 516\n" : "");
+                """ + RearReflectionTiles.ITERATION.properties()
+                + (SortedBillboardBlend.enabled() ? "bufferObject.8 = 516\n" : "");
     }
 
     @Override
@@ -286,7 +290,8 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
     public Map<String, String> fragments(ProgramSet programs, Map<ContractProgram, ProgramSource> contracts) {
         boolean reversed = programs.getPack().flywheel$nativeDepth();
         Map<String, String> result = new HashMap<>();
-        result.put("begin99.csh", layerProgram("iteration_layer_clear.comp"));
+        result.put("begin99.csh", layerProgram("iteration_layer_clear.comp")
+                .replace("_FLW_REAR_CLEAR", RearReflectionTiles.ITERATION.clear()));
         result.put("composite1.csh", sortCompute());
         ProgramSource water = programs.get(ProgramId.Water).orElseThrow();
         result.put(water.getName(), captureMaterial(water.getFragmentSource().orElseThrow()));
@@ -294,15 +299,14 @@ final class IterationDeferredAdapter implements DeferredOitAdapter {
         result.put(translucent.getName(), captureMaterial(translucent.getFragmentSource().orElseThrow()));
         ProgramSource unlit = contracts.get(ContractProgram.GBUFFERS_UNLIT_TRANSLUCENT);
         result.put(unlit.getName(), capture(unlit.getFragmentSource().orElseThrow(), false, false));
-        for (ContractProgram id : List.of(ContractProgram.GBUFFERS_ADDITIVE,
-                ContractProgram.GBUFFERS_NATIVE_ADDITIVE, ContractProgram.GBUFFERS_NATIVE_ADDITIVE_COLOR)) {
+        for (ContractProgram id : DeferredOitProfile.ADDITIVE_PROGRAMS) {
             ProgramSource source = contracts.get(id);
             result.put(source.getName(), capture(source.getFragmentSource().orElseThrow(), true,
                     id != ContractProgram.GBUFFERS_ADDITIVE));
         }
         ProgramSource specular = programs.getComposite(ProgramArrayId.Composite)[42];
         if (specular == null) throw new UnsupportedOperationException("Iteration specular tracing pass is missing");
-        for (int index : new int[]{50, 51}) {
+        for (int index = 50; index <= 51; index++) {
             ProgramSource source = programs.getComposite(ProgramArrayId.Composite)[index];
             if (source.getDirectives().getViewportScale().scale() != 1) {
                 throw new UnsupportedOperationException("Iteration light layers require the full-resolution viewport");

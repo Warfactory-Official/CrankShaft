@@ -99,7 +99,10 @@ public enum DeferredOitProfile {
         }
     }
 
-    static String independentNodeAccess(String source) {
+    // Capture reserves distinct slots. Each sort invocation owns a pixel's list. Rear tracing and filtering
+    // write only their own slots and read neighbours' completed, disjoint fields. The pass barriers publish them.
+    static String independentNodes(String name) {
+        String source = resource(name);
         return Boolean.parseBoolean(System.getProperty("crankshaft.iris.relaxedLayerNodes", "true"))
                 ? source.replace("coherent buffer FlwNodes", "buffer FlwNodes") : source;
     }
@@ -111,6 +114,9 @@ public enum DeferredOitProfile {
     public String storageProperties() {
         return adapter.storageProperties();
     }
+
+    static final ContractProgram[] ADDITIVE_PROGRAMS = {ContractProgram.GBUFFERS_ADDITIVE,
+            ContractProgram.GBUFFERS_NATIVE_ADDITIVE, ContractProgram.GBUFFERS_NATIVE_ADDITIVE_COLOR};
 
     public int[] storageBindings() {
         return adapter.storageBindings();

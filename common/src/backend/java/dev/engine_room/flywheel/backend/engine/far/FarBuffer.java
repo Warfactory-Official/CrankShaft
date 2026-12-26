@@ -90,8 +90,11 @@ public final class FarBuffer implements FarGpu.Buffer {
 
     @Override
     public void clear(int value) {
-        GL45C.glClearNamedBufferData(handle, GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT,
-                new int[]{value});
+        try (var stack = MemoryStack.stackPush()) {
+            long data = stack.nmalloc(4, 4);
+            MemoryUtil.memPutInt(data, value);
+            GL45C.nglClearNamedBufferData(handle, GL30C.GL_R32UI, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT, data);
+        }
     }
 
     @Override

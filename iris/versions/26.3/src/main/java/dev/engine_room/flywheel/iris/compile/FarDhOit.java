@@ -183,7 +183,7 @@ public final class FarDhOit {
         var oit = GuestOit.get(parent, GuestOit.Slot.DH);
         if (oit == null) return null;
         var water = new FarDhOit(parent, null);
-        for (var pass : OitPass.values()) {
+        for (var pass : OitPass.VALUES) {
             if (pass == OitPass.COEFFICIENTS && !oit.hasCoefficients()) continue;
             var variant = new Variant(parent, source, oit.spec(pass));
             water.passes.put(pass, new Pass(variant.build(compat, parent, source, translucent), variant.host));
@@ -227,7 +227,10 @@ public final class FarDhOit {
      */
     public static boolean take(List<IrisDhProgram.Draw> batch) {
         if (recording == null) return false;
-        recording.draws.addAll(batch);
+        var draws = recording.draws;
+        for (int i = 0, count = batch.size(); i < count; i++) {
+            draws.add(batch.get(i));
+        }
         return true;
     }
 

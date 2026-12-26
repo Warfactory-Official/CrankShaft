@@ -5,6 +5,7 @@ import dev.engine_room.flywheel.api.task.TaskExecutor;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 
 /**
  * A plan that executes a dynamic list of plans in parallel.
@@ -30,6 +31,28 @@ public final class PlanMap<K, C> implements SimplyComposedPlan<C> {
             keys.remove(index);
             values.remove(index);
         }
+    }
+
+    /** Remove matching plans in a single pass, preserving the order of the remaining keys and plans. */
+    public void removeIf(Predicate<? super K> predicate) {
+        int write = 0;
+        for (int read = 0; read < keys.size(); read++) {
+            K key = keys.get(read);
+            if (predicate.test(key)) continue;
+            if (write != read) {
+                keys.set(write, key);
+                values.set(write, values.get(read));
+            }
+            write++;
+        }
+        while (keys.size() > write) {
+            keys.removeLast();
+            values.removeLast();
+        }
+    }
+
+    public boolean isEmpty() {
+        return values.isEmpty();
     }
 
     public void clear() {

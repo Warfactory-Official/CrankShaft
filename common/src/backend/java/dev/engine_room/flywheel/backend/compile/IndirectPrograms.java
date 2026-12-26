@@ -1,7 +1,7 @@
 package dev.engine_room.flywheel.backend.compile;
 
 import com.google.common.collect.ImmutableList;
-import dev.engine_room.flywheel.api.instance.GpuSimulation;
+import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.backend.FlwBackend;
 import dev.engine_room.flywheel.backend.compile.component.UberCullComponent;
 import dev.engine_room.flywheel.backend.compile.core.CompilationHarness;
@@ -49,9 +49,10 @@ public class IndirectPrograms extends AtomicReferenceCounted {
 
     private static final Compile<InstanceTypeIds.Snapshot> CULL = new Compile<>();
     private static final Compile<InstanceTypeIds.Snapshot> SHADOW_CULL = new Compile<>();
+    private static final Compile<InstanceType<?>> SORTED_MERGE = new Compile<>();
+    private static final Identifier SORTED_MERGE_MAIN = ResourceUtil.rl("internal/sorted_merge.comp");
+    private static final Identifier SORTED_BATCHES = ResourceUtil.rl("internal/sorted_batches.comp");
     private static final Compile<Identifier> UTIL = new Compile<>();
-    private static final Compile<GpuProgramKey> GPU = new Compile<>();
-
 
     @Nullable
     private static IndirectPrograms instance;
@@ -61,9 +62,10 @@ public class IndirectPrograms extends AtomicReferenceCounted {
     private final CompilationHarness<InstanceTypeIds.Snapshot> cullingPass2;
     private final CompilationHarness<InstanceTypeIds.Snapshot> cullingFrustum;
     private final CompilationHarness<Identifier> utils;
-    private final CompilationHarness<GpuProgramKey> gpu;
+    private final GlComputePrograms compute;
     private final CompilationHarness<InstanceTypeIds.Snapshot> cullingShadow;
     private final ProgramVersions<InstanceTypeIds.Snapshot> shadowCull;
+    private final CompilationHarness<InstanceType<?>> sortedMerging;
     private final @Nullable GlMeshTerrainPrograms meshTerrain;
     private final ProgramVersions<InstanceTypeIds.Snapshot> cull = new ProgramVersions<>(
             new ProgramVersions.Tracker<>() {
@@ -87,29 +89,46 @@ public class IndirectPrograms extends AtomicReferenceCounted {
     private IndirectPrograms(CompilationHarness<InstanceTypeIds.Snapshot> culling,
                              CompilationHarness<InstanceTypeIds.Snapshot> cullingPass2,
                              CompilationHarness<InstanceTypeIds.Snapshot> cullingFrustum,
-                             CompilationHarness<Identifier> utils, CompilationHarness<GpuProgramKey> gpu,
-                             CompilationHarness<InstanceTypeIds.Snapshot> cullingShadow) {
+                             CompilationHarness<Identifier> utils, GlComputePrograms compute,
+                             CompilationHarness<InstanceTypeIds.Snapshot> cullingShadow,
+                             CompilationHarness<InstanceType<?>> sortedMerging) {
         this.culling = culling;
         this.cullingPass2 = cullingPass2;
         this.cullingFrustum = cullingFrustum;
         this.utils = utils;
-        this.gpu = gpu;
+        this.compute = compute;
         this.cullingShadow = cullingShadow;
-        shadowCull = new ProgramVersions<>(new ProgramVersions.Tracker<>() {
+        this.sortedMerging = sortedMerging;
+        shadowCull = versions(cullingShadow);
+        meshTerrain = meshTerrainFactory != null && GlCompat.SUPPORTS_TERRAIN_MESH ? meshTerrainFactory.apply(this)
+                : null;
+    }
+
+    private static ProgramVersions<InstanceTypeIds.Snapshot> versions(
+            CompilationHarness<InstanceTypeIds.Snapshot> harness) {
+        return new ProgramVersions<>(new ProgramVersions.Tracker<>() {
             @Override
             public ProgramVersions.State state(InstanceTypeIds.Snapshot snapshot) {
-                return cullingShadow.ready(snapshot) ? ProgramVersions.State.PUBLISHED
-                        : cullingShadow.pending(snapshot) ? ProgramVersions.State.PENDING
+                return harness.ready(snapshot) ? ProgramVersions.State.PUBLISHED
+                        : harness.pending(snapshot) ? ProgramVersions.State.PENDING
                         : ProgramVersions.State.ABSENT;
             }
 
             @Override
             public void release(InstanceTypeIds.Snapshot snapshot) {
-                cullingShadow.release(snapshot);
+                harness.release(snapshot);
             }
         });
-        meshTerrain = meshTerrainFactory != null && GlCompat.SUPPORTS_TERRAIN_MESH ? meshTerrainFactory.apply(this)
-                : null;
+    }
+
+    // The newest published version, null before the first; requests the current snapshot's.
+    private static InstanceTypeIds.@Nullable Snapshot select(ProgramVersions<InstanceTypeIds.Snapshot> versions,
+                                                             CompilationHarness<InstanceTypeIds.Snapshot> harness) {
+        InstanceTypeIds.Snapshot current = InstanceTypeIds.snapshot();
+        return versions.select(new ProgramGeneration(current.types().size(), 0, 0), current, snapshot -> {
+            harness.request(snapshot);
+            return snapshot;
+        });
     }
 
     /**
@@ -142,7 +161,7 @@ public class IndirectPrograms extends AtomicReferenceCounted {
         return extensions.build();
     }
 
-    private static List<String> getComputeExtensions(GlslVersion glslVersion) {
+    static List<String> getComputeExtensions(GlslVersion glslVersion) {
         var extensions = ImmutableList.<String>builder();
 
         extensions.addAll(getExtensions(glslVersion));
@@ -165,10 +184,10 @@ public class IndirectPrograms extends AtomicReferenceCounted {
             var cullingFrustumCompiler = createCullingCompiler(sources, extensions, "_FLW_CULL_FRUSTUM_ONLY",
                     "_frustum");
             var utilCompiler = createUtilCompiler(sources, extensions);
-            var gpuCompiler = createGpuCompiler(sources, extensions);
 
             IndirectPrograms newInstance = new IndirectPrograms(cullingCompiler, cullingPass2Compiler,
-                    cullingFrustumCompiler, utilCompiler, gpuCompiler, createShadowCullingCompiler(sources));
+                    cullingFrustumCompiler, utilCompiler, new GlComputePrograms(sources),
+                    createShadowCullingCompiler(sources), createSortedMergeCompiler(sources, extensions));
 
             setInstance(newInstance);
         } catch (Throwable t) {
@@ -193,7 +212,8 @@ public class IndirectPrograms extends AtomicReferenceCounted {
                                  }
                              })
                              .withResource(CULL_SHADER_API_IMPL)
-                             .with((snapshot, loader) -> new UberCullComponent(snapshot.types(), loader))
+                             .with((snapshot, loader) -> new UberCullComponent(snapshot.types(), loader,
+                                     HeapSupport.GL_INDIRECT))
                              .withResource(CULL_SHADER_MAIN))
                    .postLink((_, program) -> Uniforms.setUniformBlockBindings(program))
                    .harness("culling" + suffix, sources);
@@ -206,13 +226,28 @@ public class IndirectPrograms extends AtomicReferenceCounted {
                                            .requireExtensions(List.of())
                                            .withResource(CULL_SHADER_API_IMPL)
                                            .with((snapshot, loader) -> new UberCullComponent(snapshot.types(),
-                                                   loader))
+                                                   loader, HeapSupport.GL_INDIRECT))
                                            .withResource(SHADOW_CULL_MAIN))
                           .postLink((_, program) -> {
                               Uniforms.setUniformBlockBindings(program);
                               program.setUniformBlockBinding("_FlwShadowCull", SHADOW_CULL_BINDING);
                           })
                           .harness("culling_shadow", sources);
+    }
+
+    private static CompilationHarness<InstanceType<?>> createSortedMergeCompiler(ShaderSources sources,
+                                                                                 List<String> extensions) {
+        return SORTED_MERGE.program()
+                           .link(SORTED_MERGE.shader(GlCompat.MAX_GLSL_VERSION, ShaderType.COMPUTE)
+                                             .nameMapper(type -> "sorted_merge/"
+                                                     + ResourceUtil.toDebugFileNameNoExtension(type.cullShader()))
+                                             .requireExtensions(extensions)
+                                             .withResource(CULL_SHADER_API_IMPL)
+                                             .with((type, loader) -> new UberCullComponent(List.of(type), loader,
+                                                     HeapSupport.GL_INDIRECT))
+                                             .withResource(SORTED_MERGE_MAIN))
+                           .postLink((_, program) -> Uniforms.setUniformBlockBindings(program))
+                           .harness("sorted_merge", sources);
     }
 
     /**
@@ -243,26 +278,6 @@ public class IndirectPrograms extends AtomicReferenceCounted {
                              })
                              .withResource(s -> s))
                    .harness("utilities", sources);
-    }
-
-    private static CompilationHarness<GpuProgramKey> createGpuCompiler(ShaderSources sources, List<String> extensions) {
-        return GPU.program()
-                  .link(GPU.shader(GlCompat.MAX_GLSL_VERSION, ShaderType.COMPUTE)
-                           .nameMapper(key -> "populations/" + ResourceUtil.toDebugFileNameNoExtension(key.shader())
-                                   + "_" + Integer.toHexString(key.defines().hashCode()))
-                           .requireExtensions(extensions)
-                           .define("_FLW_SUBGROUP_SIZE", GlCompat.SUBGROUP_SIZE)
-                           .onCompile((key, compilation) -> {
-                               for (String define : key.defines()) compilation.define(define);
-                               if (key.doublePrecision() && GlCompat.MAX_GLSL_VERSION.compareTo(GlslVersion.V400) < 0) {
-                                   compilation.requireExtension("GL_ARB_gpu_shader_fp64");
-                               }
-                           })
-                           .withResource(GpuProgramKey::shader))
-                  .harness("populations", sources);
-    }
-
-    private record GpuProgramKey(Identifier shader, boolean doublePrecision, List<String> defines) {
     }
 
     static void setInstance(@Nullable IndirectPrograms newInstance) {
@@ -308,11 +323,7 @@ public class IndirectPrograms extends AtomicReferenceCounted {
      * current snapshot's. Instances of later types get arbitrary visibility.
      */
     public InstanceTypeIds.@Nullable Snapshot shadowCullSnapshot() {
-        InstanceTypeIds.Snapshot current = InstanceTypeIds.snapshot();
-        return shadowCull.select(new ProgramGeneration(current.types().size(), 0, 0), current, snapshot -> {
-            cullingShadow.request(snapshot);
-            return snapshot;
-        });
+        return select(shadowCull, cullingShadow);
     }
 
     public GlProgram getShadowCullingProgram(InstanceTypeIds.Snapshot snapshot) {
@@ -357,12 +368,32 @@ public class IndirectPrograms extends AtomicReferenceCounted {
         return utils.get(shader);
     }
 
-    public GlProgram getSimulationProgram(Identifier shader, GpuSimulation simulation) {
-        return gpu.get(new GpuProgramKey(shader, simulation.doublePrecision(), simulation.defines()));
+    public GlComputePrograms compute() {
+        return compute;
     }
 
     public GlProgram getOrderProgram() {
         return utils.get(ORDER_SHADER_MAIN);
+    }
+
+    /**
+     * Merges sorted blocks of {@code type}; null until built, requesting it.
+     */
+    public @Nullable GlProgram sortedMergeProgram(InstanceType<?> type) {
+        return sorted(sortedMerging, type);
+    }
+
+    /**
+     * Null until built, requesting it.
+     */
+    public @Nullable GlProgram sortedBatchesProgram() {
+        return sorted(utils, SORTED_BATCHES);
+    }
+
+    private static <K> @Nullable GlProgram sorted(CompilationHarness<K> harness, K key) {
+        if (harness.ready(key)) return harness.get(key);
+        harness.request(key, ProgramAvailability.Feature.SORTED_BLOCKS);
+        return null;
     }
 
     public GlProgram getScatterProgram() {
@@ -396,7 +427,8 @@ public class IndirectPrograms extends AtomicReferenceCounted {
         cullingPass2.delete();
         cullingFrustum.delete();
         cullingShadow.delete();
+        sortedMerging.delete();
         utils.delete();
-        gpu.delete();
+        compute.delete();
     }
 }

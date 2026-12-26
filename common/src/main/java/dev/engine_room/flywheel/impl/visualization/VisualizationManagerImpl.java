@@ -20,6 +20,10 @@ import dev.engine_room.flywheel.backend.BackendConfig;
 import dev.engine_room.flywheel.backend.TerrainMode;
 import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import dev.engine_room.flywheel.backend.engine.*;
+#if MC >= 26.3
+import dev.engine_room.flywheel.backend.engine.indirect.ClassicSky;
+import dev.engine_room.flywheel.compat.main.LoaderLevelEffects;
+#endif
 import dev.engine_room.flywheel.backend.engine.terrain.GuestTerrainGate;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDispatcher;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainDispatchers;
@@ -76,6 +80,8 @@ import java.util.SortedSet;
 public class VisualizationManagerImpl implements VisualizationManager {
     private static final LevelAttached<VisualizationManagerImpl> MANAGERS = new LevelAttached<>(
             VisualizationManagerImpl::new, VisualizationManagerImpl::delete);
+    // Hooks resolve the client level's manager many times a frame.
+    private static volatile @Nullable VisualizationManagerImpl lastLookup;
 
     private final TaskExecutorImpl taskExecutor;
     private final DistanceUpdateLimiterImpl frameLimiter;
@@ -100,6 +106,7 @@ public class VisualizationManagerImpl implements VisualizationManager {
     private final @Nullable FarVisuals farVisuals;
     private boolean farFramePending;
     private boolean earlyFarWork;
+    private volatile boolean deleted;
 
     #if MC < 26.3
     private boolean oitDeferred;
@@ -186,7 +193,21 @@ public class VisualizationManagerImpl implements VisualizationManager {
             return null;
         }
 
-        return MANAGERS.get(level);
+        return lookup(level);
+    }
+
+    private static VisualizationManagerImpl lookup(LevelAccessor level) {
+        var last = lastLookup;
+        if (last != null && last.level == level) {
+            return last;
+        }
+        var manager = MANAGERS.get(level);
+        lastLookup = manager;
+        // delete() may have cleared the memo between the two lines above.
+        if (manager.deleted) {
+            lastLookup = null;
+        }
+        return manager;
     }
 
     public static VisualizationManagerImpl getOrThrow(@Nullable LevelAccessor level) {
@@ -195,7 +216,7 @@ public class VisualizationManagerImpl implements VisualizationManager {
                     "Cannot retrieve visualization manager when visualization is not supported by level '" + level + "'!");
         }
 
-        return MANAGERS.get(level);
+        return lookup(level);
     }
 
     // TODO: Consider making these reset actions reuse the existing game objects instead of re-adding them
@@ -379,8 +400,18 @@ public class VisualizationManagerImpl implements VisualizationManager {
 
     private boolean runOitChain(RenderContext ctx, @Nullable ChunkSectionsToRender chunks,
                                 @Nullable SodiumTerrainOitReplay terrain, boolean rotateTerrainRing) {
+        // Looking up at the sky often leaves no translucent quads. Both vanilla's chunk group and Sodium's
+        // replay can then be null, but the visuals still write depth before vanilla draws clouds and weather.
+        boolean ownsTerrain = BackendConfig.INSTANCE.terrainMode().compositesTranslucent()
+                && (!SodiumCompat.ACTIVE || terrainDrawDispatcher != null);
         #if MC < 26.3
-        FabulousCaptures fabulous = FabulousReroute.capture(ctx);
+        boolean captureSky = ownsTerrain && lateInit().engine instanceof EngineImpl impl
+                && impl.drawManager().hasTranslucentInstances();
+        FabulousCaptures fabulous = FabulousReroute.capture(ctx, captureSky);
+        #else
+        if (ownsTerrain) {
+            ClassicSky.begin(LoaderLevelEffects.vanillaOwnsClouds(), LoaderLevelEffects.vanillaOwnsWeather());
+        }
         #endif
         boolean composited;
         try {
@@ -717,6 +748,9 @@ public class VisualizationManagerImpl implements VisualizationManager {
      * Free all acquired resources and delete this manager.
      */
     private void delete() {
+        deleted = true;
+        lastLookup = null;
+
         // Just finish everything. This may include the work of others but that's okay.
         taskExecutor.syncPoint();
 
@@ -758,6 +792,9 @@ public class VisualizationManagerImpl implements VisualizationManager {
 
     private class LateInit {
         private final Engine engine;
+        // The visual update plan joins before the next frame can reuse these. Render contexts keep their own matrices.
+        private final Matrix4f visualViewProjection = new Matrix4f();
+        private final FrustumIntersection visualFrustum = new FrustumIntersection();
 
         private final Plan<RenderContext> framePlan;
         private final Plan<TickableVisual.Context> tickPlan;
@@ -767,10 +804,12 @@ public class VisualizationManagerImpl implements VisualizationManager {
 
             var visualizationContext = engine.createVisualizationContext();
 
-            var recreate = NestedPlan.of(
-                    blockEntities.getStorage().recreateAllPlan(visualizationContext),
-                    entities.getStorage().recreateAllPlan(visualizationContext),
-                    effects.getStorage().recreateAllPlan(visualizationContext));
+            // External engines can discard their instance storage when switching origins.
+            boolean preserveInstances = engine instanceof EngineImpl;
+            var changeOrigin = NestedPlan.of(
+                    blockEntities.getStorage().renderOriginChangedPlan(visualizationContext, preserveInstances),
+                    entities.getStorage().renderOriginChangedPlan(visualizationContext, preserveInstances),
+                    effects.getStorage().renderOriginChangedPlan(visualizationContext, preserveInstances));
 
             var update = MapContextPlan.map(this::createVisualFrameContext)
                                        .to(NestedPlan.of(blockEntities.framePlan(visualizationContext),
@@ -792,21 +831,25 @@ public class VisualizationManagerImpl implements VisualizationManager {
                 enginePhase = NestedPlan.of(parallel);
             }
 
-            // Rebuilt visuals still get this frame's update, or every visual posed per frame vanishes for a frame.
+            var updateLightSections = SimplePlan.<RenderContext>of(() -> {
+                var out = new LongOpenHashSet();
+                out.addAll(blockEntities.gpuLightSections());
+                out.addAll(entities.gpuLightSections());
+                out.addAll(effects.gpuLightSections());
+                engine.lightSections(out);
+            });
+            var prepareEngine = IfElsePlan.<RenderContext>on(() -> blockEntities.areGpuLightSectionsDirty()
+                            || entities.areGpuLightSectionsDirty() || effects.areGpuLightSectionsDirty())
+                    .ifTrue(updateLightSections.then(enginePhase))
+                    .ifFalse(enginePhase)
+                    .plan();
+
+            // Retained dynamic visuals publish their new relative poses in this frame's regular update.
             framePlan = IfElsePlan.on((RenderContext ctx) -> engine.updateRenderOrigin(ctx.camera()))
-                                  .ifTrue(recreate.then(update))
+                                  .ifTrue(changeOrigin.then(update))
                                   .ifFalse(update)
                                   .plan()
-                                  .then(SimplePlan.of(() -> {
-                                      if (blockEntities.areGpuLightSectionsDirty() || entities.areGpuLightSectionsDirty() || effects.areGpuLightSectionsDirty()) {
-                                          var out = new LongOpenHashSet();
-                                          out.addAll(blockEntities.gpuLightSections());
-                                          out.addAll(entities.gpuLightSections());
-                                          out.addAll(effects.gpuLightSections());
-                                          engine.lightSections(out);
-                                      }
-                                  }))
-                                  .then(enginePhase);
+                                  .then(prepareEngine);
 
             tickPlan = NestedPlan.of(blockEntities.tickPlan(visualizationContext),
                     entities.tickPlan(visualizationContext), effects.tickPlan(visualizationContext));
@@ -816,12 +859,11 @@ public class VisualizationManagerImpl implements VisualizationManager {
             Vec3i renderOrigin = engine.renderOrigin();
             var cameraPos = ctx.camera().position();
 
-            Matrix4f viewProjection = new Matrix4f(ctx.viewProjection());
-            viewProjection.translate((float) (renderOrigin.getX() - cameraPos.x),
+            visualViewProjection.set(ctx.viewProjection()).translate((float) (renderOrigin.getX() - cameraPos.x),
                     (float) (renderOrigin.getY() - cameraPos.y), (float) (renderOrigin.getZ() - cameraPos.z));
-            FrustumIntersection frustum = new FrustumIntersection(viewProjection);
+            visualFrustum.set(visualViewProjection);
 
-            return new DynamicVisualContextImpl(ctx.camera(), frustum, ctx.partialTick(), frameLimiter);
+            return new DynamicVisualContextImpl(ctx.camera(), visualFrustum, ctx.partialTick(), frameLimiter);
         }
     }
 

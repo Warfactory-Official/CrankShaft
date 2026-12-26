@@ -2,13 +2,14 @@ package dev.engine_room.vanillin.visuals;
 
 import dev.engine_room.flywheel.api.visual.DynamicVisual;
 import dev.engine_room.flywheel.api.visual.EntityVisual;
+import dev.engine_room.flywheel.api.visual.RenderOriginAwareVisual;
 import dev.engine_room.flywheel.api.visualization.VisualizationContext;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import net.minecraft.world.entity.LivingEntity;
 
 import java.util.function.Function;
 
-public class DispatchingLivingEntityVisual<T extends LivingEntity> implements EntityVisual<T>, SimpleDynamicVisual {
+public class DispatchingLivingEntityVisual<T extends LivingEntity> implements EntityVisual<T>, SimpleDynamicVisual, RenderOriginAwareVisual {
     private final VisualizationContext ctx;
     private final T entity;
     private final Function<T, LivingEntityVisual.Config> dispatch;
@@ -22,6 +23,11 @@ public class DispatchingLivingEntityVisual<T extends LivingEntity> implements En
         this.dispatch = dispatch;
         this.config = dispatch.apply(entity);
         this.inner = new LivingEntityVisual<>(ctx, entity, partialTick, config);
+    }
+
+    @Override
+    public void onRenderOriginChanged(float partialTick) {
+        inner.onRenderOriginChanged(partialTick);
     }
 
     @Override

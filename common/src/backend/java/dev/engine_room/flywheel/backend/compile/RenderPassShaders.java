@@ -11,6 +11,7 @@ import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.BerFamily;
 import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
+import dev.engine_room.flywheel.backend.engine.indirect.SortedLayer;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainFog;
 import dev.engine_room.flywheel.backend.engine.terrain.TerrainVertexFormat;
@@ -41,6 +42,8 @@ public final class RenderPassShaders {
         ctx.define("_FLW_BINDLESS_GL");
     };
     public static final Consumer<Compilation> EMISSION_PRODUCER = ctx -> ctx.define("_FLW_OIT_EMISSION");
+    /** GL wavelets: an evaluate producer attenuated by a sorted block in front ({@code sorted.glsl}). */
+    public static final Consumer<Compilation> BEHIND_BLOCK = ctx -> ctx.define("_FLW_SORTED_BEHIND");
     public static final Consumer<Compilation> EMBEDDED = ctx -> ctx.define("FLW_EMBEDDED");
     private static final Pattern EMBEDDED_TOKEN = Pattern.compile("\\bFLW_EMBEDDED\\b");
     private static final Map<Identifier, Boolean> READS_EMBEDDED = new HashMap<>();
@@ -75,6 +78,7 @@ public final class RenderPassShaders {
     private static @Nullable ShaderSources readsEmbeddedSources;
     private static long registeredReadsEmbeddedGen = -1;
     static final Identifier MLAB = ResourceUtil.rl("internal/mlab.glsl");
+    static final Identifier SORTED = ResourceUtil.rl("internal/sorted.glsl");
     private static final Identifier HEADER = ResourceUtil.rl("renderpass/header.vert");
     private static final Identifier INDIRECT_MAIN = ResourceUtil.rl("renderpass/indirect_main.vert");
     private static final Identifier INSTANCING_MAIN = ResourceUtil.rl("renderpass/instancing_main.vert");
@@ -111,8 +115,8 @@ public final class RenderPassShaders {
     private static final Identifier BLOCK_OIT_FRAGMENT = ResourceUtil.rl("renderpass/flw_block_oit.frag");
     private static final Identifier BEAM_OIT_VERTEX = ResourceUtil.rl("renderpass/beam_oit.vert");
     private static final Identifier BEAM_OIT_FRAGMENT = ResourceUtil.rl("renderpass/flw_beam_oit.frag");
-    #if MC < 26.3
     private static final Identifier LAYER_OIT_FRAGMENT = ResourceUtil.rl("renderpass/flw_layer_oit.frag");
+    #if MC < 26.3
     private static final Identifier WEATHER_OIT_VERTEX = ResourceUtil.rl("renderpass/weather_oit.vert");
     private static final Identifier WEATHER_OIT_FRAGMENT = ResourceUtil.rl("renderpass/flw_weather_oit.frag");
     #endif
@@ -214,6 +218,29 @@ public final class RenderPassShaders {
     }
 
     /**
+     * The producer of a block sorted by view depth ({@link SortedLayer}), which reads the finished samples.
+     */
+    private static void sortedProducerDefines(Compilation ctx, OitInsertMode mode, int sorted) {
+        ctx.define("_FLW_OIT_INSERT");
+        ctx.define(mode.define);
+        ctx.define("_FLW_SORTED_PRODUCER");
+        sortedDefines(ctx, sorted);
+        if ((sorted & SortedLayer.LAYERS) != 0) mlabLayerDefines(ctx);
+    }
+
+    // The values are the producer's output locations.
+    private static void sortedDefines(Compilation ctx, int sorted) {
+        if ((sorted & SortedLayer.LAYERS) != 0) {
+            ctx.define("_FLW_SORTED_LAYERS", Integer.toString(SortedLayer.targets(0).length));
+        }
+        if ((sorted & SortedLayer.ADDITIVE) != 0) {
+            int first = SortedLayer.targets(sorted & SortedLayer.LAYERS).length;
+            ctx.define("_FLW_SORTED_ADDITIVE", Integer.toString(first));
+            ctx.define("_FLW_SORTED_ADDITIVE1", Integer.toString(first + 1));
+        }
+    }
+
+    /**
      * Shared insert-resolve capacity and ordering defines for frontend and raw producers.
      */
     public static void mlabResolveDefines(Compilation ctx, OitInsertMode mode) {
@@ -266,17 +293,13 @@ public final class RenderPassShaders {
                 materialShaders);
     }
 
-    public static String assembleUberIndirectVertex(MaterialShaders materialShaders, boolean debug,
-                                                    Consumer<Compilation> extra) {
-        return assembleUberIndirectVertex(materialShaders, debug, extra, false);
-    }
-
     /**
-     * {@code far}: far rows, each instance preceded by its record ({@code internal/far/far.glsl}).
+     * {@code far}: far rows, each instance preceded by its record ({@code internal/far/far.glsl}); no row is of a type
+     * reading structs. {@code structs}: whether such types have a case.
      */
     public static String assembleUberIndirectVertex(MaterialShaders materialShaders, boolean debug,
-                                                    Consumer<Compilation> extra, boolean far) {
-        List<SourceComponent> roots = uberIndirectVertexRoots(materialShaders, far);
+                                                    Consumer<Compilation> extra, boolean far, boolean structs) {
+        List<SourceComponent> roots = uberIndirectVertexRoots(materialShaders, far, structs);
 
         return assemble("indirect_uber_" + (far ? "far_" : "") + ResourceUtil.toDebugFileNameNoExtension(
                         materialShaders.vertexSource()) + debugVertexSuffix(debug) + ".vsh",
@@ -285,12 +308,13 @@ public final class RenderPassShaders {
                                  .andThen(extra), roots);
     }
 
-    private static List<SourceComponent> uberIndirectVertexRoots(MaterialShaders material, boolean far) {
+    private static List<SourceComponent> uberIndirectVertexRoots(MaterialShaders material, boolean far,
+                                                                 boolean structs) {
         var roots = new ArrayList<SourceComponent>();
         roots.add(FlwPrograms.SOURCES.get(HEADER));
         roots.add(FlwPrograms.SOURCES.get(DRAW_COMMAND));
         roots.add(FlwPrograms.SOURCES.get(MATRICES));
-        roots.add(new UberInstanceComponent(InstanceTypeIds.snapshot().types(), FlwPrograms.SOURCES));
+        roots.add(new UberInstanceComponent(InstanceTypeIds.snapshot().types(), FlwPrograms.SOURCES, structs));
         if (far) roots.add(FlwPrograms.SOURCES.get(FAR));
         roots.add(FlwPrograms.SOURCES.get(material.vertexSource()));
         roots.add(FlwPrograms.SOURCES.get(INDIRECT_MAIN));
@@ -317,7 +341,7 @@ public final class RenderPassShaders {
         compilation.define("_FLW_FAR");
         compilation.define("_FLW_FAR_RAW_OIT");
         extra.accept(compilation);
-        ShaderAssembly.appendComponents(compilation, uberIndirectVertexRoots(material, true));
+        ShaderAssembly.appendComponents(compilation, uberIndirectVertexRoots(material, true, false));
         return compilation;
     }
 
@@ -550,8 +574,64 @@ public final class RenderPassShaders {
     public static String assembleUberMlabFragment(OitInsertMode oitMode, LightShader light,
                                                   MaterialShaders materialShaders, LightSmoothness smoothness,
                                                   DebugMode debug, Consumer<Compilation> extra) {
-        return assembleUberMlab("mlab_uber_", ctx -> mlabProducerDefines(ctx, oitMode), oitMode, light,
+        return assembleUberMlab("mlab_uber_", false, ctx -> mlabProducerDefines(ctx, oitMode), oitMode, light,
                 materialShaders, smoothness, debug, extra);
+    }
+
+    /**
+     * {@code sorted}: {@link SortedLayer}'s target flags.
+     */
+    public static String assembleUberSortedFragment(OitInsertMode oitMode, int sorted, LightShader light,
+                                                    MaterialShaders materialShaders, LightSmoothness smoothness,
+                                                    DebugMode debug, Consumer<Compilation> extra) {
+        return assembleUberMlab("mlab_uber_sorted" + sorted + "_", true,
+                ctx -> sortedProducerDefines(ctx, oitMode, sorted), oitMode, light, materialShaders, smoothness, debug,
+                extra);
+    }
+
+    /**
+     * {@link #assembleUberSortedFragment} among wavelet producers.
+     */
+    public static String assembleUberSortedWaveletFragment(int sorted, LightShader light,
+                                                           MaterialShaders materialShaders, LightSmoothness smoothness,
+                                                           DebugMode debug, Consumer<Compilation> extra) {
+        List<SourceComponent> roots = new ArrayList<>();
+        roots.add(FlwPrograms.SOURCES.get(WAVELET));
+        roots.add(FlwPrograms.SOURCES.get(SORTED));
+        roots.addAll(lightingRoots(light, true));
+        roots.add(FlwPrograms.SOURCES.get(materialShaders.fragmentSource()));
+        roots.add(new RawSource("flw_frag_clip_varyings", FRAG_CLIP_VARYINGS));
+        roots.add(new UberMaterialShaderComponent(FlwPrograms.SOURCES));
+        roots.add(FlwPrograms.SOURCES.get(OIT_FRAGMENT));
+        return assemble("oit_uber_sorted" + sorted + "_" + ResourceUtil.toDebugFileNameNoExtension(light.source()) + "_"
+                        + ResourceUtil.toDebugFileNameNoExtension(materialShaders.fragmentSource())
+                        + "_" + smoothness.getSerializedName() + debugSuffix(debug) + ".fsh", ctx -> {
+            ctx.define("_FLW_OIT");
+            ctx.define("_FLW_OIT_INSERT");
+            ctx.define("_FLW_SORTED_PRODUCER");
+            ctx.define("_FLW_SORTED_WAVELET");
+            sortedDefines(ctx, sorted);
+            coefficientDefines(ctx);
+            fragmentImports(ctx);
+            lightingDefines(ctx, true, smoothness);
+            ctx.define("_FLW_UBER_FRAGMENT");
+            debugDefine(ctx, debug);
+            extra.accept(ctx);
+        }, roots);
+    }
+
+    /**
+     * {@link #assembleUberMlabEmissionFragment} behind a sorted block.
+     */
+    public static String assembleUberSortedEmissionFragment(OitInsertMode oitMode, LightShader light,
+                                                            MaterialShaders materialShaders,
+                                                            LightSmoothness smoothness, DebugMode debug,
+                                                            Consumer<Compilation> extra) {
+        return assembleUberMlab("mlab_uber_sorted_emission_", true, ctx -> {
+            mlabEmissionDefines(ctx, oitMode);
+            ctx.define("_FLW_SORTED_EMISSION");
+            ctx.define("_FLW_SORTED_ADDITIVE");
+        }, oitMode, light, materialShaders, smoothness, debug, extra);
     }
 
     /**
@@ -560,15 +640,16 @@ public final class RenderPassShaders {
     public static String assembleUberMlabEmissionFragment(OitInsertMode oitMode, LightShader light,
                                                           MaterialShaders materialShaders, LightSmoothness smoothness,
                                                           DebugMode debug, Consumer<Compilation> extra) {
-        return assembleUberMlab("mlab_uber_emission_", ctx -> mlabEmissionDefines(ctx, oitMode), oitMode, light,
-                materialShaders, smoothness, debug, extra);
+        return assembleUberMlab("mlab_uber_emission_", false, ctx -> mlabEmissionDefines(ctx, oitMode), oitMode,
+                light, materialShaders, smoothness, debug, extra);
     }
 
-    private static String assembleUberMlab(String dumpPrefix, Consumer<Compilation> insertDefines,
+    private static String assembleUberMlab(String dumpPrefix, boolean sorted, Consumer<Compilation> insertDefines,
                                            OitInsertMode oitMode, LightShader light, MaterialShaders materialShaders,
                                            LightSmoothness smoothness, DebugMode debug, Consumer<Compilation> extra) {
         List<SourceComponent> roots = new ArrayList<>();
         roots.add(FlwPrograms.SOURCES.get(MLAB));
+        if (sorted) roots.add(FlwPrograms.SOURCES.get(SORTED));
         roots.addAll(lightingRoots(light, true));
         roots.add(FlwPrograms.SOURCES.get(materialShaders.fragmentSource()));
         roots.add(new RawSource("flw_frag_clip_varyings", FRAG_CLIP_VARYINGS));
@@ -678,6 +759,23 @@ public final class RenderPassShaders {
      * {@code emission}: adds the emission target inside the resolve write.
      */
     public static String assembleMlabResolve(OitInsertMode oitMode, boolean emission) {
+        return assembleMlabResolve(oitMode, emission, 0);
+    }
+
+    /**
+     * {@code sorted}: {@link SortedLayer}'s flags, 0 without a sorted block.
+     */
+    public static String assembleMlabResolve(OitInsertMode oitMode, boolean emission, int sorted) {
+        if (sorted != 0) {
+            return assemble("mlab_resolve_" + oitMode.name().toLowerCase(Locale.ROOT) + "_sorted" + sorted
+                    + (emission ? "_emission" : "") + ".fsh", ctx -> {
+                mlabResolveDefines(ctx, oitMode);
+                if (emission) EMISSION_PRODUCER.accept(ctx);
+                ctx.define("_FLW_SORTED_RESOLVE");
+                sortedDefines(ctx, sorted);
+            }, List.of(FlwPrograms.SOURCES.get(MLAB), FlwPrograms.SOURCES.get(SORTED),
+                    FlwPrograms.SOURCES.get(MLAB_RESOLVE)));
+        }
         List<SourceComponent> roots = List.of(
                 FlwPrograms.SOURCES.get(MLAB),
                 FlwPrograms.SOURCES.get(MLAB_RESOLVE));
@@ -837,6 +935,14 @@ public final class RenderPassShaders {
                 }, roots);
     }
 
+    #if MC >= 26.3
+    public static String assembleSkyMlabFragment(OitInsertMode mode) {
+        return assemble("sky_mlab_" + mode.name().toLowerCase(Locale.ROOT) + ".fsh",
+                ctx -> mlabProducerDefines(ctx, mode),
+                List.of(FlwPrograms.SOURCES.get(MLAB), FlwPrograms.SOURCES.get(LAYER_OIT_FRAGMENT)));
+    }
+    #endif
+
     private static List<SourceComponent> terrainVertexRoots(Identifier source, List<Identifier> overlays) {
         var result = new ArrayList<SourceComponent>();
         result.add(FlwPrograms.SOURCES.get(source));
@@ -913,14 +1019,6 @@ public final class RenderPassShaders {
                 }, roots);
     }
 
-    public static String assembleLayerOitFragment(OitMode mode) {
-        return assembleLayerOitFragment(mode, ShaderAssembly.NO_EXTRA);
-    }
-
-    public static String assembleLayerOitFragment(OitMode mode, Consumer<Compilation> extra) {
-        return assembleWaveletOitFragment(LAYER_OIT_FRAGMENT, "layer_oit", mode, extra);
-    }
-
     public static String assembleWeatherOitVertex() {
         return assemble("weather_oit.vsh", INSTANCING_PREAMBLE, List.of(FlwPrograms.SOURCES.get(WEATHER_OIT_VERTEX)));
     }
@@ -931,6 +1029,19 @@ public final class RenderPassShaders {
 
     public static String assembleWeatherOitFragment(OitMode mode, Consumer<Compilation> extra) {
         return assembleWaveletOitFragment(WEATHER_OIT_FRAGMENT, "weather_oit", mode, extra);
+    }
+    #endif
+
+    #if MC < 26.4
+    public static String assembleLayerOitFragment(OitMode mode) {
+        return assembleLayerOitFragment(mode, ShaderAssembly.NO_EXTRA);
+    }
+
+    public static String assembleLayerOitFragment(OitMode mode, Consumer<Compilation> extra) {
+        #if MC >= 26.3
+        extra = extra.andThen(RenderPassShaders::depthProjection);
+        #endif
+        return assembleWaveletOitFragment(LAYER_OIT_FRAGMENT, "layer_oit", mode, extra);
     }
     #endif
 
@@ -955,6 +1066,19 @@ public final class RenderPassShaders {
                 : assembleFullscreenFragment(OIT_COMPOSITE, "oit_composite.fsh", ShaderAssembly.NO_EXTRA);
     }
 
+    /**
+     * {@link #assembleOitComposite} with a sorted block; premultiplied.
+     */
+    public static String assembleSortedOitComposite(boolean emission) {
+        return assemble("oit_composite_sorted" + (emission ? "_emission" : "") + ".fsh",
+                INSTANCING_PREAMBLE.andThen(RenderPassShaders::coefficientDefines).andThen(ctx -> {
+                    ctx.define("_FLW_SORTED_RESOLVE");
+                    if (emission) EMISSION_PRODUCER.accept(ctx);
+                }), List.of(FlwPrograms.SOURCES.get(WAVELET),
+                        FlwPrograms.SOURCES.get(ResourceUtil.rl("internal/sorted_textures.glsl")),
+                        FlwPrograms.SOURCES.get(OIT_COMPOSITE)));
+    }
+
     public static String assembleOitEmission() {
         return assembleFullscreenFragment(OIT_EMISSION, "oit_emission.fsh", ShaderAssembly.NO_EXTRA);
     }
@@ -970,12 +1094,15 @@ public final class RenderPassShaders {
         return assembleNearestDepthFragment(OIT_BOUNDS_MERGE, "oit_bounds_merge.fsh", ShaderAssembly.NO_EXTRA);
     }
 
+    private static void depthProjection(Compilation ctx) {
+        ctx.mojImport("minecraft:projection.glsl");
+        ctx.define("_FLW_DEPTH_PROJECTION");
+        if (RenderSystem.getDevice().getDeviceInfo().isZZeroToOne()) ctx.define("_FLW_DEPTH_ZERO_TO_ONE");
+    }
+
     private static String assembleNearestDepthFragment(Identifier location, String dumpName,
                                                        Consumer<Compilation> extra) {
-        return assemble(dumpName, INSTANCING_PREAMBLE.andThen(ctx -> {
-            ctx.mojImport("minecraft:projection.glsl");
-            if (RenderSystem.getDevice().getDeviceInfo().isZZeroToOne()) ctx.define("_FLW_DEPTH_ZERO_TO_ONE");
-        }).andThen(extra), List.of(
+        return assemble(dumpName, INSTANCING_PREAMBLE.andThen(RenderPassShaders::depthProjection).andThen(extra), List.of(
                 FlwPrograms.SOURCES.get(OIT_NEAREST_DEPTH),
                 FlwPrograms.SOURCES.get(location)));
     }
@@ -994,7 +1121,7 @@ public final class RenderPassShaders {
     public static String assembleFarLayerCaptureVertex(MaterialShaders material, Consumer<Compilation> base) {
         return assembleUberIndirectVertex(material, false, base.andThen(FAR_BAKE)
                                                                .andThen(ctx -> ctx.define("_FLW_FAR_LAYER_CAPTURE")),
-                true);
+                true, false);
     }
 
     public static String assembleFarLayerCaptureFragment(LightShader light, MaterialShaders material,
@@ -1059,6 +1186,7 @@ public final class RenderPassShaders {
         if (indirectEmbedded) {
             roots.add(FlwPrograms.SOURCES.get(MATRICES));
         }
+        roots.addAll(StructComponent.of(type.structs(), HeapComponent.DRAW));
         roots.add(new InstanceStructComponent(type));
         roots.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.vertexShader())));
         roots.add(assembler);

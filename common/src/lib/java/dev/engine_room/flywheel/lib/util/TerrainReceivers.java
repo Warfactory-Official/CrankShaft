@@ -45,7 +45,7 @@ public final class TerrainReceivers {
         var dirty = new HashSet<Long>();
         for (int index = 0; index < references.length; index++) {
             var surface = surfaces.get(index);
-            if (!level.hasChunkAt(surface.owner) || level.getBlockState(surface.owner) != surface.state) {
+            if (level.getBlockState(surface.owner) != surface.state) {
                 references[index] = REJECTED;
                 continue;
             }

@@ -1,6 +1,6 @@
 package dev.engine_room.flywheel.impl.mixin.sodium;
 
-import dev.engine_room.flywheel.backend.engine.terrain.TerrainSectionListener;
+import dev.engine_room.flywheel.backend.engine.terrain.TerrainSectionRegistry;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSection;
 import net.caffeinemc.mods.sodium.client.render.chunk.region.RenderRegion;
 import org.spongepowered.asm.mixin.Mixin;
@@ -13,7 +13,7 @@ public class MixinRenderRegion {
     @Inject(method = "removeSection(Lnet/caffeinemc/mods/sodium/client/render/chunk/RenderSection;)V",
             at = @At("HEAD"), require = 1)
     private void flywheel$onSectionRemoved(RenderSection section, CallbackInfo _) {
-        TerrainSectionListener listener = TerrainSectionListener.published();
+        TerrainSectionRegistry listener = TerrainSectionRegistry.published();
         if (listener == null) {
             return;
         }
@@ -24,7 +24,7 @@ public class MixinRenderRegion {
     // buffers outside its own uploads; the mirrored section records carry the stale offsets until re-fed.
     @Inject(method = "onGeometryBufferChange()V", at = @At("TAIL"), require = 1)
     private void flywheel$onGeometryBufferChange(CallbackInfo _) {
-        TerrainSectionListener listener = TerrainSectionListener.published();
+        TerrainSectionRegistry listener = TerrainSectionRegistry.published();
         if (listener != null) {
             listener.markRegion((RenderRegion) (Object) this);
         }
@@ -32,7 +32,7 @@ public class MixinRenderRegion {
 
     @Inject(method = "onIndexBufferChange()V", at = @At("TAIL"), require = 1)
     private void flywheel$onIndexBufferChange(CallbackInfo _) {
-        TerrainSectionListener listener = TerrainSectionListener.published();
+        TerrainSectionRegistry listener = TerrainSectionRegistry.published();
         if (listener != null) {
             listener.markRegion((RenderRegion) (Object) this);
         }
@@ -40,7 +40,7 @@ public class MixinRenderRegion {
 
     @Inject(method = "onGeometrySegmentChange(I)V", at = @At("TAIL"), require = 1)
     private void flywheel$onGeometrySegmentChange(int ownerIndex, CallbackInfo _) {
-        TerrainSectionListener listener = TerrainSectionListener.published();
+        TerrainSectionRegistry listener = TerrainSectionRegistry.published();
         if (listener != null) {
             listener.markSection((RenderRegion) (Object) this, RenderRegion.unpackSectionIndex(ownerIndex));
         }
@@ -48,7 +48,7 @@ public class MixinRenderRegion {
 
     @Inject(method = "onIndexSegmentChange(I)V", at = @At("TAIL"), require = 1)
     private void flywheel$onIndexSegmentChange(int ownerIndex, CallbackInfo _) {
-        TerrainSectionListener listener = TerrainSectionListener.published();
+        TerrainSectionRegistry listener = TerrainSectionRegistry.published();
         if (listener == null) {
             return;
         }

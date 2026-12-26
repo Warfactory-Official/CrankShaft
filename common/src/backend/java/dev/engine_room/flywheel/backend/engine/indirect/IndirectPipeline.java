@@ -13,6 +13,7 @@ import com.mojang.renderpearl.api.pipeline.UniformType;
 import dev.engine_room.flywheel.api.material.*;
 import dev.engine_room.flywheel.backend.BackendConfig;
 import dev.engine_room.flywheel.backend.InternalVertex;
+import dev.engine_room.flywheel.backend.compile.HeapSupport;
 import dev.engine_room.flywheel.backend.compile.LightSmoothness;
 import dev.engine_room.flywheel.backend.compile.ProgramGeneration;
 import dev.engine_room.flywheel.backend.compile.RenderPassShaders;
@@ -44,7 +45,8 @@ public final class IndirectPipeline {
             VertexAssembly va = VERTEX_ASSEMBLY.get(id);
             yield RenderPassShaders.assembleUberIndirectVertex(va.material(), va.debug(),
                     RenderPassShaders.maybeBindlessGl().andThen(embeddedExtra(va.embedded()))
-                                     .andThen(farExtra(va.bake(), va.surface())), va.far());
+                                     .andThen(farExtra(va.bake(), va.surface())), va.far(),
+                    !va.far() && HeapSupport.GL_INDIRECT);
         }
         case FRAGMENT -> {
             FragmentAssembly fa = FRAGMENT_ASSEMBLY.get(id);
@@ -60,6 +62,9 @@ public final class IndirectPipeline {
             (key, state, generation) -> new RenderPipeline[]{buildUber(key, state, generation),
                     buildUber(key.bakeKey(), state, generation)}, (_, pipeline) -> request(pipeline));
 
+    private static @Nullable UberKey lastPlain;
+    private static @Nullable UberKey lastEmbedded;
+
     private IndirectPipeline() {
     }
 
@@ -69,8 +74,19 @@ public final class IndirectPipeline {
      * of an embedded run; {@code prepare}: as {@link StatePipelines#select}.
      */
     public static @Nullable RenderPipeline uberPipelineFor(Material material, boolean embedded, boolean prepare) {
-        var key = new UberKey(material.light(), material.shaders(), BackendConfig.INSTANCE.lightSmoothness(),
-                FrameUniforms.debugMode(), embedded, false, false, false);
+        var light = material.light();
+        var shaders = material.shaders();
+        var smoothness = BackendConfig.INSTANCE.lightSmoothness();
+        var debug = FrameUniforms.debugMode();
+        // Adjacent batches often differ only in fixed state. The pipeline still follows publication
+        // and invalidation in StatePipelines even when the program key is unchanged.
+        var key = embedded ? lastEmbedded : lastPlain;
+        if (key == null || key.light() != light || key.materialShaders() != shaders
+                || key.smoothness() != smoothness || key.debug() != debug) {
+            key = new UberKey(light, shaders, smoothness, debug, embedded, false, false, false);
+            if (embedded) lastEmbedded = key;
+            else lastPlain = key;
+        }
         var group = UBER.select(key, DrawState.of(material), ProgramGeneration.current(), prepare);
         return group == null ? null : group[0];
     }

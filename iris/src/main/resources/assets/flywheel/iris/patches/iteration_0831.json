@@ -2,7 +2,8 @@
   "schema": 2,
   "name": "iterationRP",
   "testedVersions": [
-    "iterationRP Alpha 0.8.31"
+    "iterationRP Alpha 0.8.31",
+    "iterationRP Alpha 0.8.32"
   ],
   "matches": [
     {
@@ -173,16 +174,18 @@
         "shaders.properties"
       ],
       "fingerprints": [
-        "5ae585684d547ab8ca9515af51ff70f41324acfd26216fed5317f369427630d1"
+        "5ae585684d547ab8ca9515af51ff70f41324acfd26216fed5317f369427630d1",
+        "5def971da9ce56b181149a03cfab3e79bab05ad7254255d7f4faf129f7448a44"
       ]
     }
   },
   "nativeDepth": {
+    "edit": "ITERATION_SCATTERING",
     "patches": [
       "iteration_0831_native_depth.patch"
     ],
     "depthLines": {
-      "Lib/BasicFunctions/Sunlight_Shadow.glsl": "203316a8e6d10360",
+      "Lib/BasicFunctions/Sunlight_Shadow.glsl": "203316a8e6d10360 0b7f7d452679e544",
       "Lib/FidelityFX/FSR2/GbufferScale.glsl": "c884a735ae1b55a2",
       "Lib/FidelityFX/FSR2/Reconstruct_Dilate_CS.glsl": "7c7b95dabeaa2f11",
       "Lib/IndividualFunctions/DOF.glsl": "5d36b451055b9f32",

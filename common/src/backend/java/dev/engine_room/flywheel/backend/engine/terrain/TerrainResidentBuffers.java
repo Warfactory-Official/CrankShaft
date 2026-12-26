@@ -5,6 +5,12 @@ public interface TerrainResidentBuffers {
 
     TerrainResidentBuffer createDynamic();
 
+    default TerrainResidentBuffer createDynamic(long initialBytes) {
+        var buffer = createDynamic();
+        if (initialBytes > 0) buffer.ensureCapacity(initialBytes);
+        return buffer;
+    }
+
     void flushPendingWrites();
 
     void flushBeforeGrow();

@@ -2,7 +2,7 @@ package dev.engine_room.flywheel.impl.mixin;
 
 #if MC >= 26.3
 #if MC < 26.4
-import com.llamalad7.mixinextras.injector.WrapWithCondition;
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import org.lwjgl.vulkan.VkWriteDescriptorSet;
 #endif
 import com.mojang.renderpearl.backend.vulkan.VulkanRenderPipeline;

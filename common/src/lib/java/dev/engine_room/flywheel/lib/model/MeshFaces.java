@@ -10,7 +10,6 @@ import org.joml.Matrix4fc;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryUtil;
 
-import java.util.Arrays;
 import java.util.BitSet;
 
 /**
@@ -18,7 +17,6 @@ import java.util.BitSet;
  */
 public final class MeshFaces {
     private static final int NORMAL_SCALE = 1024;
-    private static final Direction.Axis[] AXES = Direction.Axis.values();
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
     private final float[] positions;
     private final int[] indices;
@@ -130,13 +128,13 @@ public final class MeshFaces {
         if (pose.determinant3x3() == 0) {
             for (int face = 0; face < triangleCount(); face++) {
                 if (hidden.get(face)) continue;
-                transform(face, pose, scratch);
+                for (int v = 0; v < 3; v++) transformPoint(face, v, pose, scratch);
                 if (scratch.degenerate()) {
                     hidden.set(face);
                     continue;
                 }
                 for (int axis = 0; axis < 3; axis++) {
-                    if (scratch.hidden(axis, originX, originY, originZ, coverage)) {
+                    if (scratch.onBlockPlane(axis) && scratch.hidden(axis, originX, originY, originZ, coverage)) {
                         hidden.set(face);
                         break;
                     }
@@ -151,16 +149,22 @@ public final class MeshFaces {
             int kx = component(key, 0), ky = component(key, 1), kz = component(key, 2);
             // Buckets choose candidates only; the posed positions below establish exact coverage.
             if (planeKeys.length <= 27) {
-                // Few planes: place each in its neighbour slot, visited in the probe order below.
+                // Only occupied slots are visited, from low to high in the probe order below.
                 int[] slots = scratch.slots;
-                Arrays.fill(slots, -1);
+                int occupied = 0;
                 for (int p = 0; p < planeKeys.length; p++) {
-                    int dx = component(planeKeys[p], 0) - kx, dy = component(planeKeys[p], 1) - ky;
+                    int dx = component(planeKeys[p], 0) - kx;
+                    int dy = component(planeKeys[p], 1) - ky;
                     int dz = component(planeKeys[p], 2) - kz;
-                    if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1 && Math.abs(dz) <= 1) slots[(dx + 1) * 9 + (dy + 1) * 3 + dz + 1] = p;
+                    if (Math.abs(dx) > 1 || Math.abs(dy) > 1 || Math.abs(dz) > 1) continue;
+                    int slot = (dx + 1) * 9 + (dy + 1) * 3 + dz + 1;
+                    slots[slot] = p;
+                    occupied |= 1 << slot;
                 }
-                for (int p : slots) {
-                    if (p >= 0) hide(planeFaces[p], axis, pose, originX, originY, originZ, coverage, hidden, scratch);
+                while (occupied != 0) {
+                    int slot = Integer.numberOfTrailingZeros(occupied);
+                    hide(planeFaces[slots[slot]], axis, pose, originX, originY, originZ, coverage, hidden, scratch);
+                    occupied &= occupied - 1;
                 }
                 continue;
             }
@@ -177,20 +181,21 @@ public final class MeshFaces {
                       BitSet hidden, Scratch scratch) {
         for (int face : faces) {
             if (hidden.get(face)) continue;
-            transform(face, pose, scratch);
+            transformPoint(face, 0, pose, scratch);
+            if (!scratch.onBlockPlane(axis)) continue;
+            transformPoint(face, 1, pose, scratch);
+            transformPoint(face, 2, pose, scratch);
             if (scratch.hidden(axis, originX, originY, originZ, coverage)) hidden.set(face);
         }
     }
 
-    private void transform(int face, Matrix4fc pose, Scratch scratch) {
-        for (int v = 0; v < 3; v++) {
-            int at = indices[face * 3 + v] * 3;
-            var point = scratch.point.set(positions[at], positions[at + 1], positions[at + 2]);
-            pose.transformPosition(point);
-            scratch.triangle[v * 3] = point.x;
-            scratch.triangle[v * 3 + 1] = point.y;
-            scratch.triangle[v * 3 + 2] = point.z;
-        }
+    private void transformPoint(int face, int v, Matrix4fc pose, Scratch scratch) {
+        int at = indices[face * 3 + v] * 3;
+        var point = scratch.point.set(positions[at], positions[at + 1], positions[at + 2]);
+        pose.transformPosition(point);
+        scratch.triangle[v * 3] = point.x;
+        scratch.triangle[v * 3 + 1] = point.y;
+        scratch.triangle[v * 3 + 2] = point.z;
     }
 
     public Mesh visible(Mesh source, BitSet hidden) {
@@ -219,15 +224,19 @@ public final class MeshFaces {
             return ay * bz - az * by == 0 && az * bx - ax * bz == 0 && ax * by - ay * bx == 0;
         }
 
+        boolean onBlockPlane(int axis) {
+            float plane = triangle[axis];
+            return Float.isFinite(plane) && plane == Math.floor(plane);
+        }
+
         boolean hidden(int axis, int originX, int originY, int originZ, FaceOccluder coverage) {
             float plane = triangle[axis];
-            if (!Float.isFinite(plane) || plane != Math.floor(plane) || triangle[axis + 3] != plane
-                    || triangle[axis + 6] != plane) return false;
+            if (triangle[axis + 3] != plane || triangle[axis + 6] != plane) return false;
             int u = (axis + 1) % 3, v = (axis + 2) % 3;
             double cross = (triangle[3 + u] - (double) triangle[u]) * (triangle[6 + v] - (double) triangle[v])
                     - (triangle[3 + v] - (double) triangle[v]) * (triangle[6 + u] - (double) triangle[u]);
             if (cross == 0) return false;
-            var facing = Direction.fromAxisAndDirection(AXES[axis],
+            var facing = Direction.fromAxisAndDirection(Direction.Axis.VALUES[axis],
                     cross > 0 ? Direction.AxisDirection.POSITIVE : Direction.AxisDirection.NEGATIVE);
             int normal = (int) plane - (cross < 0 ? 1 : 0);
             double minU = Math.min(triangle[u], Math.min(triangle[3 + u], triangle[6 + u]));

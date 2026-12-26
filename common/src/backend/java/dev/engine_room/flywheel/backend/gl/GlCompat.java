@@ -4,10 +4,13 @@ import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.FlwBackend;
 import dev.engine_room.flywheel.backend.glsl.GlslVersion;
 import org.jspecify.annotations.Nullable;
+import org.lwjgl.BufferUtils;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.opengl.*;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+
+import java.nio.ByteBuffer;
 
 public final class GlCompat {
 
@@ -52,9 +55,26 @@ public final class GlCompat {
     public static final String TERRAIN_UNSUPPORTED_REASON = terrainUnsupportedReason();
     public static final boolean SUPPORTS_TERRAIN = TERRAIN_UNSUPPORTED_REASON == null;
     public static final boolean SUPPORTS_TERRAIN_MESH = isMeshShaderSupported();
+    public static final int MAX_VERTEX_SHADER_STORAGE_BLOCKS = SUPPORTS_INDIRECT
+            ? GL11C.glGetInteger(GL43C.GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS) : 0;
+    public static final int MAX_COMPUTE_SHADER_STORAGE_BLOCKS = SUPPORTS_INDIRECT
+            ? GL11C.glGetInteger(GL43C.GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS) : 0;
+    public static final int MAX_COMBINED_SHADER_STORAGE_BLOCKS = SUPPORTS_INDIRECT
+            ? GL11C.glGetInteger(GL43C.GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS) : 0;
+    public static final int MAX_TASK_SHADER_STORAGE_BLOCKS = SUPPORTS_TERRAIN_MESH
+            ? GL11C.glGetInteger(NVMeshShader.GL_MAX_TASK_SHADER_STORAGE_BLOCKS_NV) : 0;
+    public static final int MAX_MESH_SHADER_STORAGE_BLOCKS = SUPPORTS_TERRAIN_MESH
+            ? GL11C.glGetInteger(NVMeshShader.GL_MAX_MESH_SHADER_STORAGE_BLOCKS_NV) : 0;
     public static final boolean SUPPORTS_BINDLESS_TEXTURES = isBindlessTextureSupported();
     public static final boolean SUPPORTS_DEBUG_GROUP = CAPABILITIES != null && CAPABILITIES.glPushDebugGroup != MemoryUtil.NULL;
+    private static final ThreadLocal<ByteBuffer> DEBUG_LABEL = ThreadLocal.withInitial(
+            () -> BufferUtils.createByteBuffer(256));
     public static final boolean SUPPORTS_TIMER_QUERY = CAPABILITIES != null && CAPABILITIES.glQueryCounter != MemoryUtil.NULL;
+    /**
+     * What one pass can write.
+     */
+    public static final int MAX_COLOR_ATTACHMENTS = CAPABILITIES == null ? 0
+            : Math.min(GL11C.glGetInteger(GL30C.GL_MAX_COLOR_ATTACHMENTS), GL11C.glGetInteger(GL20C.GL_MAX_DRAW_BUFFERS));
     public static final boolean SUPPORTS_FRAGMENT_INTERLOCK = CAPABILITIES != null && CAPABILITIES.GL_ARB_fragment_shader_interlock;
     public static final boolean SUPPORTS_TEXTURE_VIEW = CAPABILITIES != null
             && CAPABILITIES.glTextureView != MemoryUtil.NULL
@@ -79,7 +99,15 @@ public final class GlCompat {
     public static void pushDebugGroup(String name) {
         GlGpuTimer.push(name);
         if (SUPPORTS_DEBUG_GROUP) {
-            KHRDebug.glPushDebugGroup(KHRDebug.GL_DEBUG_SOURCE_APPLICATION, 0, name);
+            // LWJGL's String overload wraps a fresh direct buffer for each group. GL consumes the bytes here.
+            var label = DEBUG_LABEL.get();
+            // A UTF-16 code unit needs at most three UTF-8 bytes, including paired surrogates.
+            if (name.length() > label.capacity() / 3) {
+                label = BufferUtils.createByteBuffer(name.length() * 3);
+                DEBUG_LABEL.set(label);
+            }
+            int length = MemoryUtil.memUTF8(name, false, label);
+            KHRDebug.nglPushDebugGroup(KHRDebug.GL_DEBUG_SOURCE_APPLICATION, 0, length, MemoryUtil.memAddress(label));
         }
     }
 

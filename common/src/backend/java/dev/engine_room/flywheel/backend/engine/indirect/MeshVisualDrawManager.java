@@ -36,7 +36,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.client.resources.model.ModelBakery;
 import net.minecraft.resources.Identifier;
-import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.opengl.*;
@@ -81,7 +80,7 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
     private int crackSampler = 0;
 
     public MeshVisualDrawManager(IndirectPrograms programs) {
-        super(programs);
+        super(programs, HeapSupport.GL_MESH);
     }
 
     private static void applyMaterialState(Material material) {
@@ -394,6 +393,11 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
     }
 
     @Override
+    protected boolean ordersSortedBlocks() {
+        return false;
+    }
+
+    @Override
     void submitSolid(Matrix4fc modelView) {
         builtDraws = 0;
         GpuBuffer vertexBuffer = meshPool.vertexBuffer();
@@ -441,8 +445,7 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
         GpuBufferSlice projSlice = RenderSystem.getProjectionMatrixBuffer();
         GpuBufferSlice lightSlice = RenderSystem.getShaderLights();
         GpuBufferSlice fogSlice = RenderSystem.getShaderFog();
-        GpuBufferSlice dynamicTransforms = RenderSystem.getDynamicUniforms()
-                                                       .writeTransform(new Matrix4f(modelView));
+        GpuBufferSlice dynamicTransforms = renderPassUniforms.dynamicTransforms(modelView);
         GpuTextureView overlayView = mc.gameRenderer.overlayTexture()
                                                     .getTextureView();
 
@@ -534,8 +537,7 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
         GpuBufferSlice projSlice = RenderSystem.getProjectionMatrixBuffer();
         GpuBufferSlice lightSlice = RenderSystem.getShaderLights();
         GpuBufferSlice fogSlice = RenderSystem.getShaderFog();
-        GpuBufferSlice dynamicTransforms = RenderSystem.getDynamicUniforms()
-                                                       .writeTransform(new Matrix4f(renderModelView));
+        GpuBufferSlice dynamicTransforms = renderPassUniforms.dynamicTransforms(renderModelView);
 
         GlStateOps._enableDepthTest();
         GlStateOps._depthMask(false);
@@ -551,8 +553,7 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
         // 26.4: the stage's subpass framebuffer already draws to every attachment of the stage.
         #if MC < 26.4
         if (mode == OitMode.GENERATE_COEFFICIENTS) {
-            GL20C.glDrawBuffers(
-                    new int[]{GL30C.GL_COLOR_ATTACHMENT0, GL30C.GL_COLOR_ATTACHMENT1, GL30C.GL_COLOR_ATTACHMENT2, GL30C.GL_COLOR_ATTACHMENT3});
+            GL20C.glDrawBuffers(RawOitChain.FOUR_TARGETS);
         } else {
             GL20C.glDrawBuffers(GL30C.GL_COLOR_ATTACHMENT0);
         }
@@ -658,8 +659,7 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
         GpuBufferSlice projSlice = RenderSystem.getProjectionMatrixBuffer();
         GpuBufferSlice lightSlice = RenderSystem.getShaderLights();
         GpuBufferSlice fogSlice = RenderSystem.getShaderFog();
-        GpuBufferSlice dynamicTransforms = RenderSystem.getDynamicUniforms()
-                                                       .writeTransform(new Matrix4f(renderModelView));
+        GpuBufferSlice dynamicTransforms = renderPassUniforms.dynamicTransforms(renderModelView);
 
         Minecraft mc = Minecraft.getInstance();
         RenderTarget target = mc.gameRenderer.mainRenderTarget();
@@ -725,6 +725,8 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
                                                  .getTextureView();
                     for (var pair : progressEntry.getValue()) {
                         IndirectInstancer<?> instancer = pair.getFirst();
+                        // Without a drawable mesh its instances have no pages.
+                        if (instancer.draws().isEmpty()) continue;
                         int objectSlot = instancer.local2ObjectUintOffset(pair.getSecond().index);
                         for (IndirectDraw draw : instancer.draws()) {
                             var mesh = draw.mesh();
@@ -814,9 +816,9 @@ public final class MeshVisualDrawManager extends IndirectDrawManager {
 
     private static GlProgramBuild[] oitPrograms(OitProgramKey key, Function<Stages, GlProgramBuild> build) {
         if (key.emission()) return new GlProgramBuild[]{build.apply(oitStages(key.key(), OitMode.EVALUATE, true))};
-        GlProgramBuild[] group = new GlProgramBuild[OitMode.values().length - 1];
-        for (OitMode mode : OitMode.values()) {
-            if (mode != OitMode.OFF) group[mode.ordinal() - 1] = build.apply(oitStages(key.key(), mode, false));
+        GlProgramBuild[] group = new GlProgramBuild[OitMode.PRODUCERS.length];
+        for (OitMode mode : OitMode.PRODUCERS) {
+            group[mode.ordinal() - 1] = build.apply(oitStages(key.key(), mode, false));
         }
         return group;
     }

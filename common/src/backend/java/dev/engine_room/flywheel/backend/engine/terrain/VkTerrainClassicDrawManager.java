@@ -171,7 +171,12 @@ final class VkTerrainClassicDrawManager implements TerrainDispatcher, SodiumTerr
 
     @Override
     public @Nullable SodiumTerrainOitReplay translucentOitReplay() {
-        return captured && !draws.isEmpty() ? this : null;
+        return hasGeometry() ? this : null;
+    }
+
+    @Override
+    public boolean hasGeometry() {
+        return captured && !draws.isEmpty();
     }
 
     @Override
@@ -241,6 +246,13 @@ final class VkTerrainClassicDrawManager implements TerrainDispatcher, SodiumTerr
             }
         }
         submit(cmd, pipeline);
+    }
+    #endif
+
+    #if MC < 26.4
+    @Override
+    public boolean requestMlab(OitInsertMode mode) {
+        return programs.terrain().requestTranslucentMlab(true, mode);
     }
     #endif
 

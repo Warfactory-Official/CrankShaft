@@ -28,7 +28,7 @@ import org.lwjgl.vulkan.VK10;
 import java.util.Optional;
 import java.util.OptionalDouble;
 
-public class OitFramebuffer {
+public class OitFramebuffer extends OitSkyLayers {
     public static final GpuFormat COEFFICIENTS_FORMAT = GpuFormat.RGBA16_FLOAT;
     public static final GpuFormat ACCUMULATE_FORMAT = GpuFormat.RGBA16_FLOAT;
     public static final GpuFormat NEAREST_DEPTH_FORMAT = GpuFormat.R32_FLOAT;
@@ -50,8 +50,11 @@ public class OitFramebuffer {
 
     private static final long BYTES_PER_PIXEL = 8L * 4L + 8L;
     private static final Vector4fc ZERO = new Vector4f(0.0f, 0.0f, 0.0f, 0.0f);
+    private static final GpuTextureView[] NO_COEFFICIENT_VIEWS = new GpuTextureView[0];
+    private static final long[] NO_COEFFICIENT_HANDLES = new long[0];
     private final GpuTexture[] coefficients = new GpuTexture[4];
-    private final GpuTextureView[] coefficientsView = new GpuTextureView[4];
+    private GpuTextureView[] coefficientsView = NO_COEFFICIENT_VIEWS;
+    private long[] vkCoefficientViews = NO_COEFFICIENT_HANDLES;
     private GpuTexture depthBounds;
     private GpuTexture accumulate;
     private int glCoefficientsArrayId;
@@ -68,22 +71,6 @@ public class OitFramebuffer {
     private GpuTextureView nearestDepthView;
     private long nearestDepthBytes;
 
-    #if MC < 26.3
-    private GpuTexture cloudsColor;
-    private GpuTexture cloudsDepth;
-    private GpuTextureView cloudsColorView;
-    private GpuTextureView cloudsDepthView;
-    private long cloudsBytes;
-
-    private GpuTexture weatherColor;
-    private GpuTexture weatherDepth;
-    private GpuTextureView weatherColorView;
-    private GpuTextureView weatherDepthView;
-    private long weatherBytes;
-    #endif
-
-    private int lastWidth = -1;
-    private int lastHeight = -1;
     private long trackedBytes;
 
     public OitFramebuffer() {
@@ -141,6 +128,21 @@ public class OitFramebuffer {
 
     public GpuTextureView coefficientsView(int layer) {
         return coefficientsView[layer];
+    }
+
+    /**
+     * Read-only attachments borrowed by the native pass for recording, empty for insert chains.
+     * Resizing replaces the entire set.
+     */
+    public GpuTextureView[] coefficientViews() {
+        return coefficientsView;
+    }
+
+    /**
+     * Vulkan handles for this set of wavelet targets. Borrowed read-only while recording.
+     */
+    public long[] vkCoefficientViews() {
+        return vkCoefficientViews;
     }
 
     public void bindOitReads(RenderPass pass, OitMode mode, GpuTextureView blueNoiseView, GpuSampler oitSampler,
@@ -202,6 +204,18 @@ public class OitFramebuffer {
         FlwMemoryTracker._allocGpuMemory(nearestDepthBytes);
     }
 
+    public void releaseNearestDepth() {
+        if (nearestDepth == null) {
+            return;
+        }
+        nearestDepthView.close();
+        nearestDepthView = null;
+        nearestDepth.close();
+        nearestDepth = null;
+        FlwMemoryTracker._freeGpuMemory(nearestDepthBytes);
+        nearestDepthBytes = 0;
+    }
+
     public void prepareEmission() {
         if (emission != null) {
             return;
@@ -213,80 +227,6 @@ public class OitFramebuffer {
         emissionBytes = (long) lastWidth * lastHeight * 8L;
         FlwMemoryTracker._allocGpuMemory(emissionBytes);
     }
-
-    #if MC < 26.3
-    public void prepareCloudsLayer() {
-        if (cloudsColor != null) {
-            return;
-        }
-        var device = RenderSystem.getDevice();
-        cloudsColor = device.createTexture(() -> "flywheel:oit/clouds_color", USAGE, GpuFormat.RGBA8_UNORM, lastWidth,
-                lastHeight, 1, 1);
-        cloudsColorView = device.createTextureView(cloudsColor);
-        cloudsDepth = device.createTexture(() -> "flywheel:oit/clouds_depth", USAGE, GpuFormat.D32_FLOAT, lastWidth,
-                lastHeight, 1, 1);
-        cloudsDepthView = device.createTextureView(cloudsDepth);
-        cloudsBytes = (long) lastWidth * lastHeight * 8L;
-        FlwMemoryTracker._allocGpuMemory(cloudsBytes);
-    }
-
-    public GpuTextureView cloudsColorView() {
-        return cloudsColorView;
-    }
-
-    public GpuTextureView cloudsDepthView() {
-        return cloudsDepthView;
-    }
-
-    public void seedCloudsDepth(CommandEncoder encoder, GpuTexture mainDepth) {
-        encoder.copyTextureToTexture(mainDepth, cloudsDepth, 0, 0, 0, 0, 0, lastWidth, lastHeight);
-    }
-
-    public RenderPassDescriptor cloudsLayerDescriptor() {
-        return RenderPassOps.builder(() -> "flywheel:oit/clouds_layer")
-                            .withColorAttachment(cloudsColorView,
-                                    Optional.of(new Vector4f(0.0f, 0.0f, 0.0f, 0.0f)))
-                            .withDepthAttachment(cloudsDepthView, OptionalDouble.empty())
-                            .withRenderArea(fullArea())
-                            .build();
-    }
-
-    public void prepareWeatherLayer() {
-        if (weatherColor != null) {
-            return;
-        }
-        var device = RenderSystem.getDevice();
-        weatherColor = device.createTexture(() -> "flywheel:oit/weather_color", USAGE, GpuFormat.RGBA8_UNORM, lastWidth,
-                lastHeight, 1, 1);
-        weatherColorView = device.createTextureView(weatherColor);
-        weatherDepth = device.createTexture(() -> "flywheel:oit/weather_depth", USAGE, GpuFormat.D32_FLOAT, lastWidth,
-                lastHeight, 1, 1);
-        weatherDepthView = device.createTextureView(weatherDepth);
-        weatherBytes = (long) lastWidth * lastHeight * 8L;
-        FlwMemoryTracker._allocGpuMemory(weatherBytes);
-    }
-
-    public GpuTextureView weatherColorView() {
-        return weatherColorView;
-    }
-
-    public GpuTextureView weatherDepthView() {
-        return weatherDepthView;
-    }
-
-    public void seedWeatherDepth(CommandEncoder encoder, GpuTexture mainDepth) {
-        encoder.copyTextureToTexture(mainDepth, weatherDepth, 0, 0, 0, 0, 0, lastWidth, lastHeight);
-    }
-
-    public RenderPassDescriptor weatherLayerDescriptor() {
-        return RenderPassOps.builder(() -> "flywheel:oit/weather_layer")
-                            .withColorAttachment(weatherColorView,
-                                    Optional.of(new Vector4f(0.0f, 0.0f, 0.0f, 0.0f)))
-                            .withDepthAttachment(weatherDepthView, OptionalDouble.empty())
-                            .withRenderArea(fullArea())
-                            .build();
-    }
-    #endif
 
     public static GpuFormat depthBoundsFormat() {
         #if MC >= 26.3
@@ -386,10 +326,6 @@ public class OitFramebuffer {
                             .build();
     }
 
-    private RenderPass.RenderArea fullArea() {
-        return new RenderPass.RenderArea(0, 0, lastWidth, lastHeight);
-    }
-
     public void delete() {
         deleteTargets();
     }
@@ -419,7 +355,9 @@ public class OitFramebuffer {
             instanceBoundsView = device.createTextureView(instanceBounds);
             splitBytes = INSTANCE_BOUNDS_FORMAT.blockSize();
         }
-        if (!VkContext.isVulkanHost() && OitConfig.coefficientArray()) {
+        coefficientsView = new GpuTextureView[coefficients.length];
+        boolean vulkan = VkContext.isVulkanHost();
+        if (!vulkan && OitConfig.coefficientArray()) {
             glCoefficientsArrayId = createGlCoefficientsArray(lastWidth, lastHeight);
             for (int i = 0; i < 4; i++) {
                 int viewId = GlStateOps._genTexture();
@@ -434,6 +372,12 @@ public class OitFramebuffer {
                 coefficients[i] = device.createTexture(() -> "flywheel:oit/coefficients" + layer, USAGE,
                         COEFFICIENTS_FORMAT, lastWidth, lastHeight, 1, 1);
                 coefficientsView[i] = device.createTextureView(coefficients[i]);
+            }
+        }
+        if (vulkan) {
+            vkCoefficientViews = new long[coefficientsView.length];
+            for (int i = 0; i < coefficientsView.length; i++) {
+                vkCoefficientViews[i] = VkContext.imageView(coefficientsView[i]);
             }
         }
         accumulate = device.createTexture(() -> "flywheel:oit/accumulate", USAGE, ACCUMULATE_FORMAT, lastWidth,
@@ -462,16 +406,17 @@ public class OitFramebuffer {
             instanceBounds.close();
             instanceBounds = null;
         }
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < coefficientsView.length; i++) {
             if (coefficientsView[i] != null) {
                 coefficientsView[i].close();
-                coefficientsView[i] = null;
             }
             if (coefficients[i] != null) {
                 coefficients[i].close();
                 coefficients[i] = null;
             }
         }
+        coefficientsView = NO_COEFFICIENT_VIEWS;
+        vkCoefficientViews = NO_COEFFICIENT_HANDLES;
         if (glCoefficientsArrayId != 0) {
             GlStateOps._deleteTexture(glCoefficientsArrayId);
             glCoefficientsArrayId = 0;
@@ -500,54 +445,7 @@ public class OitFramebuffer {
         }
         FlwMemoryTracker._freeGpuMemory(emissionBytes);
         emissionBytes = 0;
-        if (nearestDepthView != null) {
-            nearestDepthView.close();
-            nearestDepthView = null;
-        }
-        if (nearestDepth != null) {
-            nearestDepth.close();
-            nearestDepth = null;
-        }
-        FlwMemoryTracker._freeGpuMemory(nearestDepthBytes);
-        nearestDepthBytes = 0;
-        #if MC < 26.3
-        if (cloudsColorView != null) {
-            cloudsColorView.close();
-            cloudsColorView = null;
-        }
-        if (cloudsColor != null) {
-            cloudsColor.close();
-            cloudsColor = null;
-        }
-        if (cloudsDepthView != null) {
-            cloudsDepthView.close();
-            cloudsDepthView = null;
-        }
-        if (cloudsDepth != null) {
-            cloudsDepth.close();
-            cloudsDepth = null;
-        }
-        FlwMemoryTracker._freeGpuMemory(cloudsBytes);
-        cloudsBytes = 0;
-
-        if (weatherColorView != null) {
-            weatherColorView.close();
-            weatherColorView = null;
-        }
-        if (weatherColor != null) {
-            weatherColor.close();
-            weatherColor = null;
-        }
-        if (weatherDepthView != null) {
-            weatherDepthView.close();
-            weatherDepthView = null;
-        }
-        if (weatherDepth != null) {
-            weatherDepth.close();
-            weatherDepth = null;
-        }
-        FlwMemoryTracker._freeGpuMemory(weatherBytes);
-        weatherBytes = 0;
-        #endif
+        releaseNearestDepth();
+        deleteSkyLayers();
     }
 }

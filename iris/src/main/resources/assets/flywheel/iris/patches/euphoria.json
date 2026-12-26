@@ -3,7 +3,8 @@
   "name": "Complementary Euphoria",
   "testedVersions": [
     "ComplementaryEuphoria_r5.8.1",
-    "ComplementaryEuphoria_r5.9.3+1.10.5"
+    "ComplementaryEuphoria_r5.9.3+1.10.5",
+    "ComplementaryEuphoria_r5.10.1+1.11.7"
   ],
   "matches": [
     {

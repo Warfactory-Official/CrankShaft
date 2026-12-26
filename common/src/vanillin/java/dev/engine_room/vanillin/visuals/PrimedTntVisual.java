@@ -7,7 +7,6 @@ import dev.engine_room.flywheel.impl.compat.EntityFeatureCompat;
 import dev.engine_room.flywheel.lib.instance.InstanceTypes;
 import dev.engine_room.flywheel.lib.instance.TransformedInstance;
 import dev.engine_room.flywheel.lib.model.Models;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import dev.engine_room.flywheel.lib.visual.component.ShadowComponent;
 import net.minecraft.client.renderer.entity.TntRenderer;
@@ -20,7 +19,7 @@ import org.joml.Matrix4f;
 
 import java.util.Objects;
 
-public class PrimedTntVisual extends AbstractEntityVisual<PrimedTnt> implements SimpleDynamicVisual {
+public class PrimedTntVisual extends VanillinEntityVisual<PrimedTnt> implements SimpleDynamicVisual {
     private static final int WHITE_OVERLAY = OverlayTexture.pack(OverlayTexture.u(1.0F), 10);
 
     private final TransformedInstance instance;
@@ -42,7 +41,7 @@ public class PrimedTntVisual extends AbstractEntityVisual<PrimedTnt> implements 
 
     @Override
     public void beginFrame(DynamicVisual.Context ctx) {
-        if (!isVisible(ctx.frustum())) {
+        if (!shouldUpdate(ctx.frustum())) {
             return;
         }
         animate(ctx.partialTick());
@@ -50,6 +49,14 @@ public class PrimedTntVisual extends AbstractEntityVisual<PrimedTnt> implements 
         shadowComponent.strength(EntityFeatureCompat.shadowStrength(
                 (float) (1.0 - entity.distanceToSqr(ctx.camera().position()) / 256.0)));
         shadowComponent.beginFrame(ctx);
+    }
+
+    @Override
+    protected void setCameraVisible(boolean visible) {
+        instance.setVisible(visible);
+        if (!visible) {
+            shadowComponent.delete();
+        }
     }
 
     private void animate(float partialTick) {

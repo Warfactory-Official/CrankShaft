@@ -28,6 +28,32 @@ uniform sampler2D _flw_coefficients3;
     dst[3] = texelFetch(_flw_coefficients3, ivec2(gl_FragCoord.xy), 0)
 #endif
 
+#ifdef _FLW_SORTED_RESOLVE
+// Premultiplied, with a block blended by sorted.glsl: the layers already carry its transmittance in front of them.
+_FLW_SORTED_TEXTURE(0) _flw_sortedColor;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 texel = texelFetch(_flw_accumulate, px, 0);
+    vec4 block = texelFetch(_flw_sortedColor, px, 0);
+    vec3 color = block.rgb;
+    float through = block.a;
+    if (texel.a >= 1e-5) {
+        vec4 coefficients[4];
+        _FLW_FETCH_COEFFS(coefficients);
+        float total = total_transmittance(coefficients);
+        color += texel.rgb / texel.a * (1. - total);
+        through *= total;
+    }
+    #ifdef _FLW_OIT_EMISSION
+    color += texelFetch(_flw_emission, px, 0).rgb;
+    #endif
+    if (through == 1. && color == vec3(0.)) {
+        discard;
+    }
+    frag = vec4(color, 1. - through);
+}
+#else
 void main() {
     vec4 texel = texelFetch(_flw_accumulate, ivec2(gl_FragCoord.xy), 0);
 
@@ -47,3 +73,4 @@ void main() {
     frag = vec4(texel.rgb / texel.a, 1. - total);
     #endif
 }
+#endif

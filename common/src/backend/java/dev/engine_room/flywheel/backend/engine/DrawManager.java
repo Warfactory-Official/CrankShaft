@@ -2,17 +2,16 @@ package dev.engine_room.flywheel.backend.engine;
 
 import dev.engine_room.flywheel.api.backend.Engine;
 import dev.engine_room.flywheel.api.backend.RenderContext;
-import dev.engine_room.flywheel.api.instance.GpuPopulation;
-import dev.engine_room.flywheel.api.instance.GpuSimulation;
 import dev.engine_room.flywheel.api.instance.Instance;
 import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.model.Model;
 import dev.engine_room.flywheel.api.task.Plan;
 import dev.engine_room.flywheel.backend.FlwBackend;
+import dev.engine_room.flywheel.backend.engine.compute.ComputeScheduler;
 import dev.engine_room.flywheel.backend.engine.embed.Environment;
 import dev.engine_room.flywheel.backend.engine.embed.EnvironmentStorage;
-import dev.engine_room.flywheel.backend.engine.indirect.GpuIndirectInstancer;
 import dev.engine_room.flywheel.lib.task.ForEachPlan;
+import dev.engine_room.flywheel.lib.task.RecurringForEachPlan;
 import dev.engine_room.flywheel.lib.util.Pair;
 import it.unimi.dsi.fastutil.ints.Int2ObjectArrayMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
@@ -42,6 +41,11 @@ public abstract class DrawManager<N extends AbstractInstancer<?>> {
      * <p>This map is populated as instancers are requested and contains both initialized and uninitialized instancers.
      */
     protected final Map<InstancerKey<?>, N> instancers = new ConcurrentHashMap<>();
+    private final ArrayList<N> frameInstancers = new ArrayList<>();
+    private boolean instancersCreated;
+    private boolean instancerMembershipChanged;
+    private boolean instancePagesChanged;
+    private volatile boolean compactionRequested;
     /**
      * A list of instancers that have not yet been initialized.
      *
@@ -151,24 +155,11 @@ public abstract class DrawManager<N extends AbstractInstancer<?>> {
         return getInstancer(new InstancerKey<>(environment, type, model, bias));
     }
 
-    public boolean supportsGpuSimulation() {
-        return false;
-    }
-
-    public GpuPopulation getGpuPopulation(Environment environment, Object identity, InstanceType<?> type, Model model,
-                                           GpuSimulation simulation, int capacity, int bias) {
-        if (!supportsGpuSimulation()) {
-            throw new UnsupportedOperationException("This backend has no GPU population support");
-        }
-        var key = new InstancerKey<>(environment, type, model, bias,
-                new GpuPopulationKey(identity, simulation, capacity));
-        var instancer = instancers.compute(key, (populationKey, current) -> {
-            if (current == null || ((GpuIndirectInstancer<?>) current).population().deleted()) {
-                return createAndDeferInit.apply(populationKey);
-            }
-            return current;
-        });
-        return ((GpuIndirectInstancer<?>) instancer).population();
+    /**
+     * Null on backends without compute.
+     */
+    public @Nullable ComputeScheduler compute() {
+        return null;
     }
 
     @SuppressWarnings("unchecked")
@@ -178,7 +169,34 @@ public abstract class DrawManager<N extends AbstractInstancer<?>> {
 
     public Plan<RenderContext> createFramePlan() {
         // Go wide on instancers to process deletions in parallel.
-        return ForEachPlan.of(() -> new ArrayList<>(instancers.values()), AbstractInstancer::parallelUpdate);
+        return new RecurringForEachPlan<>(ForEachPlan.of(this::frameInstancers, AbstractInstancer::parallelUpdate));
+    }
+
+    // Visual tasks only raise this flag. The frame plan consumes it after joining all of them.
+    final void requestCompaction() {
+        if (!compactionRequested) {
+            compactionRequested = true;
+        }
+    }
+
+    // Visual updates have joined before this plan starts. Its workers finish before render retires empty
+    // instancers. Retirements shrink the map, but new instancers can fill it again before the next plan.
+    private List<N> frameInstancers() {
+        int size = instancers.size();
+        if (instancersCreated || frameInstancers.size() != size) {
+            instancersCreated = false;
+            frameInstancers.clear();
+            frameInstancers.ensureCapacity(size);
+            for (N instancer : instancers.values()) {
+                frameInstancers.add(instancer);
+            }
+        }
+        // Refresh the list even on a quiet frame so it releases retired instancers.
+        if (!compactionRequested) {
+            return List.of();
+        }
+        compactionRequested = false;
+        return frameInstancers;
     }
 
     public void render(LightStorage _, EnvironmentStorage _, Matrix4fc _,
@@ -197,6 +215,11 @@ public abstract class DrawManager<N extends AbstractInstancer<?>> {
             }
         }
         initializationQueue.clear();
+    }
+
+    /** Whether this frame has instance draws that will share the terrain composite. */
+    public boolean hasTranslucentInstances() {
+        return false;
     }
 
     public boolean renderOit(LightStorage _, EnvironmentStorage _,
@@ -219,9 +242,48 @@ public abstract class DrawManager<N extends AbstractInstancer<?>> {
         return false;
     }
 
+    // Workers only raise the flag. Both indirect managers consume it after the visual join,
+    // including any moves the face culler made on the render thread.
+    public final void instancerEmptied() {
+        instancerMembershipChanged = true;
+    }
+
+    public final void instancePagesChanged() {
+        instancePagesChanged = true;
+    }
+
+    protected final boolean takeInstancerChanges() {
+        boolean changed = instancerMembershipChanged;
+        instancerMembershipChanged = false;
+        if (changed) {
+            instancePagesChanged = true;
+        }
+        return changed;
+    }
+
+    protected final boolean takePageChanges() {
+        boolean changed = instancePagesChanged;
+        instancePagesChanged = false;
+        return changed;
+    }
+
+    protected final void removeEmptyInstancers() {
+        instancers.values().removeIf(instancer -> {
+            if (instancer.instanceCount() > 0) {
+                return false;
+            }
+            instancer.clear();
+            return true;
+        });
+    }
+
     public void onRenderOriginChanged() {
-        instancers.values()
-                  .forEach(AbstractInstancer::clear);
+        // The previous view is expressed in the new origin. Treat the next upload as fresh
+        // so old relative positions cannot generate a camera-sized velocity.
+        if (isShaderPackGuest()) {
+            instancers.values().forEach(AbstractInstancer::resetMotionHistory);
+            if (compute() != null) compute().resetMotionHistory();
+        }
     }
 
     public abstract void renderCrumbling(List<Engine.CrumblingBlock> crumblingBlocks);
@@ -232,9 +294,12 @@ public abstract class DrawManager<N extends AbstractInstancer<?>> {
 
     private N createAndDeferInit(InstancerKey<?> key) {
         var out = create(key);
+        instancersCreated = true;
+        instancerMembershipChanged = true;
 
-        // Only queue the instancer for initialization if it has anything to render.
-        if (modelHasNoIssues(key.model())) {
+        // Only queue the instancer for initialization if it has anything to render. Without compute there is no memory
+        // for a type's structs.
+        if (modelHasNoIssues(key.model()) && (compute() != null || key.type().structs().isEmpty())) {
             // Thread safety: this method is called atomically from within computeIfAbsent,
             // so you'd think we don't need extra synchronization to protect the queue, but
             // somehow threads can race here and wind up never initializing an instancer.
@@ -249,6 +314,7 @@ public abstract class DrawManager<N extends AbstractInstancer<?>> {
             hiddenInstances.clear();
         }
         instancers.clear();
+        frameInstancers.clear();
         initializationQueue.clear();
     }
 

@@ -130,6 +130,8 @@ public final class DhStaticVisuals {
         var provider = provider();
         if (sections == null || provider == null || !provider.available()) return;
         var context = manager.currentFrameContext();
+        // Null for the rest of a frame whose shadow pass fell back to another backend.
+        if (context == null) return;
         var batches = sections.selected(meshes, buffers.flywheel$staticSections(), context);
         if (far.nearVanilla() && !sections.selectedMain(meshes, context).isEmpty()) {
             // Native water writes this same texture before the main draw. Preserve it before our own geometry too.
@@ -292,8 +294,8 @@ public final class DhStaticVisuals {
                                         (x + 1) * width, (z + 1) * width);
                                 pages.put(pos, page);
                                 clips.ensure((long) clipRanges.size() * 32);
-                                clips.write((long) page.clipId * 32, new int[]{x * width, -1_000_000_000,
-                                        z * width, 0, (x + 1) * width, 1_000_000_000, (z + 1) * width, 0}, 8);
+                                clips.writeInts((long) page.clipId * 32, x * width, -1_000_000_000, z * width, 0,
+                                        (x + 1) * width, 1_000_000_000, (z + 1) * width, 0);
                             }
                             page.update(instance.templateId(), instance.slot(), add);
                             if (page.instances.isEmpty()) {
@@ -382,25 +384,31 @@ public final class DhStaticVisuals {
         private void uploadMembership(FarStaticMeshes meshes) {
             if (dirtyPages.isEmpty()) return;
             membershipUploads++;
+            int maxMappings = 0;
             for (var page : dirtyPages) {
                 if (page.mappingCount != 0) mappingRanges.free(page.mappingOffset, page.mappingCount);
-                page.mappingCount = page.instances.values().stream().mapToInt(IntOpenHashSet::size).sum();
+                page.mappingCount = 0;
+                for (var instances : page.instances.values()) page.mappingCount += instances.size();
+                maxMappings = Math.max(maxMappings, page.mappingCount);
                 page.mappingOffset = mappingRanges.allocate(page.mappingCount);
             }
             mappings.ensure((long) mappingRanges.size() * 8);
+            int[] words = new int[maxMappings * 2];
+            int[] slots = new int[maxMappings];
             for (var page : dirtyPages) {
-                int[] words = new int[page.mappingCount * 2];
                 int index = 0;
                 page.groups.clear();
                 for (var entry : page.instances.int2ObjectEntrySet()) {
                     int first = page.mappingOffset + index / 2;
-                    int[] slots = entry.getValue().toIntArray();
-                    Arrays.sort(slots);
+                    int count = entry.getValue().size();
+                    entry.getValue().toArray(slots);
+                    Arrays.sort(slots, 0, count);
                     double minAnchorX = Double.POSITIVE_INFINITY, minAnchorY = Double.POSITIVE_INFINITY;
                     double minAnchorZ = Double.POSITIVE_INFINITY;
                     double maxAnchorX = Double.NEGATIVE_INFINITY, maxAnchorY = Double.NEGATIVE_INFINITY;
                     double maxAnchorZ = Double.NEGATIVE_INFINITY;
-                    for (int slot : slots) {
+                    for (int i = 0; i < count; i++) {
+                        int slot = slots[i];
                         var instance = meshes.instance(slot);
                         var bounds = instance.bounds();
                         words[index++] = slot;
@@ -416,10 +424,10 @@ public final class DhStaticVisuals {
                         maxAnchorY = Math.max(maxAnchorY, y);
                         maxAnchorZ = Math.max(maxAnchorZ, z);
                     }
-                    page.groups.add(new Group(entry.getIntKey(), first, entry.getValue().size(),
+                    page.groups.add(new Group(entry.getIntKey(), first, count,
                             minAnchorX, minAnchorY, minAnchorZ, maxAnchorX, maxAnchorY, maxAnchorZ));
                 }
-                mappings.write((long) page.mappingOffset * 8, words, words.length);
+                mappings.write((long) page.mappingOffset * 8, words, index);
             }
             dirtyPages.clear();
         }

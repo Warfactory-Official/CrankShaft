@@ -25,7 +25,6 @@ import dev.engine_room.flywheel.backend.glsl.GlslVersion;
 import dev.engine_room.flywheel.lib.memory.FlwMemoryTracker;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.opengl.*;
-import org.lwjgl.system.MemoryStack;
 
 import java.util.EnumMap;
 import java.util.function.Consumer;
@@ -59,7 +58,18 @@ public final class RawOitChain implements AutoCloseable {
         return new RawOitChain(framebuffer, insert);
     }
 
-    private static final OitMode[] WAVELET = {OitMode.DEPTH_RANGE, OitMode.GENERATE_COEFFICIENTS, OitMode.EVALUATE};
+    private static final int[] ONE_TARGET = {GL30C.GL_COLOR_ATTACHMENT0};
+    private static final int[] TWO_TARGETS = {GL30C.GL_COLOR_ATTACHMENT0, GL30C.GL_COLOR_ATTACHMENT1};
+    private static final float[] CLEAR_COLOR = {0, 0, 0, 0};
+    private static final float[] CLEAR_NEAREST_DEPTH = {-1, 0, 0, 0};
+    #if MC >= 26.4
+    private static final float[] CLEAR_BOUNDS = {-Float.MAX_VALUE, 0, 0, 0};
+    #else
+    static final int[] FOUR_TARGETS = {GL30C.GL_COLOR_ATTACHMENT0, GL30C.GL_COLOR_ATTACHMENT1,
+            GL30C.GL_COLOR_ATTACHMENT2, GL30C.GL_COLOR_ATTACHMENT3};
+    private static final float[] CLEAR_BOUNDS = {-Float.MAX_VALUE, -Float.MAX_VALUE, 0, 0};
+    #endif
+
     private final EnumMap<OitInsertMode, AsyncGlProgram> resolves = new EnumMap<>(OitInsertMode.class);
     private final EnumMap<OitInsertMode, AsyncGlProgram> emissionResolves = new EnumMap<>(OitInsertMode.class);
     private @Nullable AsyncGlProgram composite;
@@ -188,12 +198,12 @@ public final class RawOitChain implements AutoCloseable {
                 depthBins(target, emission, producer);
                 return true;
                 #else
-                for (OitMode pass : WAVELET) {
+                for (OitMode pass : OitMode.PRODUCERS) {
                     attachWavelet(target, pass);
                     if (pass == OitMode.DEPTH_RANGE)
-                        clear(0, -Float.MAX_VALUE, -Float.MAX_VALUE, 0, 0);
+                        clear(0, CLEAR_BOUNDS);
                     else for (int i = 0; i < (pass == OitMode.GENERATE_COEFFICIENTS ? 4 : 1); i++)
-                        clear(i, 0, 0, 0, 0);
+                        clear(i, CLEAR_COLOR);
                     var window = new RawOitPass(target, pass, null, false, opaqueDepth,
                             () -> bindProducer(target, pass, null, false));
                     window.bind();
@@ -212,7 +222,7 @@ public final class RawOitChain implements AutoCloseable {
             if (emission) {
                 framebuffer.prepareEmission();
                 attach(target, id(framebuffer.emissionView()));
-                clear(0, 0, 0, 0, 0);
+                clear(0, CLEAR_COLOR);
                 var window = borrowedEmission(target, mode, () -> {
                 });
                 window.bind();
@@ -277,7 +287,7 @@ public final class RawOitChain implements AutoCloseable {
         int bins1 = id(framebuffer.coefficientsView(1));
         int accumulate = id(framebuffer.accumulateView());
         attach(target, id(bounds));
-        clear(0, -Float.MAX_VALUE, 0, 0, 0);
+        clear(0, CLEAR_BOUNDS);
         depthBinStage(target, OitMode.DEPTH_RANGE, false, null, () -> attach(target, id(bounds)), producer);
 
         // Vanilla's BLIT_DEPTH_BOUNDS: the pixels the cull's depth test rejects keep their bounds.
@@ -295,12 +305,12 @@ public final class RawOitChain implements AutoCloseable {
         var inputs = new DepthBinOit.Inputs(culled, framebuffer.coefficientsView(0),
                 framebuffer.coefficientsView(1));
         attach(target, bins0, bins1);
-        clear(0, 0, 0, 0, 0);
-        clear(1, 0, 0, 0, 0);
+        clear(0, CLEAR_COLOR);
+        clear(1, CLEAR_COLOR);
         depthBinStage(target, OitMode.GENERATE_COEFFICIENTS, false, inputs, () -> attach(target, bins0, bins1),
                 producer);
         attach(target, accumulate);
-        clear(0, 0, 0, 0, 0);
+        clear(0, CLEAR_COLOR);
         depthBinStage(target, OitMode.EVALUATE, false, inputs, () -> attach(target, accumulate), producer);
         if (emission) depthBinStage(target, OitMode.EVALUATE, true, inputs, () -> attach(target, accumulate), producer);
 
@@ -486,7 +496,7 @@ public final class RawOitChain implements AutoCloseable {
         #if MC >= 26.4
         // 26.4: only inserts resolve here; depth bins composite in depthBins.
         attach(target, id(target.color()), id(framebuffer.nearestDepthView()));
-        clear(1, -1, 0, 0, 0);
+        clear(1, CLEAR_NEAREST_DEPTH);
         insert.bindStorage(mode);
         #else
         if (mode == null) {
@@ -495,7 +505,7 @@ public final class RawOitChain implements AutoCloseable {
             texture(RawOitShaders.ACCUMULATE_UNIT, framebuffer.accumulateView());
         } else {
             attach(target, id(target.color()), id(framebuffer.nearestDepthView()));
-            clear(1, -1, 0, 0, 0);
+            clear(1, CLEAR_NEAREST_DEPTH);
             insert.bindStorage(mode);
         }
         #endif
@@ -546,10 +556,7 @@ public final class RawOitChain implements AutoCloseable {
         program.bind();
         RawOitShaders.bind(program, target);
         GL20C.glUniform1i(program.getUniformLocation("_flw_rawInsert"), mode != null ? 1 : 0);
-        try (var stack = MemoryStack.stackPush()) {
-            GL20C.glUniformMatrix4fv(program.getUniformLocation("_flw_rawProjection"), false,
-                    target.projection().get(stack.mallocFloat(16)));
-        }
+        program.setMat4("_flw_rawProjection", target.projection());
         texture(RawOitShaders.ACCUMULATE_UNIT,
                 mode == null ? framebuffer.accumulateView() : framebuffer.nearestDepthView());
         if (mode == null) texture(RawOitShaders.DEPTH_RANGE_UNIT, framebuffer.depthBoundsView());
@@ -569,7 +576,7 @@ public final class RawOitChain implements AutoCloseable {
     private void attachWavelet(RawOitTarget target, OitMode mode) {
         switch (mode) {
             case DEPTH_RANGE -> attach(target, id(framebuffer.depthBoundsView()));
-            case GENERATE_COEFFICIENTS -> attach(target, id(framebuffer.coefficientsView(0)),
+            case GENERATE_COEFFICIENTS -> attach(target, FOUR_TARGETS, id(framebuffer.coefficientsView(0)),
                     id(framebuffer.coefficientsView(1)), id(framebuffer.coefficientsView(2)),
                     id(framebuffer.coefficientsView(3)));
             case EVALUATE -> attach(target, id(framebuffer.accumulateView()));
@@ -578,27 +585,34 @@ public final class RawOitChain implements AutoCloseable {
     }
     #endif
 
-    private void attach(RawOitTarget target, int... colors) {
+    private void attach(RawOitTarget target, int color) {
+        attach(target, ONE_TARGET, color, 0, 0, 0);
+    }
+
+    private void attach(RawOitTarget target, int color0, int color1) {
+        attach(target, TWO_TARGETS, color0, color1, 0, 0);
+    }
+
+    private void attach(RawOitTarget target, int[] buffers, int color0, int color1, int color2, int color3) {
         GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_DEPTH_ATTACHMENT, 0, 0);
         GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_STENCIL_ATTACHMENT, 0, 0);
         GL45C.glNamedFramebufferTexture(framebufferId,
                 target.stencil() < 0 ? GL30C.GL_DEPTH_ATTACHMENT : GL30C.GL_DEPTH_STENCIL_ATTACHMENT,
                 id(target.depth()), 0);
-        for (int i = 0; i < 4; i++)
-            GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_COLOR_ATTACHMENT0 + i,
-                    i < colors.length ? colors[i] : 0, 0);
-        int[] buffers = new int[colors.length];
-        for (int i = 0; i < buffers.length; i++) buffers[i] = GL30C.GL_COLOR_ATTACHMENT0 + i;
+        GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_COLOR_ATTACHMENT0, color0, 0);
+        GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_COLOR_ATTACHMENT1, color1, 0);
+        GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_COLOR_ATTACHMENT2, color2, 0);
+        GL45C.glNamedFramebufferTexture(framebufferId, GL30C.GL_COLOR_ATTACHMENT3, color3, 0);
         GL45C.glNamedFramebufferDrawBuffers(framebufferId, buffers);
         // Native host setup binds raw GL framebuffers between producer callbacks.
         GlStateOps.writeFbo(-1);
         GlStateOps._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, framebufferId);
     }
 
-    private void clear(int attachment, float r, float g, float b, float a) {
+    private void clear(int attachment, float[] color) {
         GlStateOps._disableScissorTest();
         GlStateOps._colorMask(attachment, 15);
-        GL45C.glClearNamedFramebufferfv(framebufferId, GL11C.GL_COLOR, attachment, new float[]{r, g, b, a});
+        GL45C.glClearNamedFramebufferfv(framebufferId, GL11C.GL_COLOR, attachment, color);
     }
 
     private static int id(GpuTextureView texture) {
@@ -606,10 +620,21 @@ public final class RawOitChain implements AutoCloseable {
     }
 
     private static void texture(int unit, GpuTextureView texture) {
+        texture(unit, texture, ((GlSampler) RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST)).getId());
+    }
+
+    #if MC < 26.3
+    static void bindLayer(int index, GpuTextureView color, GpuTextureView depth, int sampler) {
+        int unit = RawOitShaders.LAYER_UNIT + 2 * index;
+        texture(unit, color, sampler);
+        texture(unit + 1, depth, sampler);
+    }
+    #endif
+
+    private static void texture(int unit, GpuTextureView texture, int sampler) {
         GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + unit);
         GL11C.glBindTexture(GL11C.GL_TEXTURE_2D, id(texture));
-        GL33C.glBindSampler(unit, ((GlSampler) RenderSystem.getSamplerCache()
-                                                           .getClampToEdge(FilterMode.NEAREST)).getId());
+        GL33C.glBindSampler(unit, sampler);
     }
 
     private static Compilation stage() {
@@ -679,13 +704,25 @@ public final class RawOitChain implements AutoCloseable {
     @Override
     public void close() {
         closePrograms();
+        sources = null;
         if (ownsStorage) insert.delete();
+        deleteScratch();
+    }
+
+    /**
+     * Frees this view's storage and keeps its programs; the next frame allocates it again.
+     */
+    public void release() {
+        if (ownsStorage) insert.release();
+        deleteScratch();
+    }
+
+    private void deleteScratch() {
         if (framebufferId != 0) {
             GL30C.glDeleteFramebuffers(framebufferId);
             GL30C.glDeleteVertexArrays(vertexArray);
             framebufferId = vertexArray = 0;
         }
-        sources = null;
         if (opaqueDepth != 0) {
             GL11C.glDeleteTextures(opaqueDepth);
             FlwMemoryTracker._freeGpuMemory((long) snapshotWidth * snapshotHeight * 4);

@@ -2,6 +2,7 @@ package dev.engine_room.vanillin.compose;
 
 import dev.engine_room.flywheel.api.visual.DynamicVisual;
 import dev.engine_room.flywheel.api.visual.EntityVisual;
+import dev.engine_room.flywheel.api.visual.RenderOriginAwareVisual;
 import dev.engine_room.flywheel.api.visual.TickableVisual;
 import dev.engine_room.flywheel.api.visual.Visual;
 import dev.engine_room.flywheel.api.visualization.VisualizationContext;
@@ -9,10 +10,16 @@ import dev.engine_room.flywheel.impl.compat.EntityFeatureCompat;
 import dev.engine_room.flywheel.lib.visual.AbstractVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleTickableVisual;
+import dev.engine_room.vanillin.elements.FireElement;
+import dev.engine_room.vanillin.elements.HitboxElement;
+import dev.engine_room.vanillin.elements.LeashElement;
+import dev.engine_room.vanillin.elements.NameTagElement;
+import dev.engine_room.vanillin.elements.ShadowElement;
 import net.minecraft.world.entity.Entity;
 import org.jspecify.annotations.Nullable;
 
-public class ComposableEntityVisual<T extends Entity> extends AbstractVisual implements EntityVisual<T>, SimpleTickableVisual, SimpleDynamicVisual {
+public class ComposableEntityVisual<T extends Entity> extends AbstractVisual
+        implements EntityVisual<T>, SimpleTickableVisual, SimpleDynamicVisual, RenderOriginAwareVisual {
     private final T entity;
     private final Controller<T> controller;
     // Parallel array to Controller.elements mapping element configurations to instantiated visuals.
@@ -38,6 +45,25 @@ public class ComposableEntityVisual<T extends Entity> extends AbstractVisual imp
         for (var visual : visuals) {
             if (visual instanceof SimpleTickableVisual tickable) {
                 tickable.tick(context);
+            }
+        }
+    }
+
+    @Override
+    public void onRenderOriginChanged(float partialTick) {
+        for (int i = 0; i < visuals.length; i++) {
+            var visual = visuals[i];
+            // These built-ins place every instance from the current context in beginFrame.
+            if (visual == null || visual instanceof FireElement || visual instanceof HitboxElement
+                    || visual instanceof LeashElement || visual instanceof NameTagElement || visual instanceof ShadowElement) {
+                continue;
+            }
+            if (visual instanceof RenderOriginAwareVisual aware) {
+                aware.onRenderOriginChanged(partialTick);
+            } else {
+                // updateElements recreates the element if its predicate still holds at the new origin.
+                visual.delete();
+                visuals[i] = null;
             }
         }
     }

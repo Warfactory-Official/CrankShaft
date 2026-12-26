@@ -20,6 +20,7 @@ import dev.engine_room.flywheel.impl.visualization.VisualizationManagerImpl;
 import dev.engine_room.flywheel.lib.util.ResourceUtil;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.IntArrays;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
@@ -38,7 +39,6 @@ import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.Mth;
-import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL15C;
@@ -63,6 +63,7 @@ import java.util.function.Consumer;
  */
 public final class VoxyStaticSections implements AutoCloseable {
     private static final int TOMBSTONE = -1;
+    private static final int[] ZERO_COUNT = {0};
     private final AsyncNodeManager nodes;
     private final WorldEngine world;
     private final Long2ObjectOpenHashMap<Section> sections = new Long2ObjectOpenHashMap<>();
@@ -108,7 +109,14 @@ public final class VoxyStaticSections implements AutoCloseable {
     private final List<FarStaticDraw.DrawBatch> batches = new ArrayList<>();
     private final List<FarStaticDraw.DrawBatch> mainBatches = new ArrayList<>();
     private final List<FarStaticDraw.DrawBatch> pendingBatches = new ArrayList<>();
-    private final List<FarStaticDraw.DrawBatch> drawPackets = new ArrayList<>();
+    private final ArrayList<FarStaticDraw.DrawBatch> drawPackets = new ArrayList<>();
+    private final IntOpenHashSet dirtyTemplates = new IntOpenHashSet();
+
+    // Render-thread uploads consume the written prefix before the next pass reuses it.
+    private final Int2ObjectOpenHashMap<IntArrayList> commandGroups = new Int2ObjectOpenHashMap<>();
+    private final List<IntArrayList> groupStorage = new ArrayList<>();
+    private int[] drawWords = IntArrays.EMPTY_ARRAY;
+    private int[] instanceWords = IntArrays.EMPTY_ARRAY;
     private @Nullable FarStaticMeshes meshes;
     private @Nullable AbstractRenderPipeline pipeline;
     private @Nullable ShaderSources programSources;
@@ -151,9 +159,7 @@ public final class VoxyStaticSections implements AutoCloseable {
     }
 
     public boolean available() {
-        if (pipeline == null) return false;
-        var provider = VoxyStaticVisuals.provider(pipeline);
-        return provider != null && provider.available(pipeline);
+        return VoxyStaticVisuals.DRAW.available(pipeline);
     }
 
     /**
@@ -357,7 +363,11 @@ public final class VoxyStaticSections implements AutoCloseable {
         basePageYs.clear();
         basePages = 0;
         mainBatches.clear();
-        for (var page : List.copyOf(pendingPages)) removePending(page);
+        if (!pendingPages.isEmpty()) {
+            dirtyPendingPages.addAll(pendingPages);
+            pendingPages.clear();
+            pendingCommandsDirty = true;
+        }
     }
 
     /**
@@ -601,7 +611,7 @@ public final class VoxyStaticSections implements AutoCloseable {
                 uploadPending();
                 GL45C.glClearNamedBufferSubData(countBuffer.handle(), GL30C.GL_R32UI, 0,
                         (long) templateCapacity * 4, GL30C.GL_RED_INTEGER, GL11C.GL_UNSIGNED_INT,
-                        new int[]{0});
+                        ZERO_COUNT);
                 GlStateManager._glUseProgram(commandProgram);
                 GL30C.glUniform1ui(0, viewport.frameId);
                 GL30C.glUniform1ui(1, hashWords.length / 4 - 1);
@@ -641,13 +651,12 @@ public final class VoxyStaticSections implements AutoCloseable {
 
     public void draw(AbstractRenderPipeline pipeline, MDICViewport viewport) {
         if (!commandsReady || meshes == null || sections.isEmpty() || drawPackets.isEmpty()) return;
-        var provider = VoxyStaticVisuals.provider(pipeline);
-        if (provider == null || !provider.available(pipeline)) return;
-        if (pipeline instanceof NormalRenderPipeline) pipeline.setupAndBindOpaque(viewport);
+        if (!VoxyStaticVisuals.DRAW.available(pipeline)) return;
+        pipeline.setupAndBindOpaque(viewport);
         try (var _ = FarGlState.capture()) {
             GlCompat.pushDebugGroup("far/static_voxy_draw");
             try {
-                provider.draw(meshes, drawPackets, mappingBuffer.gpuBuffer(), clipBuffer.gpuBuffer(), pipeline,
+                VoxyStaticVisuals.DRAW.draw(meshes, drawPackets, mappingBuffer.gpuBuffer(), clipBuffer.gpuBuffer(), pipeline,
                         viewport);
             } finally {
                 GlCompat.popDebugGroup();
@@ -686,15 +695,14 @@ public final class VoxyStaticSections implements AutoCloseable {
      */
     public void drawNear(AbstractRenderPipeline pipeline, MDICViewport viewport) {
         if (!commandsReady || meshes == null || sections.isEmpty()) return;
-        var provider = VoxyStaticVisuals.provider(pipeline);
-        if (provider == null || !provider.available(pipeline)) return;
-        selectMainPages(new Vec3(viewport.cameraX, viewport.cameraY, viewport.cameraZ));
+        if (!VoxyStaticVisuals.DRAW.available(pipeline)) return;
+        selectMainPages(viewport.cameraX, viewport.cameraZ);
         if (mainBatches.isEmpty()) return;
         pipeline.setupAndBindOpaque(viewport);
         try (var _ = FarGlState.capture()) {
             GlCompat.pushDebugGroup("far/static_voxy_near");
             try {
-                provider.draw(meshes, mainBatches, mappingBuffer.gpuBuffer(), clipBuffer.gpuBuffer(), pipeline,
+                VoxyStaticVisuals.DRAW.draw(meshes, mainBatches, mappingBuffer.gpuBuffer(), clipBuffer.gpuBuffer(), pipeline,
                         viewport);
             } finally {
                 GlCompat.popDebugGroup();
@@ -710,15 +718,15 @@ public final class VoxyStaticSections implements AutoCloseable {
         long epoch = SceneOcclusion.of(context.level()).frameEpoch();
         if (!commandsReady || currentViewEpoch != epoch || mainDrawEpoch == epoch || meshes == null || sections.isEmpty()
                 || pipeline == null || currentViewport == null) return;
-        var provider = VoxyStaticVisuals.provider(pipeline);
-        if (provider == null || !provider.available(pipeline)) return;
+        if (!VoxyStaticVisuals.DRAW.available(pipeline)) return;
         try (var _ = FarGlState.capture()) {
             GlCompat.pushDebugGroup("far/static_voxy_main");
             try {
-                selectMainPages(context.camera().position());
+                var camera = context.camera().position();
+                selectMainPages(camera.x, camera.z);
                 if (mainBatches.isEmpty()) return;
-                provider.drawMain(meshes, mainBatches, mappingBuffer.gpuBuffer(), clipBuffer.gpuBuffer(), pipeline,
-                        currentViewport, context);
+                VoxyStaticVisuals.DRAW.drawMain(meshes, mainBatches, mappingBuffer.gpuBuffer(),
+                        clipBuffer.gpuBuffer(), pipeline, context);
                 mainDrawEpoch = epoch;
             } finally {
                 GlCompat.popDebugGroup();
@@ -726,8 +734,21 @@ public final class VoxyStaticSections implements AutoCloseable {
         }
     }
 
-    private void selectMainPages(Vec3 camera) {
-        int chunkX = Mth.floor(camera.x) >> 4, chunkZ = Mth.floor(camera.z) >> 4;
+    private IntArrayList commandGroup(int template) {
+        var words = commandGroups.get(template);
+        if (words == null) {
+            int index = commandGroups.size();
+            if (index == groupStorage.size()) groupStorage.add(new IntArrayList());
+            words = groupStorage.get(index);
+            words.clear();
+            commandGroups.put(template, words);
+        }
+        return words;
+    }
+
+    private void selectMainPages(double cameraX, double cameraZ) {
+        int chunkX = Mth.floor(cameraX) >> 4;
+        int chunkZ = Mth.floor(cameraZ) >> 4;
         float radius = LodCompat.vanillaRadius();
         int radiusBits = Float.floatToIntBits(radius);
         if (mainMembershipVersion == membershipVersion && mainChunkX == chunkX && mainChunkZ == chunkZ
@@ -740,16 +761,17 @@ public final class VoxyStaticSections implements AutoCloseable {
         int maxX = Mth.floor((chunkX << 4) + 16 + radius) >> 5;
         int minZ = Mth.floor((chunkZ << 4) - radius) >> 5;
         int maxZ = Mth.floor((chunkZ << 4) + 16 + radius) >> 5;
-        var commands = new Int2ObjectOpenHashMap<IntArrayList>();
+        commandGroups.clear();
         for (int y : basePageYs.keySet())
             for (int z = minZ; z <= maxZ; z++) {
                 for (int x = minX; x <= maxX; x++) {
                     var section = sections.get(WorldEngine.getWorldSectionId(0, x, y, z));
                     if (section == null) continue;
                     int firstInstance = section.mappingOffset;
-                    for (var group : section.members.int2ObjectEntrySet()) {
+                    for (var iter = section.members.int2ObjectEntrySet().fastIterator(); iter.hasNext(); ) {
+                        var group = iter.next();
                         var template = meshes.template(group.getIntKey());
-                        var words = commands.computeIfAbsent(template.id(), _ -> new IntArrayList());
+                        var words = commandGroup(template.id());
                         words.add(template.indexCount());
                         words.add(group.getValue().size());
                         words.add(template.firstIndex());
@@ -760,31 +782,33 @@ public final class VoxyStaticSections implements AutoCloseable {
                 }
             }
         mainBatches.clear();
-        if (commands.isEmpty()) return;
+        if (commandGroups.isEmpty()) return;
         int totalWords = 0;
-        for (var words : commands.values()) totalWords += words.size();
+        for (var words : commandGroups.values()) totalWords += words.size();
         mainCommands.ensure((long) totalWords * 4);
-        mainCounts.ensure((long) commands.size() * 4);
-        var counts = new int[commands.size()];
+        mainCounts.ensure((long) commandGroups.size() * 4);
+        drawWords = IntArrays.grow(drawWords, commandGroups.size(), 0);
         int firstWord = 0, counter = 0;
-        for (var entry : commands.int2ObjectEntrySet()) {
+        for (var iter = commandGroups.int2ObjectEntrySet().fastIterator(); iter.hasNext(); ) {
+            var entry = iter.next();
             var words = entry.getValue();
             int count = words.size() / 5;
             mainCommands.write((long) firstWord * 4, words.elements(), words.size());
-            counts[counter] = count;
+            drawWords[counter] = count;
             mainBatches.add(new FarStaticDraw.DrawBatch(entry.getIntKey(), mainCommands.gpuBuffer(),
                     (long) firstWord * 4, mainCounts.gpuBuffer(), (long) counter * 4, count));
             firstWord += words.size();
             counter++;
         }
-        mainCounts.write(0, counts, counts.length);
+        mainCounts.write(0, drawWords, counter);
     }
 
     private void uploadMembership() {
         if (dirtySections.isEmpty()) return;
-        var dirtyTemplates = new IntOpenHashSet();
+        dirtyTemplates.clear();
         for (var section : dirtySections) {
-            for (int template : section.uploadedTemplates) {
+            for (int i = 0; i < section.groupCount; i++) {
+                int template = section.uploadedTemplates[i];
                 partitions.get(template).groups--;
                 dirtyTemplates.add(template);
             }
@@ -792,9 +816,13 @@ public final class VoxyStaticSections implements AutoCloseable {
             if (section.mappingCount != 0) mappingArena.free(section.mappingOffset);
             section.groupCount = section.members.size();
             section.mappingCount = 0;
-            for (var members : section.members.values()) section.mappingCount += members.size();
-            section.uploadedTemplates = section.members.keySet().toIntArray();
-            for (int template : section.uploadedTemplates) {
+            section.uploadedTemplates = IntArrays.grow(section.uploadedTemplates, section.groupCount, 0);
+            int groupIndex = 0;
+            for (var iter = section.members.int2ObjectEntrySet().fastIterator(); iter.hasNext(); ) {
+                var group = iter.next();
+                int template = group.getIntKey();
+                section.uploadedTemplates[groupIndex++] = template;
+                section.mappingCount += group.getValue().size();
                 var partition = partitions.computeIfAbsent(template, _ -> new Partition());
                 partition.groups++;
                 dirtyTemplates.add(template);
@@ -809,33 +837,33 @@ public final class VoxyStaticSections implements AutoCloseable {
             }
             section.groupOffset = (int) groupArena.alloc(section.groupCount);
             section.mappingOffset = (int) mappingArena.alloc(section.mappingCount);
-            var groups = new int[section.groupCount * 4];
-            var mappings = new int[section.mappingCount * 2];
+            drawWords = IntArrays.grow(drawWords, section.groupCount * 4, 0);
+            instanceWords = IntArrays.grow(instanceWords, section.mappingCount * 2, 0);
             int groupAt = 0, mappingAt = 0;
-            for (var group : section.members.int2ObjectEntrySet()) {
-                groups[groupAt++] = group.getIntKey();
-                groups[groupAt++] = section.mappingOffset + mappingAt / 2;
-                groups[groupAt++] = group.getValue().size();
-                groups[groupAt++] = section.clipId;
+            for (var groups = section.members.int2ObjectEntrySet().fastIterator(); groups.hasNext(); ) {
+                var group = groups.next();
+                drawWords[groupAt++] = group.getIntKey();
+                drawWords[groupAt++] = section.mappingOffset + mappingAt / 2;
+                drawWords[groupAt++] = group.getValue().size();
+                drawWords[groupAt++] = section.clipId;
                 for (var iter = group.getValue().intIterator(); iter.hasNext(); ) {
-                    mappings[mappingAt++] = iter.nextInt();
-                    mappings[mappingAt++] = section.clipId;
+                    instanceWords[mappingAt++] = iter.nextInt();
+                    instanceWords[mappingAt++] = section.clipId;
                 }
             }
             groupBuffer.ensure(groupArena.getSize() * 16);
-            groupBuffer.write((long) section.groupOffset * 16, groups, groups.length);
+            groupBuffer.write((long) section.groupOffset * 16, drawWords, groupAt);
             mappingBuffer.ensure(mappingArena.getSize() * 8);
-            mappingBuffer.write((long) section.mappingOffset * 8, mappings, mappings.length);
+            mappingBuffer.write((long) section.mappingOffset * 8, instanceWords, mappingAt);
             int level = WorldEngine.getLevel(section.position);
             int extent = 32 << level;
             int x = WorldEngine.getX(section.position) * extent;
             int y = WorldEngine.getY(section.position) * extent;
             int z = WorldEngine.getZ(section.position) * extent;
-            int[] clip = {x, y, z, 0, x + extent, y + extent, z + extent, 0};
             clipBuffer.ensure((long) (section.clipId + 1) * 32);
-            clipBuffer.write((long) section.clipId * 32, clip, clip.length);
+            clipBuffer.writeInts((long) section.clipId * 32, x, y, z, 0, x + extent, y + extent, z + extent, 0);
             coverageFrames.ensure((long) (section.clipId + 1) * 4);
-            coverageFrames.write((long) section.clipId * 4, new int[]{0}, 1);
+            coverageFrames.writeInts((long) section.clipId * 4, 0);
             // A page may hand off before its first GPU upload, so even an empty coverage header is published.
             dirtyCoverage.add(section);
             putHash(section.position, section.groupOffset, section.groupCount);
@@ -851,12 +879,12 @@ public final class VoxyStaticSections implements AutoCloseable {
                 if (partition.capacity == 0) partition.capacity = 1;
                 partition.first = (int) commandArena.alloc(partition.capacity);
             }
-            int[] words = {partition.first, partition.capacity};
-            partitionBuffer.write((long) template * 8, words, words.length);
+            partitionBuffer.writeInts((long) template * 8, partition.first, partition.capacity);
         }
         commandBuffer.ensure(commandArena.getSize() * 20);
         batches.clear();
-        for (var entry : partitions.int2ObjectEntrySet()) {
+        for (var iter = partitions.int2ObjectEntrySet().fastIterator(); iter.hasNext(); ) {
+            var entry = iter.next();
             var partition = entry.getValue();
             if (partition.groups != 0) {
                 batches.add(new FarStaticDraw.DrawBatch(entry.getIntKey(), commandBuffer.gpuBuffer(),
@@ -888,63 +916,79 @@ public final class VoxyStaticSections implements AutoCloseable {
             section.coverageCount = section.coverage.size();
             if (section.coverageCount != 0) {
                 section.coverageOffset = (int) coverageArena.alloc(section.coverageCount);
-                int[] links = section.coverage.toIntArray();
+                drawWords = section.coverage.toArray(drawWords);
                 coverageLinks.ensure(coverageArena.getSize() * 4);
-                coverageLinks.write((long) section.coverageOffset * 4, links, links.length);
+                coverageLinks.write((long) section.coverageOffset * 4, drawWords, section.coverageCount);
             }
-            int[] header = {section.coverageOffset, section.coverageCount};
             coverageHeaders.ensure((long) (section.clipId + 1) * 8);
-            coverageHeaders.write((long) section.clipId * 8, header, header.length);
+            coverageHeaders.writeInts((long) section.clipId * 8, section.coverageOffset, section.coverageCount);
         }
         dirtyCoverage.clear();
         if (pendingCommandsDirty) {
-            var grouped = new Int2ObjectOpenHashMap<List<PendingGroup>>();
+            commandGroups.clear();
             pendingJobCount = 0;
             for (var page : pendingPages) {
                 int first = page.mappingOffset;
-                for (var group : page.members.int2ObjectEntrySet()) {
-                    grouped.computeIfAbsent(group.getIntKey(), _ -> new ArrayList<>())
-                           .add(new PendingGroup(first, group.getValue().size(), page.clipId));
+                for (var iter = page.members.int2ObjectEntrySet().fastIterator(); iter.hasNext(); ) {
+                    var group = iter.next();
+                    var words = commandGroup(group.getIntKey());
+                    words.add(first);
+                    words.add(group.getValue().size());
+                    words.add(page.clipId);
                     first += group.getValue().size();
                     pendingJobCount++;
                 }
             }
             pendingBatches.clear();
             if (pendingJobCount != 0) {
-                var commandWords = new int[pendingJobCount * 5];
-                var jobWords = new int[pendingJobCount * 4];
-                pendingCommands.ensure((long) commandWords.length * 4);
-                pendingJobs.ensure((long) jobWords.length * 4);
+                int commandSize = pendingJobCount * 5;
+                int jobSize = pendingJobCount * 4;
+                drawWords = IntArrays.grow(drawWords, commandSize, 0);
+                instanceWords = IntArrays.grow(instanceWords, jobSize, 0);
+                pendingCommands.ensure((long) commandSize * 4);
+                pendingJobs.ensure((long) jobSize * 4);
                 int command = 0;
-                for (var entry : grouped.int2ObjectEntrySet()) {
+                for (var iter = commandGroups.int2ObjectEntrySet().fastIterator(); iter.hasNext(); ) {
+                    var entry = iter.next();
                     var template = meshes.template(entry.getIntKey());
                     int first = command;
-                    for (var group : entry.getValue()) {
+                    var words = entry.getValue();
+                    for (int i = 0; i < words.size(); i += 3) {
+                        int firstInstance = words.getInt(i);
                         int at = command * 5;
-                        commandWords[at] = template.indexCount();
-                        commandWords[at + 2] = template.firstIndex();
-                        commandWords[at + 3] = template.firstVertex();
-                        commandWords[at + 4] = group.firstInstance;
+                        drawWords[at] = template.indexCount();
+                        drawWords[at + 1] = 0;
+                        drawWords[at + 2] = template.firstIndex();
+                        drawWords[at + 3] = template.firstVertex();
+                        drawWords[at + 4] = firstInstance;
                         at = command * 4;
-                        jobWords[at] = group.firstInstance;
-                        jobWords[at + 1] = group.instances;
-                        jobWords[at + 2] = group.clip;
-                        jobWords[at + 3] = command++;
+                        instanceWords[at] = firstInstance;
+                        instanceWords[at + 1] = words.getInt(i + 1);
+                        instanceWords[at + 2] = words.getInt(i + 2);
+                        instanceWords[at + 3] = command;
+                        command++;
                     }
                     pendingBatches.add(new FarStaticDraw.DrawBatch(entry.getIntKey(), pendingCommands.gpuBuffer(),
                             (long) first * 20, null, 0, command - first));
                 }
-                pendingCommands.write(0, commandWords, commandWords.length);
-                pendingJobs.write(0, jobWords, jobWords.length);
+                pendingCommands.write(0, drawWords, commandSize);
+                pendingJobs.write(0, instanceWords, jobSize);
             }
             pendingCommandsDirty = false;
             packetsDirty = true;
         }
         if (packetsDirty) {
             drawPackets.clear();
-            drawPackets.addAll(batches);
-            drawPackets.addAll(pendingBatches);
+            drawPackets.ensureCapacity(batches.size() + pendingBatches.size());
+            appendDrawPackets(batches);
+            appendDrawPackets(pendingBatches);
             packetsDirty = false;
+        }
+    }
+
+    private void appendDrawPackets(List<FarStaticDraw.DrawBatch> source) {
+        for (int i = 0; i < source.size(); i++) {
+            drawPackets.add(source.get(i));
         }
     }
 
@@ -969,7 +1013,9 @@ public final class VoxyStaticSections implements AutoCloseable {
             }
         }
         int at = insertHash(position, first, count);
-        if (!hashRebuild) hashBuffer.write((long) at * 4, Arrays.copyOfRange(hashWords, at, at + 4), 4);
+        if (!hashRebuild) {
+            hashBuffer.writeInts((long) at * 4, hashWords[at], hashWords[at + 1], hashWords[at + 2], hashWords[at + 3]);
+        }
     }
 
     private int insertHash(long position, int first, int count) {
@@ -1010,7 +1056,7 @@ public final class VoxyStaticSections implements AutoCloseable {
                     && hashWords[at + 3] != TOMBSTONE) {
                 hashWords[at + 3] = TOMBSTONE;
                 hashEntries--;
-                if (!hashRebuild) hashBuffer.write((long) (at + 3) * 4, new int[]{TOMBSTONE}, 1);
+                if (!hashRebuild) hashBuffer.writeInts((long) (at + 3) * 4, TOMBSTONE);
                 return;
             }
             slot = slot + 1 & mask;
@@ -1072,16 +1118,14 @@ public final class VoxyStaticSections implements AutoCloseable {
     }
 
     private void closeDrawProvider() {
-        if (pipeline == null) return;
-        var provider = VoxyStaticVisuals.provider(pipeline);
-        if (provider != null) provider.close(pipeline);
+        if (pipeline instanceof NormalRenderPipeline) VoxyStaticVisuals.DRAW.close();
     }
 
     private static final class Section {
         final long position;
         final int clipId;
         final Int2ObjectOpenHashMap<IntOpenHashSet> members = new Int2ObjectOpenHashMap<>();
-        int[] uploadedTemplates = new int[0];
+        int[] uploadedTemplates = IntArrays.EMPTY_ARRAY;
         int groupOffset;
         int groupCount;
         int mappingOffset;
@@ -1107,8 +1151,5 @@ public final class VoxyStaticSections implements AutoCloseable {
     }
 
     private record NativeGeometry(long position, long revision) {
-    }
-
-    private record PendingGroup(int firstInstance, int instances, int clip) {
     }
 }

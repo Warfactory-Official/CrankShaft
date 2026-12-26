@@ -120,7 +120,7 @@ public final class VkNativeWater {
         var output = new FarLayerProducerShaders.Output(pass.insert(), false);
         var producers = Objects.requireNonNull(VkPrograms.get().farPipelines().waterProducers(output, pass.route(),
                 pass.depthFormat()), "Native water producers drawn before they were ready");
-        var built = producers[output.stage(pass.wavelet())];
+        var built = producers.stage(output.stage(pass.wavelet()));
         var cmd = pass.cmd();
         VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS,
                 built.pipeline().variant(pass.subpass(), null));

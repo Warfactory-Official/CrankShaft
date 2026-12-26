@@ -13,13 +13,9 @@ public interface VkTerrainMeshDrawStrategy {
     /** Writes the bound batch's host-side draw tables; once per frame and pass, before the pass's first draw. */
     void prepare(VkTerrainDrawManager manager, int passIndex);
 
-    #if MC >= 26.4
-    /** {@code subpass}: the open pass's subpass, which the draws' pipelines bind as a variant of. */
-    void drawOpaque(VkTerrainDrawManager manager, int passIndex, VkGraphicsPipeline.Subpass subpass,
-                    VkCommandBuffer cmd);
-    #else
-    void drawOpaque(VkTerrainDrawManager manager, int passIndex, int colorFormat, VkCommandBuffer cmd);
-    #endif
+    /** Both phases use the same frame bindings, each with its own open pass. Render thread only. */
+    void drawOpaque(VkTerrainDrawManager manager, VkTerrainDrawManager.Frame frame, int passIndex,
+                    #if MC >= 26.4 VkGraphicsPipeline.Subpass subpass, #endif VkCommandBuffer cmd);
 
     void delete();
 }

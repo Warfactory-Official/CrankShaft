@@ -25,8 +25,10 @@ import dev.engine_room.flywheel.backend.NoiseTextures;
 import dev.engine_room.flywheel.backend.compile.FlwPrograms;
 import dev.engine_room.flywheel.backend.compile.NativeShaderPreprocessor;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly;
+import dev.engine_room.flywheel.backend.compile.component.HeapComponent;
 import dev.engine_room.flywheel.backend.compile.component.InstanceStructComponent;
 import dev.engine_room.flywheel.backend.compile.component.SsboInstanceComponent;
+import dev.engine_room.flywheel.backend.compile.component.StructComponent;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.engine.CrumblingPipelines;
 import dev.engine_room.flywheel.backend.engine.far.FarStaticMeshes;
@@ -69,6 +71,7 @@ import net.irisshaders.iris.pipeline.transform.PatchedShader;
 import net.irisshaders.iris.pipeline.transform.ShaderResourceLayout;
 import net.irisshaders.iris.pipeline.transform.WorldShaderTransformer;
 import net.irisshaders.iris.pipeline.transform.vulkan.VulkanShaderPatcher;
+import net.irisshaders.iris.samplers.IrisSamplers;
 import net.irisshaders.iris.samplers.ProgramSamplers;
 import net.irisshaders.iris.shaderpack.loading.ProgramId;
 import net.irisshaders.iris.shaderpack.programs.ProgramSource;
@@ -145,16 +148,25 @@ public final class GuestPipelines {
                                                                    .build();
     private static final Material TERRAIN_MATERIAL = SimpleMaterial.builder().build();
     private static final Map<Key, Program> PROGRAMS = new HashMap<>();
+    private static final Map<Attachments, RenderFramebuffer> FRAMEBUFFERS = new HashMap<>();
     private static final Map<ShaderKey, Shader> SHADERS = new HashMap<>();
     private static final Map<ComputeKey, Compute> COMPUTES = new HashMap<>();
     private static final Set<String> EXTERNAL_STORAGE = Set.of("InstanceBuffer", "_FlwVisibleInstances",
             "_flw_RegionInputBuf", "_flw_RegionTimeBuf", "TargetBuffer", "DrawBuffer", "MatrixBuffer", "LightLut",
             "LightSections", "_FlwTextureHandles", "_FlwGuestTextureInfo", "_FlwPrevInstanceBuffer",
             "_FlwPrevMatrixBuffer", "_FlwPrevMovedBuffer", "_FlwStaticInstances", "_FlwStaticMapping",
-            "_FlwStaticClips", "_FlwFarHits", "_FlwFarHitMapping", FarMaterialTextures.BLOCK);
+            "_FlwStaticClips", "_FlwFarHits", "_FlwFarHitMapping", "_FlwHeap", "_FlwPrevHeap",
+            FarMaterialTextures.BLOCK);
+    private static final Identifier FRAME_UNIFORMS = ResourceUtil.rl("internal/uniforms/frame.glsl");
     private static IrisRenderingPipeline owner;
     private static boolean overlayCapWarned;
     private static boolean velocityDemanded;
+    private static int generation;
+
+    /** Draw managers drop references to compiled programs when the render thread releases this set. */
+    public static int generation() {
+        return generation;
+    }
 
     public static boolean velocityDemanded() {
         return velocityDemanded && owner == Iris.getPipelineManager().getPipelineNullable();
@@ -240,7 +252,7 @@ public final class GuestPipelines {
         if (!program.shader.capturesLight) return;
         // One shader per depth class (GuestShaders.capture); their pipelines build at first draw.
         for (var state : GuestShaders.depthStates(material)) {
-            shader(parent, key(role, state, type, embedded, indirect, phase, null, pass));
+            shader(parent, key(role, state.apply(material), type, embedded, indirect, phase, null, pass));
         }
     }
 
@@ -258,7 +270,7 @@ public final class GuestPipelines {
         }
         if (!program.shader.capturesLight) return;
         for (var state : GuestShaders.depthStates(material)) {
-            shader(parent, depthFillKey(role, state, type, embedded, indirect));
+            shader(parent, depthFillKey(role, state.apply(material), type, embedded, indirect));
         }
     }
 
@@ -272,12 +284,25 @@ public final class GuestPipelines {
     }
 
     /**
-     * The current pipeline's compute kernel {@code source}, after {@code type}'s instance struct and cull shader when
-     * given; {@code storage} names the engine blocks its dispatches bind.
+     * The current pipeline's compute kernel {@code source}; {@code storage} names the engine blocks its dispatches
+     * bind.
      */
-    public static Compute compute(Identifier source, @Nullable InstanceType<?> type, Set<String> storage) {
+    public static Compute compute(Identifier source, Set<String> storage) {
+        return compute(new ComputeKey(source, null, false), storage);
+    }
+
+    /**
+     * {@link #compute} after {@code type}'s instance struct and cull shader, and the frame uniforms, which end in
+     * {@code vec4 _flw_guestPlanes[6]}. {@code blocks}: also {@code flw_heap} for instance blocks'
+     * visibility words, otherwise declared only for the structs the type reads.
+     */
+    public static Compute cull(Identifier source, InstanceType<?> type, boolean blocks, Set<String> storage) {
+        return compute(new ComputeKey(source, type, blocks), storage);
+    }
+
+    private static Compute compute(ComputeKey key, Set<String> storage) {
         var parent = parent();
-        return COMPUTES.computeIfAbsent(new ComputeKey(source, type), key -> new Compute(parent, key, storage));
+        return COMPUTES.computeIfAbsent(key, _ -> new Compute(parent, key, storage));
     }
 
     /**
@@ -300,8 +325,10 @@ public final class GuestPipelines {
     }
 
     public static void release() {
+        generation++;
         PROGRAMS.values().forEach(Program::close);
         PROGRAMS.clear();
+        FRAMEBUFFERS.clear();
         SHADERS.values().forEach(Shader::close);
         SHADERS.clear();
         COMPUTES.values().forEach(Compute::close);
@@ -325,7 +352,11 @@ public final class GuestPipelines {
     }
 
     private static Program program(IrisRenderingPipeline parent, Key key) {
-        return PROGRAMS.computeIfAbsent(key, _ -> new Program(parent, key));
+        var existing = PROGRAMS.get(key);
+        if (existing != null) return existing;
+        var program = new Program(parent, key);
+        PROGRAMS.put(key, program);
+        return program;
     }
 
     private static Shader shader(IrisRenderingPipeline parent, Key key) {
@@ -398,6 +429,22 @@ public final class GuestPipelines {
                        DepthTest depthTest, boolean depthWrite,
                        boolean colorWrite,
                        boolean cull, boolean offset, Phase phase, Terrain terrain, boolean staticGeometry) {
+        // Lookup runs once per selected draw. Hash the fields that separate common draw states.
+        // Record equality still compares the entire shader and pipeline configuration.
+        @Override
+        public int hashCode() {
+            int hash = 31 * program.role().ordinal() + program.materialVertex().hashCode();
+            hash = 31 * hash + Objects.hashCode(program.materialFragment());
+            hash = 31 * hash + Objects.hashCode(program.type());
+            hash = 31 * hash + Objects.hashCode(program.cutout());
+            hash = 31 * hash + Objects.hashCode(program.oit());
+            hash = 31 * hash + transparency.ordinal();
+            hash = 31 * hash + depthTest.ordinal();
+            hash = 31 * hash + phase.ordinal();
+            int flags = (program.embedded() ? 1 : 0) | (program.unlit() ? 2 : 0) | (cull ? 4 : 0)
+                    | (depthWrite ? 8 : 0) | (colorWrite ? 16 : 0) | (offset ? 32 : 0);
+            return 31 * hash + flags;
+        }
     }
 
     private record Terrain(boolean cutout, boolean translucent, VertexFormat format, List<Identifier> overlays) {
@@ -434,7 +481,12 @@ public final class GuestPipelines {
         }
     }
 
-    private record ComputeKey(Identifier source, @Nullable InstanceType<?> type) {
+    // The target list includes Iris's main/alternate choice for each attachment. Iris owns the
+    // framebuffers, including reattaching their depth views on resize.
+    private record Attachments(boolean shadow, List<ColorAttachmentPlan.Target> targets) {
+    }
+
+    private record ComputeKey(Identifier source, @Nullable InstanceType<?> type, boolean blocks) {
     }
 
     /**
@@ -472,6 +524,13 @@ public final class GuestPipelines {
             }
             blend = shader.blendOverride == null ? inheritedBlend : shader.blendOverride.blendMode();
             pipeline = shader.pipeline(state, blends(blend, shader.bufferBlends, shader.drawBuffers));
+        }
+
+        /** Adjacent guest draws can switch pipelines in one pass when no storage barrier is needed. */
+        public boolean sharesPass(Program other) {
+            return shader.framebuffer != null && shader.framebuffer == other.shader.framebuffer
+                    && shader.clipDistances == other.shader.clipDistances
+                    && !shader.storageWrites && !other.shader.storageWrites;
         }
 
         public IrisRenderPass open() {
@@ -533,6 +592,8 @@ public final class GuestPipelines {
         private final ColorAttachmentPlan.Program outputs;
         private final RenderFramebuffer framebuffer;
         private final FramebufferDescription description;
+        private final Vector2i viewport = new Vector2i();
+        private final boolean storageWrites;
         private final int[] drawBuffers;
         private final BlendModeOverride blendOverride;
         private final List<BufferBlendInformation> bufferBlends;
@@ -621,9 +682,11 @@ public final class GuestPipelines {
             String dumpName = key.capture() == GuestShaders.Capture.EARLY ? name
                     : name + "_" + key.capture().name().toLowerCase(Locale.ROOT);
             var prepared = prepare(parent, key, preprocessed(dumpName, stages), name, outputs);
-            if (table && VkContext.isVulkanHost()
-                    && !GuestBindless.admits(prepared.shader(), outputs.attachmentCount())) {
-                // Reject only the table variant, before GPU compilation; ordinary texture runs keep the same material.
+            // Iris chooses normal and specular maps from the bound albedo once per draw. Geometry
+            // programs using those samplers must keep separate bindings for different textures.
+            boolean separateMaps = stages.geometry() != null && IrisSamplers.hasPBRSamplers(prepared.resources());
+            if (table && (separateMaps || VkContext.isVulkanHost()
+                    && !GuestBindless.admits(prepared.shader(), outputs.attachmentCount()))) {
                 table = false;
                 prepared.uniforms().close();
                 prepared = prepare(parent, key, preprocessed(dumpName, Objects.requireNonNull(GuestShaders.build(parent,
@@ -635,11 +698,17 @@ public final class GuestPipelines {
             var patched = prepared.shader();
             if (bindless && VkContext.isVulkanHost()) patched = GuestBindless.declareTable(patched);
             flatten = key.program().role() == PackRole.PARTICLES_FLATTEN;
-            framebuffer = oit != null || flatten ? null : shadow
-                    ? ((IrisRenderingPipelineAccessor) access).flywheel$shadowTargets().get()
-                                                              .createMergedFramebuffer(attachmentPlan)
-                    : ((IrisRenderingPipelineAccessor) access).flywheel$renderTargets()
-                                                              .createMergedFramebuffer(attachmentPlan, true);
+            storageWrites = patched.layout().descriptors().stream().anyMatch(d -> d.access().writes());
+            if (oit != null || flatten) {
+                framebuffer = null;
+            } else {
+                var attachments = new Attachments(shadow, attachmentPlan.targets());
+                framebuffer = FRAMEBUFFERS.computeIfAbsent(attachments, _ -> {
+                    var targets = (IrisRenderingPipelineAccessor) access;
+                    if (shadow) return targets.flywheel$shadowTargets().get().createMergedFramebuffer(attachmentPlan);
+                    return targets.flywheel$renderTargets().createMergedFramebuffer(attachmentPlan, true);
+                });
+            }
             // Formats only: OIT and flatten targets are allocated by the passes that draw into them.
             description = flatten ? ParticleFlattenTargets.description(parent) : oit != null ? oitDescription
                     : new FramebufferDescription(framebuffer.getColorViews(), framebuffer.getDepthView() == null
@@ -816,7 +885,7 @@ public final class GuestPipelines {
             var size = colors.isEmpty() ? depth.texture() : colors.getFirst().texture();
             return Iris.getRenderBackend()
                        .createRenderPass("flywheel:iris/guest", description, colors, depth,
-                               new Vector2i(size.getWidth(0), size.getHeight(0)));
+                               viewport.set(size.getWidth(0), size.getHeight(0)));
         }
 
         void bind(IrisRenderPass pass, GraphicsPipeline pipeline, BlendMode blend,
@@ -860,21 +929,33 @@ public final class GuestPipelines {
      * A compute kernel; each dispatch binds its caller's blocks.
      */
     public static final class Compute {
+        private final boolean concurrent;
         private final ComputePipeline pipeline;
         private final DrawUniforms uniforms;
         private Map<String, List<GpuBufferSlice>> buffers = Map.of();
 
         private Compute(IrisRenderingPipeline parent, ComputeKey key, Set<String> storage) {
+            concurrent = parent.allowConcurrentCompute();
             var type = key.type();
             var kernel = FlwPrograms.SOURCES.get(key.source());
-            List<SourceComponent> roots = type == null ? List.of(kernel) : List.of(new InstanceStructComponent(type),
-                    new SsboInstanceComponent(type),
-                    InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.cullShader())), kernel);
+            var roots = new ArrayList<SourceComponent>();
+            if (type != null) {
+                roots.add(FlwPrograms.SOURCES.get(FRAME_UNIFORMS));
+                if (key.blocks()) roots.add(HeapComponent.CULL);
+                roots.addAll(StructComponent.of(type.structs(), HeapComponent.CULL));
+                roots.add(new InstanceStructComponent(type));
+                roots.add(new SsboInstanceComponent(type));
+                roots.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.cullShader())));
+            }
+            roots.add(kernel);
             String name = "flywheel_" + ResourceUtil.toDebugFileNameNoExtension(key.source())
-                    + (type == null ? "" : "_" + ResourceUtil.toDebugFileNameNoExtension(type.vertexShader()));
+                    + (type == null ? "" : "_" + ResourceUtil.toDebugFileNameNoExtension(type.vertexShader()))
+                    + (key.blocks() ? "_blocks" : "");
             var sources = Map.of(PatchShaderType.COMPUTE, NativeShaderPreprocessor.preprocessKind(
-                    ShaderAssembly.assemble(ShaderAssembly.NO_EXTRA, roots), name, Shaderc.shaderc_compute_shader,
-                    Map.of()));
+                    ShaderAssembly.assemble(ctx -> {
+                        if (type != null) ctx.define("_FLW_FRAME_UNIFORMS_TAIL", "vec4 _flw_guestPlanes[6];");
+                        if (key.blocks()) ctx.define("_FLW_GUEST_BLOCKS");
+                    }, roots), name, Shaderc.shaderc_compute_shader, Map.of()));
             var layout = VulkanShaderPatcher.discover(sources).layout();
             uniforms = new DrawUniforms(layout);
             uniforms.setUniformBuffers(() -> buffers);
@@ -891,6 +972,10 @@ public final class GuestPipelines {
 
         public void dispatch(Map<String, List<GpuBufferSlice>> buffers, Vector3i groups) {
             this.buffers = buffers;
+            // Iris orders GL dispatches only for packs that do not allow concurrent compute.
+            if (concurrent && !VkContext.isVulkanHost()) {
+                IrisRenderSystem.memoryBarrier(GL43C.GL_SHADER_STORAGE_BARRIER_BIT);
+            }
             pipeline.dispatch(groups, null);
         }
 

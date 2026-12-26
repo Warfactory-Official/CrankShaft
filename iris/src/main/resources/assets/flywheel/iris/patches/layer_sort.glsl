@@ -6,6 +6,8 @@ if (flw_oitActive) {
         uint flw_length = 0u;
         while (flw_node != 0xffffffffu) {
             uint flw_next = flw_nodes[flw_node * 2u].x;
+            // A single light can be read directly. A counted material still needs its visibility update.
+            if (!_FLW_SORT_COUNTS_LAYERS && flw_length == 0u && flw_next == 0xffffffffu) break;
             ++flw_length;
             {
                 _FLW_VISIBILITY_BODY

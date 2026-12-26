@@ -63,28 +63,30 @@ void _flw_guestVertex() {
 
     #ifdef _FLW_GUEST_PREV_INSTANCES
     // Unwritten under an unchanged pose, an instance stood last frame where it stands now, unless its type or material
-    // animates it from time.
+    // animates it from time or the compute heap. One without a past reads neither as of last frame.
     #ifdef _FLW_GUEST_STORAGE_HISTORY
     bool moved = _flw_instanceMoved(instanceOffset);
+    bool past = !_flw_instanceNoPast(instanceOffset);
     #else
     int movedWord = instanceSlot >> 5;
     bool moved = movedWord < textureSize(_flw_movedInstances)
             && (texelFetch(_flw_movedInstances, movedWord).x & 1u << uint(instanceSlot & 31)) != 0u;
+    const bool past = true;
     #endif
     #ifdef _FLW_GUEST_TIME_ANIMATED
-    bool previousPass = true;
+    bool previousPass = past;
     #else
     bool previousPass = moved;
+    #endif
     #ifdef FLW_EMBEDDED
     previousPass = previousPass || _flw_embedPosePrev != _flw_embedPose;
-    #endif
     #endif
     #ifdef _FLW_GUEST_STORAGE_HISTORY
     previousPass = previousPass && _flw_hasPreviousFrame;
     #endif
     vec4 previousPos;
     if (previousPass) {
-        _flw_guestTime(true);
+        _flw_guestTime(past);
         _flw_meshLayout();
         if (moved) {
             #ifdef _FLW_GUEST_STORAGE_HISTORY

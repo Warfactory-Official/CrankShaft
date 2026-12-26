@@ -9,11 +9,14 @@
 
 
 const uint REGION_SIZE = 256u;
+// A visible count followed by the compact section indices for this region.
+const uint COMPACT_STRIDE = REGION_SIZE + 1u;
 
 layout(set = 0, binding = 0, std430) readonly buffer RegionInput {
     uvec4 regionInput[];
 };
 
+#ifndef _FLW_SECTION_VISIBILITY
 layout(set = 0, binding = 1, std430) readonly buffer SectionData {
     uvec4 sectionData[];
 };
@@ -33,6 +36,7 @@ SectionFields decodeSection(uint regionId, uint s) {
     f.totalVerts = b1.y + b1.z + b1.w + b2.x + b2.y + b2.z + b2.w;
     return f;
 }
+#endif
 
 ivec3 unpackSectionOffset(uint sectionId) {
     int idx = int(sectionId);

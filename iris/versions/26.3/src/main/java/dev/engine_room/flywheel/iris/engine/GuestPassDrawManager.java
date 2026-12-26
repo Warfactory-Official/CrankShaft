@@ -10,10 +10,14 @@ import dev.engine_room.flywheel.api.instance.Instance;
 import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.material.Material;
 import dev.engine_room.flywheel.api.material.Transparency;
+import dev.engine_room.flywheel.backend.BackendConfig;
+import dev.engine_room.flywheel.backend.compile.HeapSupport;
+import dev.engine_room.flywheel.backend.compile.LightSmoothness;
 import dev.engine_room.flywheel.backend.engine.AbstractInstancer;
 import dev.engine_room.flywheel.backend.engine.BerTranslucentCapture;
 import dev.engine_room.flywheel.backend.engine.CommonCrumbling;
 import dev.engine_room.flywheel.backend.engine.DrawManager;
+import dev.engine_room.flywheel.backend.engine.DrawTags;
 import dev.engine_room.flywheel.backend.engine.GroupKey;
 import dev.engine_room.flywheel.backend.engine.InstancerKey;
 import dev.engine_room.flywheel.backend.engine.LightStorage;
@@ -24,6 +28,7 @@ import dev.engine_room.flywheel.backend.engine.MeshPool;
 import dev.engine_room.flywheel.backend.engine.OitTransparency;
 import dev.engine_room.flywheel.backend.engine.RenderPassUniforms;
 import dev.engine_room.flywheel.backend.engine.SodiumTerrainOitReplay;
+import dev.engine_room.flywheel.backend.engine.compute.ComputeScheduler;
 import dev.engine_room.flywheel.backend.engine.embed.EmbeddedEnvironment;
 import dev.engine_room.flywheel.backend.engine.embed.EnvironmentStorage;
 import dev.engine_room.flywheel.backend.engine.embed.TaggedEnvironment;
@@ -36,6 +41,7 @@ import dev.engine_room.flywheel.impl.far.FarVisuals;
 import dev.engine_room.flywheel.iris.compile.FarLayerIrisBridge;
 import dev.engine_room.flywheel.iris.compile.FarLayerMainGuest;
 import dev.engine_room.flywheel.iris.compile.GuestBindless;
+import dev.engine_room.flywheel.iris.compile.GuestHeap;
 import dev.engine_room.flywheel.iris.compile.ParticleFlattenTargets;
 import dev.engine_room.flywheel.iris.compile.GuestOit;
 import dev.engine_room.flywheel.iris.compile.GuestPipelines;
@@ -81,9 +87,15 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
     private final RenderPassUniforms uniforms = new RenderPassUniforms();
     private final GuestCulling culling = new GuestCulling();
     private final InstanceArena arena = new InstanceArena();
+    private final @Nullable GuestInstanceUploads uploads;
+    private final @Nullable GuestComputeDevice computeDevice;
+    private final @Nullable ComputeScheduler compute;
     private final GuestBindless.Tables textures = new GuestBindless.Tables();
     private final FarStaticShadows staticShadows = new FarStaticShadows();
-    private final List<InstancedDraw> draws = new ArrayList<>();
+    private final List<GuestDraw> draws = new ArrayList<>();
+    private int programGeneration;
+    private int typeGeneration;
+    private LightSmoothness smoothness;
     private final Matrix4f mainView = new Matrix4f();
     private final Matrix4f previousView = new Matrix4f();
     private Vec3i previousOrigin;
@@ -95,6 +107,10 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
     private final Matrix4f viewProjection = new Matrix4f();
     private final Matrix4f culledViewProjection = new Matrix4f();
     private final boolean indirect;
+    // GuestHeap's answer for the pack this engine was created under.
+    private final boolean structs;
+    // Whether the current pack's merged programs still have a case for types reading structs.
+    private boolean structsDrawn;
     private boolean culled;
     private boolean culledShadow;
     private IrisRenderingPipeline owner;
@@ -109,11 +125,17 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
     private GpuBuffer matrices;
     private GpuBuffer previousMatrices;
     private MemoryBlock previousPoses;
+    private @Nullable GpuBufferSlice heap;
+    private @Nullable GpuBufferSlice previousHeap;
     private boolean dirty;
     private boolean hasOrderIndependent;
 
     public GuestPassDrawManager(boolean indirect) {
         this.indirect = indirect;
+        structs = indirect && GuestHeap.fits((IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable());
+        uploads = indirect ? new GuestInstanceUploads() : null;
+        computeDevice = structs ? GuestComputeDevice.create(arena) : null;
+        compute = computeDevice == null ? null : new ComputeScheduler(this, computeDevice.programs(), computeDevice);
         updatePack();
         meshes.extras(extras);
     }
@@ -133,10 +155,12 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
         var shadowOit = shadowTranslucent ? GuestOit.get(pipeline, true) : null;
         if (oit != null) oit.warm();
         if (shadowOit != null) shadowOit.warm();
-        List<InstanceType<?>> types = InstanceTypeIds.snapshot().types();
+        List<InstanceType<?>> types = HeapSupport.drawn(InstanceTypeIds.snapshot().types(),
+                indirect && GuestHeap.fits(pipeline));
         List<Material> materials = ShaderWarmupRegistry.materialStates();
         for (var type : indirect ? Collections.<InstanceType<?>>singletonList(null) : types) {
-            for (boolean embedded : new boolean[]{false, true}) {
+            for (int embedding = 0; embedding < 2; embedding++) {
+                boolean embedded = embedding != 0;
                 for (var material : materials) {
                     for (int kind = 0; kind < TaggedEnvironment.KIND_ENTITY_PARTICLES_TRANSLUCENT; kind++) {
                         new WarmDraw(routing, material, kind == 0 ? 0 : TaggedEnvironment.tag(kind, 0), type, embedded,
@@ -165,7 +189,8 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
         for (var material : materials) {
             CommonCrumbling.applyCrumblingProperties(crumbling, material);
             for (var type : types) {
-                for (boolean embedded : new boolean[]{false, true}) {
+                for (int embedding = 0; embedding < 2; embedding++) {
+                    boolean embedded = embedding != 0;
                     GuestPipelines.warm(PackRole.DAMAGED, crumbling, type, embedded, false, Phase.OPAQUE, null);
                 }
             }
@@ -184,14 +209,36 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
 
     private void updatePack() {
         var pipeline = (IrisRenderingPipeline) Iris.getPipelineManager().getPipelineNullable();
-        if (owner == pipeline) return;
-        owner = pipeline;
-        routing = Routing.of(pipeline);
+        int programs = GuestPipelines.generation();
+        int types = indirect ? InstanceTypeIds.generation() : 0;
+        var lighting = BackendConfig.INSTANCE.lightSmoothness();
+        if (owner == pipeline && programGeneration == programs && typeGeneration == types && smoothness == lighting) {
+            return;
+        }
+        if (owner != pipeline) {
+            if (indirect) {
+                structsDrawn = GuestHeap.fits(pipeline);
+                GuestHeap.require(pipeline, structs);
+            }
+            owner = pipeline;
+            routing = Routing.of(pipeline);
+        }
+        programGeneration = programs;
+        typeGeneration = types;
+        smoothness = lighting;
+        for (var draw : draws) draw.clearPrograms();
     }
 
     @Override
     protected <I extends Instance> GuestInstancer<I> create(InstancerKey<I> key) {
-        return new GuestInstancer<>(key, new AbstractInstancer.Recreate<>(key, this), arena);
+        var recreate = new AbstractInstancer.Recreate<>(key, this);
+        return key.block() == null ? new GuestInstancer<>(key, recreate, arena)
+                : new GuestBlockInstancer<>(key, recreate, arena);
+    }
+
+    @Override
+    public @Nullable ComputeScheduler compute() {
+        return compute;
     }
 
     @Override
@@ -200,7 +247,7 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
         for (int i = 0; i < model.meshes().size(); i++) {
             var entry = model.meshes().get(i);
             Minecraft.getInstance().getTextureManager().getTexture(entry.material().texture());
-            var draw = new InstancedDraw(instancer, meshes.alloc(entry.mesh()),
+            var draw = new GuestDraw(instancer, meshes.alloc(entry.mesh()),
                     new GroupKey<>(key.type(), key.environment()),
                     entry.material(), key.bias(), i,
                     GuestDrawTags.of(key.environment(), model, entry.material(), entry.mesh()));
@@ -221,16 +268,18 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
 
     void prepare(LightStorage light, EnvironmentStorage environments, Matrix4fc view, Vec3i origin, boolean ambient) {
         updatePack();
+        keepMotionHistory = GuestPipelines.velocityDemanded();
+        if (compute != null) compute.record(origin, keepMotionHistory);
         super.render(light, environments, view, origin, ambient);
         if (previousOrigin == null) previousView.set(view);
         else previousView.set(mainView).translate(origin.getX() - previousOrigin.getX(),
                 origin.getY() - previousOrigin.getY(), origin.getZ() - previousOrigin.getZ());
         previousOrigin = origin;
         mainView.set(view);
-        keepMotionHistory = GuestPipelines.velocityDemanded();
         motionUniform = null;
         hasPreviousMotionFrame = arena.beginMotionFrame(keepMotionHistory);
         uniforms.beginFrame(origin, ambient);
+        if (compute != null) compute.assignPages();
         instancers.values().removeIf(instancer -> {
             if (instancer.instanceCount() == 0) {
                 culling.remove(instancer);
@@ -238,14 +287,16 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
                 return true;
             }
             instancer.keepMotionHistory(keepMotionHistory);
-            instancer.updateBuffer();
+            instancer.updateBuffer(uploads);
             if (!indirect) instancer.range(0);
             return false;
         });
+        if (uploads != null) uploads.flush(arena.buffer());
         if (keepMotionHistory) {
             arena.uploadMoved();
             arena.finishMotionFrame(true);
         }
+        runCompute();
         dirty |= draws.removeIf(InstancedDraw::deleted);
         boolean changedDraws = dirty;
         if (dirty) {
@@ -261,7 +312,7 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
         culled = false;
         if (indirect) {
             if (hasDraws()) {
-                culling.prepare(instancers.values(), draws, changedDraws);
+                culling.prepare(instancers.values(), draws, changedDraws, heap);
                 if (GuestBindless.available()) textures.refresh(Minecraft.getInstance().getTextureManager());
             }
             long bytes = environments.arena.byteCapacity();
@@ -276,6 +327,21 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
             else releasePreviousPoses();
         }
         uploadLight(light);
+    }
+
+    private void runCompute() {
+        if (compute != null && compute.upload()) {
+            computeDevice.frameUniforms(uniforms.lineFrameSlice());
+            compute.execute();
+        }
+        arena.reclaim();
+        if (compute != null && computeDevice.heapBytes() != 0) {
+            heap = computeDevice.heapSlice();
+            previousHeap = computeDevice.historySlice();
+        } else {
+            // A merged program declares the heap for types that have no instance yet.
+            heap = previousHeap = arena.buffer() == null ? null : arena.buffer().slice();
+        }
     }
 
     private void uploadPreviousPoses(EnvironmentStorage environments, long bytes) {
@@ -393,7 +459,7 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
         }
         if (farEmissive) drawFarEmissive(view, Phase.TRANSLUCENT, false);
         oit.prepare();
-        for (var pass : OitPass.values()) {
+        for (var pass : OitPass.VALUES) {
             if (pass == OitPass.COEFFICIENTS && !oit.hasCoefficients()) continue;
             if (visuals) record(view, shadow, true, entities, blockEntities, pass, 2);
             if (terrain != null) terrain.drawWavelet(pass);
@@ -449,11 +515,19 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
     private void record(Matrix4fc view, boolean shadow, boolean translucent, boolean entities, boolean blockEntities,
                         OitPass oitPass, int selection) {
         Phase phase = shadow ? Phase.SHADOW : translucent ? Phase.TRANSLUCENT : Phase.OPAQUE;
-        // Prepare programs, resources and targets before opening the pass.
-        for (var draw : draws) {
-            if (accept(draw, shadow, translucent, entities, blockEntities, selection))
-                program(draw, shadow, phase, oitPass, selection);
+        // Resolve programs before opening the pass. An excluded draw still splits an indirect batch.
+        int count = draws.size();
+        int first = count;
+        for (int index = 0; index < count; index++) {
+            var draw = draws.get(index);
+            if (accept(draw, shadow, translucent, entities, blockEntities, selection)) {
+                draw.selected = program(draw, shadow, phase, oitPass, selection);
+                first = Math.min(first, index);
+            } else {
+                draw.selected = null;
+            }
         }
+        if (first == count) return;
         Map<String, List<GpuBufferSlice>> buffers = commonBuffers(view);
         buffers.put("InstanceBuffer", List.of(arena.buffer().slice()));
         if (!shadow && GuestPipelines.velocityDemanded()) bindMotion(buffers);
@@ -463,33 +537,35 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
             buffers.put("MatrixBuffer", List.of(matrices.slice()));
             textures.buffers(buffers);
         }
+        var vertices = meshes.vertexBuffer().slice();
+        var attributes = meshes.extrasBuffer().slice();
         IrisRenderPass pass = null;
         GuestPipelines.Program active = null;
         try {
-            for (int index = 0; index < draws.size(); ) {
+            for (int index = first; index < count; ) {
                 var draw = draws.get(index);
-                if (!accept(draw, shadow, translucent, entities, blockEntities, selection)) {
+                var program = draw.selected;
+                if (program == null) {
                     index++;
                     continue;
                 }
-                var program = program(draw, shadow, phase, oitPass, selection);
                 int end = index + 1;
-                if (indirect)
-                    while (end < draws.size() && accept(draws.get(end), shadow, translucent, entities, blockEntities,
-                            selection)
-                            && program(draws.get(end), shadow, phase, oitPass, selection) == program
-                            && (program.bindless() || MaterialRenderState.COMPARATOR.compare(draw.material(),
-                            draws.get(end).material()) == 0))
+                if (indirect) {
+                    while (end < count && draws.get(end).selected == program
+                            && (program.bindless() || MaterialRenderState.COMPARATOR.compare(
+                            draw.material(), draws.get(end).material()) == 0)) {
                         end++;
-                if (program != active) {
+                    }
+                }
+                if (pass == null || program != active && !program.sharesPass(active)) {
                     if (pass != null) endPass(pass);
                     pass = program.open();
-                    active = program;
                     if (!VkContext.isVulkanHost()) GuestClipDistances.enable(program.clipDistances());
-                    pass.setVertexBuffer(0, meshes.vertexBuffer().slice());
-                    pass.setVertexBuffer(1, meshes.extrasBuffer().slice());
+                    pass.setVertexBuffer(0, vertices);
+                    pass.setVertexBuffer(1, attributes);
                     pass.setIndexBuffer(meshes.indexBuffer(), IndexType.INT);
                 }
+                active = program;
                 var instancer = (GuestInstancer<?>) draw.instancer();
                 if (indirect) buffers.put("_FlwEmbedDraw", List.of(uniforms.embedDraw(index)));
                 else buffers.put("_FlwGuestInstanceRange", List.of(instancer.range));
@@ -535,6 +611,7 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
         buffers.put("_FlwPrevInstanceBuffer", List.of(arena.historySlice()));
         buffers.put("_FlwPrevMovedBuffer", List.of(arena.movedSlice()));
         if (indirect) {
+            buffers.put("_FlwPrevHeap", List.of(previousHeap));
             buffers.put("_FlwPrevMatrixBuffer", List.of((previousMatrices == null ? matrices : previousMatrices).slice()));
         }
     }
@@ -557,23 +634,56 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
         buffers.put("_FlwRenderOrigin", List.of(uniforms.renderOriginSlice()));
         buffers.put("LightLut", List.of(lightLut.slice()));
         buffers.put("LightSections", List.of(lightSections.slice()));
+        if (indirect && heap != null) buffers.put("_FlwHeap", List.of(heap));
         return buffers;
     }
 
-    private GuestPipelines.Program program(InstancedDraw draw, boolean shadow, Phase phase, OitPass oitPass,
-                                                  int selection) {
+    // A draw fixes its type, embedding and tags. SimpleMaterial also fixes the state that selects
+    // its regular colour and shadow programs. Custom materials can change between frames.
+    private static final class GuestDraw extends InstancedDraw {
+        private GuestPipelines.Program main;
+        private GuestPipelines.Program shadow;
+        private GuestPipelines.Program selected;
+
+        GuestDraw(GuestInstancer<?> instancer, MeshPool.PooledMesh mesh, GroupKey<?> groupKey, Material material,
+                  int bias, int indexOfMeshInModel, @Nullable DrawTags tags) {
+            super(instancer, mesh, groupKey, material, bias, indexOfMeshInModel, tags);
+        }
+
+        void clearPrograms() {
+            main = null;
+            shadow = null;
+            selected = null;
+        }
+    }
+
+    private GuestPipelines.Program program(GuestDraw draw, boolean shadow, Phase phase, OitPass oitPass,
+                                           int selection) {
+        // Selection 1 is the regular translucent pass with the OIT producers excluded.
+        boolean regular = selection <= 1 && draw.material().getClass() == SimpleMaterial.class;
+        if (regular) {
+            var cached = shadow ? draw.shadow : draw.main;
+            if (cached != null) return cached;
+        }
         var role = routing.role(draw.material(), tag(draw), shadow, selection);
         boolean embedded = draw.instancer().environment instanceof EmbeddedEnvironment;
         if (selection == DEPTH_FILL) return GuestPipelines.depthFill(role, draw.material(),
                 draw.groupKey.instanceType(), embedded, indirect);
-        return GuestPipelines.get(role, draw.material(), draw.groupKey.instanceType(), embedded, indirect, phase,
-                oitPass);
+        var program = GuestPipelines.get(role, draw.material(), draw.groupKey.instanceType(), embedded, indirect,
+                phase, oitPass);
+        if (regular) {
+            if (shadow) draw.shadow = program;
+            else draw.main = program;
+        }
+        return program;
     }
 
     private boolean accept(InstancedDraw draw, boolean shadow, boolean translucent, boolean entities,
                            boolean blockEntities, int selection) {
-        return !draw.mesh().isInvalid() && draw.instancer().instanceCount() != 0 && routing.accept(draw.material(),
-                tag(draw), shadow, translucent, entities, blockEntities, selection, flatten, fillOit);
+        return !draw.mesh().isInvalid() && draw.instancer().instanceCount() != 0
+                && (structsDrawn || draw.instancer().type.structs().isEmpty())
+                && routing.accept(draw.material(), tag(draw), shadow, translucent, entities, blockEntities, selection,
+                flatten, fillOit);
     }
 
     @Override
@@ -648,10 +758,12 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
 
     @Override
     public void delete() {
+        if (compute != null) compute.delete();
         instancers.values().forEach(GuestInstancer::delete);
         draws.clear();
         culling.close();
         staticShadows.close();
+        if (uploads != null) uploads.close();
         arena.close();
         textures.close();
         uniforms.delete();
@@ -739,7 +851,7 @@ public final class GuestPassDrawManager extends DrawManager<GuestInstancer<?>> {
                 request(shadow, true, null, 0, false);
             } else {
                 request(shadow, true, null, 1, false);
-                for (var pass : OitPass.values()) {
+                for (var pass : OitPass.VALUES) {
                     if (pass != OitPass.COEFFICIENTS || oit.hasCoefficients()) request(shadow, true, pass, 2, false);
                 }
             }

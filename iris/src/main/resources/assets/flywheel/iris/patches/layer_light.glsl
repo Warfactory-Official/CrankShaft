@@ -54,8 +54,9 @@ vec3 flw_resolveLight(vec3 background, ivec2 pixel, float front, float back, uve
     if (!flw_oitActive || flw_overflow != 0u || any(greaterThanEqual(uvec2(pixel), size))) return background;
     if (flw_lightSimpleInitialized(pixel, size)) return flw_resolveSimpleLight(background, pixel, front, back, size);
     uint node = flw_lightHeads[uint(pixel.y) * size.x + uint(pixel.x)];
+    if (node == 0xffffffffu) return background;
     vec3 light = vec3(0.0);
-    if (node != 0xffffffffu && (node & FLW_LIGHT_UNSORTED) != 0u) {
+    if ((node & FLW_LIGHT_UNSORTED) != 0u) {
         uint summary = flw_lightSummaryOffset(uint(pixel.y) * size.x + uint(pixel.x), size);
         uint stride = size.x * size.y;
         float nearest = uintBitsToFloat(flw_lightHeads[summary + 3u * stride]);

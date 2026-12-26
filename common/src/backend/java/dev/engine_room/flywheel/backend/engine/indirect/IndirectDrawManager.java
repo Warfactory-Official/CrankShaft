@@ -23,6 +23,7 @@ import dev.engine_room.flywheel.backend.BackendDebugFlags;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.backend.SodiumClassLoadCheck;
+import dev.engine_room.flywheel.backend.compile.HeapSupport;
 import dev.engine_room.flywheel.backend.compile.IndirectPrograms;
 import dev.engine_room.flywheel.backend.compile.OitInsertMode;
 import dev.engine_room.flywheel.backend.compile.OitMode;
@@ -32,6 +33,8 @@ import dev.engine_room.flywheel.backend.compile.ProgramAvailability;
 import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import dev.engine_room.flywheel.backend.engine.*;
 import dev.engine_room.flywheel.backend.engine.NativeOitReplay;
+import dev.engine_room.flywheel.backend.engine.compute.ComputeScheduler;
+import dev.engine_room.flywheel.backend.engine.compute.GlComputeDevice;
 import dev.engine_room.flywheel.backend.engine.embed.Environment;
 import dev.engine_room.flywheel.backend.engine.embed.EnvironmentStorage;
 import dev.engine_room.flywheel.backend.engine.far.SceneOcclusion;
@@ -80,10 +83,6 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             .thenComparingInt((IndirectDraw d) -> InstanceTypeIds.id(d.instanceType()));
     private static final int UBO_INSTANCE_DRAW = 11;
     private static final int UBO_EMBED_DRAW = 12;
-    // Port: two-phase HiZ occlusion pays only past this instanced vertex workload; below it (on again above 2x) one
-    // frustum-culled pass: no copies, pyramid or pass 2. Re-entering two-phase with a stale pyramid is safe: pass 2
-    // re-tests what pass 1 culled.
-    private static final long OCCLUSION_VERTICES = 1L << 18;
     final MeshPool meshPool;
     final IndirectBuffers buffers = new IndirectBuffers();
     final List<MeshDrawRun> meshMultiDraws = new ArrayList<>();
@@ -97,18 +96,27 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
     private final Int2ObjectOpenHashMap<SceneOcclusion.Uniforms> meshDepthUniforms = new Int2ObjectOpenHashMap<>();
     final WaveletOitChain oitChain = new WaveletOitChain();
     final GlInsertOitChain insertChain = new GlInsertOitChain();
+    private final GlSortedLayer sortedLayer = new GlSortedLayer(this);
+    private final Runnable releaseOit = () -> {
+        oitChain.release();
+        insertChain.release();
+        sortedLayer.release();
+    };
     protected final Matrix4f renderModelView = new Matrix4f();
     private final IndirectPrograms programs;
     private final StagingBuffer stagingBuffer;
     private final GlSlabArena slabArena;
+    private final @Nullable GlComputeDevice computeDevice;
+    private final @Nullable ComputeScheduler compute;
     private final Map<InstanceType<?>, IndirectCullingGroup<?>> cullingGroups = new HashMap<>();
-    private final List<IndirectCullingGroup<?>> frameGroups = new ArrayList<>();
+    private final IndirectModels frameModels = new IndirectModels();
     private final List<IndirectDraw> allDraws = new ArrayList<>();
     // A crumbling frame's pipelines, selected outside its pass.
     private final Map<IndirectDraw, @Nullable RenderPipeline> crumblingPipelines = new IdentityHashMap<>();
     protected final List<UberDraw> uberMultiDraws = new ArrayList<>();
     protected final List<UberDraw> uberOitMultiDraws = new ArrayList<>();
     protected final List<UberDraw> uberOitAdditiveMultiDraws = new ArrayList<>();
+    final SortedBlocks<UberDraw> sortedBlocks = new SortedBlocks<>(batch -> draw(batch.start()));
     private final dev.engine_room.flywheel.backend.gl.buffer.GlBuffer crumblingDrawBuffer =
             new dev.engine_room.flywheel.backend.gl.buffer.GlBuffer(GlBufferUsage.STREAM_DRAW);
     private final MatrixBuffer matrixBuffer;
@@ -119,6 +127,7 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
     private int frameModelCount;
     private boolean needsDrawBarrier;
     private boolean needsDrawSort;
+    private boolean pass2DrawsDirty;
     private boolean pass2Pending;
     private boolean occlusion = true;
     /**
@@ -128,6 +137,10 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
     private boolean standaloneHistory;
 
     public IndirectDrawManager(IndirectPrograms programs) {
+        this(programs, HeapSupport.GL_INDIRECT);
+    }
+
+    protected IndirectDrawManager(IndirectPrograms programs, boolean compute) {
         this.programs = programs;
         programs.acquire();
 
@@ -136,14 +149,17 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         stagingBuffer = new StagingBuffer(this.programs);
         slabArena = new GlSlabArena(stagingBuffer);
         objectHistory = new ObjectHistory(slabArena);
+        computeDevice = compute ? new GlComputeDevice(stagingBuffer, buffers.objectStorage) : null;
+        this.compute = compute ? new ComputeScheduler(this, programs.compute(), computeDevice) : null;
         meshPool = new MeshPool();
         lightBuffers = new LightBuffers();
         matrixBuffer = new MatrixBuffer();
 
         depthPyramid = new DepthPyramid(programs);
+        OitConfig.registerStorage(releaseOit);
     }
 
-    private static void invalidateEncoderProgramCache() {
+    static void invalidateEncoderProgramCache() {
         GlStateTracker.invalidateEncoderProgramCache();
     }
 
@@ -167,19 +183,14 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
     @Override
     protected <I extends Instance> IndirectInstancer<?> create(InstancerKey<I> key) {
-        var population = key.population();
-        if (population != null) {
-            var instancer = new GpuIndirectInstancer<>(key, new AbstractInstancer.Recreate<>(key, this),
-                    slabArena::create, population.simulation(), population.capacity());
-            instancer.setPopulation(new GlGpuPopulation(instancer, programs));
-            return instancer;
-        }
-        return new IndirectInstancer<>(key, new AbstractInstancer.Recreate<>(key, this), slabArena::create);
+        var recreate = new AbstractInstancer.Recreate<>(key, this);
+        return key.block() == null ? new IndirectInstancer<>(key, recreate, slabArena::create)
+                : new BlockInstancer<>(key, recreate, slabArena::create, buffers.objectStorage);
     }
 
     @Override
-    public boolean supportsGpuSimulation() {
-        return true;
+    public @Nullable ComputeScheduler compute() {
+        return compute;
     }
 
     @SuppressWarnings("unchecked")
@@ -213,6 +224,8 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
     protected boolean prepare(LightStorage lightStorage, EnvironmentStorage environmentStorage,
                               Matrix4fc modelViewMatrix, Vec3i renderOrigin, boolean constantAmbientLight) {
         sceneOcclusion = SceneOcclusion.of(Minecraft.getInstance().level);
+        boolean history = keepsHistory();
+        if (compute != null) compute.record(renderOrigin, history);
         super.render(lightStorage, environmentStorage, modelViewMatrix, renderOrigin, constantAmbientLight);
 
         renderModelView.set(modelViewMatrix);
@@ -220,25 +233,21 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         slabArena.beginFrame();
         renderPassUniforms.beginFrame(renderOrigin, constantAmbientLight);
 
-        cullingGroups.values()
-                     .removeIf(group -> {
-                         boolean empty = group.flushInstancers();
-                         if (group.drawsDirty) {
-                             group.drawsDirty = false;
-                             needsDrawSort = true;
-                         }
-                         return empty;
-                     });
-
-        // Instancers may have been emptied in the above call, now remove them here.
-        instancers.values()
-                  .removeIf(instancer -> {
-                      if (instancer.instanceCount() > 0) {
-                          return false;
-                      }
-                      instancer.clear();
-                      return true;
-                  });
+        if (takeInstancerChanges()) {
+            cullingGroups.values().removeIf(group -> {
+                boolean empty = group.flushInstancers();
+                if (group.drawsDirty) {
+                    group.drawsDirty = false;
+                    needsDrawSort = true;
+                }
+                return empty;
+            });
+            removeEmptyInstancers();
+            frameModels.clear();
+            for (var group : cullingGroups.values()) {
+                frameModels.addGroup(group.instancers());
+            }
+        }
 
         meshPool.setComputeMeshletBounds(wantsMeshletBounds());
         meshPool.flush();
@@ -249,41 +258,36 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
         stagingBuffer.reclaim();
 
+        // May grow the object and descriptor buffers, which everything below sizes, binds or fills.
+        if (compute != null) compute.assignPages();
+
         // Genuinely nothing to do, we can just early out.
         // Still process the mesh pool and reclaim fenced staging regions though.
-        if (cullingGroups.isEmpty()) {
-            frameGroups.clear();
+        if (frameModels.all.isEmpty()) {
+            orderedInstancers.begin();
             allDraws.clear();
             uberMultiDraws.clear();
             uberOitMultiDraws.clear();
             uberOitAdditiveMultiDraws.clear();
+            sortedBlocks.clear();
             meshMultiDraws.clear();
             meshOitMultiDraws.clear();
             meshOitAdditiveMultiDraws.clear();
+            if (uploadCompute()) {
+                publishUploads();
+                compute.execute();
+            }
+            buffers.objectStorage.releaseBlockPages();
             return false;
         }
 
-        frameGroups.clear();
-        frameGroups.addAll(cullingGroups.values());
-        int modelCount = 0;
-        int instanceCount = 0;
-        long vertices = 0;
-        orderedInstancers.begin();
-        for (var group : frameGroups) {
-            for (var instancer : group.instancers()) {
-                var count = instancer.instanceCount();
-                instancer.update(modelCount++, instanceCount);
-                orderedInstancers.add(instancer);
-                instanceCount += count;
-                vertices += (long) count * instancer.modelVertexCount();
-            }
+        boolean drawsChanged = needsDrawSort;
+        if (takePageChanges()) {
+            drawsChanged |= frameModels.update(orderedInstancers);
         }
-        frameModelCount = modelCount;
-        if (!occlusionOptional()) {
-            occlusion = true;
-        } else if (occlusion ? vertices < OCCLUSION_VERTICES : vertices > 2 * OCCLUSION_VERTICES) {
-            occlusion = !occlusion;
-        }
+        frameModelCount = frameModels.all.size();
+        // Re-entering two-phase culling is safe with an old pyramid. Pass 2 re-tests the rejects.
+        occlusion = !occlusionOptional() || frameModels.twoPhase;
 
         if (needsDrawSort) {
             sortDraws();
@@ -293,10 +297,9 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
         lightBuffers.flush(stagingBuffer, lightStorage);
 
-        boolean history = keepsHistory();
         matrixBuffer.flush(stagingBuffer, environmentStorage, history);
 
-        buffers.updateCounts(instanceCount, modelCount, frameDrawCount);
+        buffers.updateCounts(frameModels.instanceCount, frameModelCount, frameDrawCount);
 
         uploadInstances(history);
 
@@ -306,24 +309,37 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
         uploadOrdered(stagingBuffer);
 
-        uploadDraws(stagingBuffer);
+        // The apply shader replaces all instance counts, so stable draw offsets need no upload.
+        if (drawsChanged) {
+            uploadDraws(stagingBuffer);
+            pass2DrawsDirty = true;
+        }
+
+        boolean computes = uploadCompute();
 
         needsDrawBarrier = true;
 
-        stagingBuffer.flush();
-
         // We could probably save some driver calls here when there are
         // actually zero instances, but that feels like a very rare case
-
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-        for (var group : frameGroups) {
-            for (var instancer : group.instancers()) {
-                if (instancer instanceof GpuIndirectInstancer<?> gpu) {
-                    ((GlGpuPopulation) gpu.population()).prepare(buffers.objectStorage);
-                }
-            }
-        }
+        publishUploads();
+        if (computes) compute.execute();
+        buffers.objectStorage.releaseBlockPages();
         return true;
+    }
+
+    private boolean uploadCompute() {
+        if (compute == null) return false;
+        computeDevice.movedInstances(objectHistory.movedHandle(), objectHistory.noPastWords());
+        boolean computes = compute.upload();
+        buffers.heap(InstanceTypeIds.readsHeap() ? computeDevice.heapHandle() : 0, computeDevice.heapBytes());
+        return computes;
+    }
+
+    private void publishUploads() {
+        stagingBuffer.flush();
+        // The copies are compute writes; a dispatch may take its group counts from them.
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT
+                | (compute != null && compute.dispatches() ? GL_COMMAND_BARRIER_BIT : 0));
     }
 
     /**
@@ -417,6 +433,16 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         return true;
     }
 
+    private void preparePass2() {
+        GL45C.glCopyNamedBufferSubData(buffers.model.handle(), buffers.model2.handle(), 0, 0,
+                IndirectBuffers.MODEL_STRIDE * frameModelCount);
+        if (pass2DrawsDirty) {
+            GL45C.glCopyNamedBufferSubData(buffers.draw.handle(), buffers.draw2.handle(), 0, 0,
+                    IndirectBuffers.DRAW_COMMAND_STRIDE * frameDrawCount);
+            pass2DrawsDirty = false;
+        }
+    }
+
     /**
      * Culls the prepared frame into the pass-2 buffers with {@code cullProgram} (same buffer interface as the
      * pass-2 cull, no vis words), covering the first {@code cullTypes} instance types, and applies;
@@ -425,10 +451,7 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
      */
     protected void cullIntoPass2(GlProgram cullProgram, int cullTypes) {
         this.cullTypes = cullTypes;
-        GL45C.glCopyNamedBufferSubData(buffers.model.handle(), buffers.model2.handle(), 0, 0,
-                IndirectBuffers.MODEL_STRIDE * frameModelCount);
-        GL45C.glCopyNamedBufferSubData(buffers.draw.handle(), buffers.draw2.handle(), 0, 0,
-                IndirectBuffers.DRAW_COMMAND_STRIDE * frameDrawCount);
+        preparePass2();
         matrixBuffer.bind();
         Uniforms.bindAll();
         cullProgram.bind();
@@ -445,10 +468,7 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
     private void dispatchCull(InstanceTypeIds.Snapshot cull) {
         if (occlusion && sharedOcclusion == null) {
-            GL45C.glCopyNamedBufferSubData(buffers.model.handle(), buffers.model2.handle(), 0, 0,
-                    IndirectBuffers.MODEL_STRIDE * frameModelCount);
-            GL45C.glCopyNamedBufferSubData(buffers.draw.handle(), buffers.draw2.handle(), 0, 0,
-                    IndirectBuffers.DRAW_COMMAND_STRIDE * frameDrawCount);
+            preparePass2();
         }
 
         Uniforms.bindAll();
@@ -507,12 +527,11 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
     private void uploadInstances(boolean keepHistory) {
         boolean history = objectHistory.begin(keepHistory, buffers.objectStorage);
         slabArena.beginUpload(buffers.objectStorage.objectBuffer.handle(), history ? objectHistory : null);
-        for (var group : frameGroups) {
-            for (var instancer : group.instancers()) {
-                instancer.uploadInstances(slabArena, history ? objectHistory : null);
-                if (history && instancer instanceof GpuIndirectInstancer<?> gpu) {
-                    ((GlGpuPopulation) gpu.population()).recordHistory(objectHistory);
-                }
+        for (int i = 0; i < frameModels.all.size(); i++) {
+            var instancer = frameModels.all.get(i);
+            instancer.uploadInstances(slabArena, history ? objectHistory : null);
+            if (history && instancer instanceof BlockInstancer<?> block) {
+                block.recordHistory(objectHistory);
             }
         }
         if (history) {
@@ -521,8 +540,8 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
     }
 
     /**
-     * Whether to keep the previous frame's instances and embedding poses ({@link #bindHistory}); sampled once per
-     * frame in {@link #prepare}.
+     * Whether to keep the previous frame's instances, embedding poses and compute heap ({@link #bindHistory}); sampled
+     * once per frame in {@link #prepare}.
      */
     protected boolean keepsHistory() {
         return false;
@@ -530,45 +549,41 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
     /**
      * The previous frame's objects at {@link BufferBindings#HISTORY_INSTANCE}, their moved bits at
-     * {@link BufferBindings#HISTORY_MOVED} and embedding poses at {@link BufferBindings#HISTORY_MATRICES}, at this
-     * frame's object offsets and matrix indices; this frame's own while none are kept.
+     * {@link BufferBindings#HISTORY_MOVED}, embedding poses at {@link BufferBindings#HISTORY_MATRICES} and compute heap
+     * at {@link BufferBindings#HISTORY_HEAP}, at this frame's object offsets, matrix indices and heap addresses; this
+     * frame's own while none are kept.
      */
     protected void bindHistory() {
         objectHistory.bind(buffers.objectStorage.objectBuffer);
         matrixBuffer.bindHistory();
+        if (compute != null && InstanceTypeIds.readsHeap()) {
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, BufferBindings.HISTORY_HEAP, computeDevice.historyHandle());
+        }
     }
 
     private void uploadModels(StagingBuffer stagingBuffer) {
         var totalSize = frameModelCount * IndirectBuffers.MODEL_STRIDE;
-        stagingBuffer.enqueueCopy(totalSize, buffers.model.handle(), 0, this::writeModels);
+        stagingBuffer.enqueueCopy(totalSize, buffers.model.handle(), 0, frameModels::writeModels);
     }
 
     private void uploadOrdered(StagingBuffer stagingBuffer) {
         int count = orderedInstancers.count();
-        if (count == 0) {
+        if (count == 0 || uploadedOrderedPages == orderedInstancers.pageVersion()) {
             return;
         }
+        uploadedOrderedPages = orderedInstancers.pageVersion();
         buffers.orderedModels.ensureCapacity(count);
         stagingBuffer.enqueueCopy(count * OrderedInstancers.RECORD_BYTES, buffers.orderedModels.handle(), 0,
                 orderedInstancers::writeRecords);
-        if (uploadedOrderedPages != orderedInstancers.pageVersion()) {
-            uploadedOrderedPages = orderedInstancers.pageVersion();
-            int pages = orderedInstancers.pageCount();
-            buffers.orderedPages.ensureCapacity(pages);
-            stagingBuffer.enqueueCopy(pages * IndirectBuffers.INT_SIZE, buffers.orderedPages.handle(), 0,
-                    orderedInstancers::writePages);
-        }
+        int pages = orderedInstancers.pageCount();
+        buffers.orderedPages.ensureCapacity(pages);
+        stagingBuffer.enqueueCopy(pages * IndirectBuffers.INT_SIZE, buffers.orderedPages.handle(), 0,
+                orderedInstancers::writePages);
     }
 
     private void uploadDraws(StagingBuffer stagingBuffer) {
         var totalSize = frameDrawCount * IndirectBuffers.DRAW_COMMAND_STRIDE;
         stagingBuffer.enqueueCopy(totalSize, buffers.draw.handle(), 0, this::writeCommands);
-    }
-
-    private void writeModels(long writePtr) {
-        for (var group : frameGroups) {
-            writePtr = group.writeModels(writePtr);
-        }
     }
 
     private void writeCommands(long writePtr) {
@@ -580,8 +595,11 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
     private void sortDraws() {
         allDraws.clear();
-        for (var group : frameGroups) {
-            allDraws.addAll(group.indirectDraws);
+        for (var group : cullingGroups.values()) {
+            var draws = group.indirectDraws;
+            for (int i = 0; i < draws.size(); i++) {
+                allDraws.add(draws.get(i));
+            }
         }
         allDraws.sort(UBER_DRAW_COMPARATOR);
 
@@ -600,7 +618,8 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             IndirectDraw next = i == allDraws.size() - 1 ? null : allDraws.get(i + 1);
             required = required.max(draw.required());
             meshRequired = meshRequired.max(draw.required());
-            boolean uberSplit = next == null || incompatibleUber(draw, next);
+            boolean uberSplit = next == null || incompatibleUber(draw, next)
+                    || blendsSortedBlocks() && (draw.blendsSorted() || next.blendsSorted());
             boolean additive = drawnInAdditivePass(draw);
             boolean oit = drawnInTranslucentPass(draw);
             if (uberSplit || draw.instanceType() != next.instanceType()) {
@@ -618,6 +637,22 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
                 required = ProgramGeneration.NONE;
             }
         }
+        if (blendsSortedBlocks()) sortedBlocks.select(uberOitMultiDraws);
+    }
+
+    /**
+     * Whether the culls list blocks sorted by view depth from near to far ({@link IndirectInstancer#listNearFirst}).
+     */
+    protected boolean ordersSortedBlocks() {
+        return !isShaderPackGuest();
+    }
+
+    /**
+     * Whether blocks sorted by view depth may skip the order-independent insert.
+     */
+    private boolean blendsSortedBlocks() {
+        return ordersSortedBlocks() && GlSortedLayer.SUPPORTED
+                && ProgramAvailability.allows(ProgramAvailability.Feature.SORTED_BLOCKS);
     }
 
     IndirectDraw draw(int index) {
@@ -648,7 +683,22 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
     }
 
     void submitOitProducerGeometry(RenderPass pass, OitMode mode, OitFrame f, boolean additive) {
-        List<UberDraw> batches = additive ? uberOitAdditiveMultiDraws : uberOitMultiDraws;
+        List<UberDraw> batches = additive ? uberOitAdditiveMultiDraws
+                : sortedLayer.blends() ? sortedBlocks.rest() : uberOitMultiDraws;
+        submitOitProducers(pass, batches, mode, f,
+                batch -> OitPipelines.uberProducer(batch.material(), mode, batch.embedded(), false));
+    }
+
+    /**
+     * The depth range of the additive draws, ready with {@link #additiveSlicesReady}.
+     */
+    void submitAdditiveRange(RenderPass pass, OitFrame f) {
+        submitOitProducers(pass, uberOitAdditiveMultiDraws, OitMode.DEPTH_RANGE, f,
+                batch -> OitPipelines.additiveRange(batch.material(), batch.embedded(), false));
+    }
+
+    private void submitOitProducers(RenderPass pass, List<UberDraw> batches, OitMode mode, OitFrame f,
+                                    Function<UberDraw, @Nullable RenderPipeline> pipelineFor) {
         if (batches.isEmpty()) return;
         pass.setUniform("_FlwRenderOrigin", renderPassUniforms.renderOriginSlice());
         if (mode != OitMode.DEPTH_RANGE) {
@@ -661,13 +711,12 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             GlBindlessTable.bind();
         }
         drawBarrier();
-        submitUberBatches(pass, batches,
-                batch -> OitPipelines.uberProducer(batch.material(), mode, batch.embedded(), false),
-                f.textureManager());
+        submitUberBatches(pass, batches, pipelineFor, f.textureManager());
     }
 
     void submitOitInsertProducerGeometry(RenderPass pass, OitInsertMode mode, OitFrame f, boolean additive) {
-        List<UberDraw> batches = additive ? uberOitAdditiveMultiDraws : uberOitMultiDraws;
+        List<UberDraw> batches = additive ? uberOitAdditiveMultiDraws
+                : sortedLayer.blends() ? sortedBlocks.rest() : uberOitMultiDraws;
         if (batches.isEmpty()) return;
         lightBuffers.bind();
         pass.setUniform("_FlwRenderOrigin", renderPassUniforms.renderOriginSlice());
@@ -678,7 +727,99 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         }
         drawBarrier();
         submitUberBatches(pass, batches,
-                batch -> OitPipelines.uberMlab(batch.material(), mode, batch.embedded(), false), f.textureManager());
+                batch -> OitPipelines.uberMlab(batch.material(), mode, batch.embedded(),
+                        additive && sortedLayer.slices() ? SortedLayer.ACTIVE : 0, false), f.textureManager());
+    }
+
+    /**
+     * The producer of the frame's sorted blocks for {@link SortedLayer}'s {@code flags}, null until it is built;
+     * requests it. Outside any render pass, as the following two.
+     */
+    @Nullable RenderPipeline sortedPipeline(@Nullable OitInsertMode mode, int flags) {
+        var batch = sortedBlocks.largest();
+        var pipeline = OitPipelines.uberMlab(batch.material(), mode, batch.embedded(), flags, true);
+        return pipeline != null && coverage(batch, pipeline).culledBy(cullTypes).covers(batch.required()) ? pipeline
+                : null;
+    }
+
+    /**
+     * Whether every additive draw can write its depth range and read a block's transmittance there; requests what is
+     * missing.
+     */
+    boolean additiveSlicesReady(@Nullable OitInsertMode mode) {
+        boolean ready = true;
+        for (UberDraw batch : uberOitAdditiveMultiDraws) {
+            ready &= OitPipelines.additiveRange(batch.material(), batch.embedded(), true) != null;
+            ready &= mode == null || OitPipelines.uberMlab(batch.material(), mode, batch.embedded(),
+                    SortedLayer.ACTIVE, true) != null;
+        }
+        return ready;
+    }
+
+    #if MC < 26.4
+    /**
+     * Whether the instances evaluated in the wavelets behind a block have the producers for it; requests them.
+     */
+    boolean behindReady() {
+        boolean ready = true;
+        OitPipelines.behindBlock(true);
+        try {
+            for (var batches : List.of(sortedBlocks.rest(), uberOitAdditiveMultiDraws)) {
+                for (UberDraw batch : batches) {
+                    var pipeline = OitPipelines.uberProducer(batch.material(), OitMode.EVALUATE, batch.embedded(), true);
+                    ready &= pipeline != null && coverage(batch, pipeline).culledBy(cullTypes).covers(batch.required());
+                }
+            }
+        } finally {
+            OitPipelines.behindBlock(false);
+        }
+        return ready;
+    }
+    #endif
+
+    @Nullable GlProgram sortedMergeProgram() {
+        return programs.sortedMergeProgram(sortedBlocks.type());
+    }
+
+    @Nullable GlProgram sortedBatchesProgram() {
+        return programs.sortedBatchesProgram();
+    }
+
+    /**
+     * The culls' output and what the merge reads of their input.
+     */
+    void bindForSortedMerge() {
+        drawBarrier();
+        Uniforms.bindAll();
+        buffers.bindForCull();
+        matrixBuffer.bind();
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffers.draw.handle());
+    }
+
+    /**
+     * Applies the sorted blocks' producer; the caller supplies the instance indices and the draw commands.
+     */
+    void bindSorted(RenderPass pass, RenderPipeline pipeline, OitFrame f) {
+        lightBuffers.bind();
+        pass.setUniform("_FlwRenderOrigin", renderPassUniforms.renderOriginSlice());
+        matrixBuffer.bind();
+        buffers.bindForDraw();
+        if (GlCompat.SUPPORTS_BINDLESS_TEXTURES) {
+            GlBindlessTable.bind();
+        }
+        bindDrawUniform(UBO_INSTANCE_DRAW, renderPassUniforms.material(0));
+        pass.setRenderPipeline(pipeline);
+        if (!bindlessPipeline(pipeline)) {
+            Material material = sortedBlocks.largest().material();
+            pass.setUniform("Sampler0", f.textureManager().getTexture(material.texture()).getTextureView(),
+                    MaterialSamplers.get(material));
+        }
+        pass.drawIndexed(0, 0, 0, 0, 0);
+    }
+
+    void drawSorted(int draw) {
+        bindDrawUniform(UBO_EMBED_DRAW, renderPassUniforms.embedDraw(draw));
+        UberDraw.submitRaw(draw, draw + 1);
     }
 
     protected void submitPass2IfPending() {
@@ -754,6 +895,9 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
      */
     protected void submitUberPass(String label, List<UberDraw> batches, Matrix4fc modelViewMatrix, boolean pass2,
                                   Function<UberDraw, @Nullable RenderPipeline> pipelineFor) {
+        if (batches.isEmpty()) {
+            return;
+        }
         GpuBuffer vertexBuffer = meshPool.vertexBuffer();
         GpuBuffer indexBuffer = meshPool.indexBuffer();
         if (vertexBuffer == null || indexBuffer == null) {
@@ -770,8 +914,7 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
         CommandEncoder encoder = RenderSystem.getDevice()
                                              .createCommandEncoder();
-        var dynamicTransforms = RenderSystem.getDynamicUniforms()
-                                            .writeTransform(new Matrix4f(modelViewMatrix));
+        var dynamicTransforms = renderPassUniforms.dynamicTransforms(modelViewMatrix);
 
         TextureManager textureManager = mc.getTextureManager();
         GpuSampler lightOverlaySampler = RenderSystem.getSamplerCache()
@@ -780,7 +923,7 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
                                                     .getTextureView();
         GpuTextureView lightmapView = mc.gameRenderer.lightmap();
 
-        boolean timed = GlGpuTimer.isEnabled() && !batches.isEmpty();
+        boolean timed = GlGpuTimer.isEnabled();
         if (timed) GlCompat.pushDebugGroup("pass:" + label);
         try (RenderPass pass = encoder.createRenderPass(() -> label,
                 colorView, Optional.empty(), depthView, OptionalDouble.empty())) {
@@ -820,7 +963,8 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         Identifier lastTexture = null;
         GpuSampler lastSampler = null;
 
-        for (var batch : batches) {
+        for (int batchIndex = 0; batchIndex < batches.size(); batchIndex++) {
+            var batch = batches.get(batchIndex);
             RenderPipeline pipeline = pipelineFor.apply(batch);
             if (pipeline == null) {
                 skipped(batch.start(), batch.end());
@@ -830,6 +974,10 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             boolean partial = !coverage.covers(batch.required());
             boolean needPrime = false;
             if (pipeline != lastPipeline) {
+                // Native pipelines leave binding 11 to the engine. Only the draw-command offset varies per run.
+                if (lastPipeline == null && !isShaderPackGuest()) {
+                    bindDrawUniform(UBO_INSTANCE_DRAW, renderPassUniforms.material(0));
+                }
                 lastPipeline = pipeline;
                 pass.setRenderPipeline(pipeline);
                 needPrime = true;
@@ -845,7 +993,9 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
             }
 
             int runStart = batch.start();
-            for (int i = batch.start(); i < batch.end(); i++) {
+            // Without texture merging the sorter has already split the batch at every texture change.
+            int first = !partial && !bindlessTextures() ? batch.end() - 1 : runStart;
+            for (int i = first; i < batch.end(); i++) {
                 IndirectDraw draw = allDraws.get(i);
                 if (partial && !coverage.covers(draw.required())) {
                     ShaderWarmup.skipped(draw.material(), draw.instanceType());
@@ -889,13 +1039,20 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
     }
 
     protected void submitRun(RenderPipeline _, int start, int end) {
-        bindDrawUniform(UBO_INSTANCE_DRAW, renderPassUniforms.material(0));
+        if (isShaderPackGuest()) {
+            bindDrawUniform(UBO_INSTANCE_DRAW, renderPassUniforms.material(0));
+        }
         bindDrawUniform(UBO_EMBED_DRAW, renderPassUniforms.embedDraw(start));
         UberDraw.submitRaw(start, end);
     }
 
     protected final int drawCommandsBuffer() {
         return buffers.draw.handle();
+    }
+
+    @Override
+    public boolean hasTranslucentInstances() {
+        return !uberOitMultiDraws.isEmpty() || !uberOitAdditiveMultiDraws.isEmpty();
     }
 
     @Override
@@ -921,6 +1078,9 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         if (BackendDebugFlags.SKIP_OIT) {
             return false;
         }
+        boolean blocks = sortedBlocks.largest() != null;
+        if (blocks) sortedLayer.reset();
+        else sortedLayer.release();
         if (OitInstanceCoverage.recording()) {
             recordInstanceCoverage();
         }
@@ -930,21 +1090,24 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         boolean insertCompatible = insertMode != null && terrainOk;
         if (insertCompatible) {
             try {
-                return insertChain.render(renderModelView, meshPool.vertexBuffer(), meshPool.indexBuffer(),
-                        !uberOitMultiDraws.isEmpty() || !uberOitAdditiveMultiDraws.isEmpty(),
+                return insertChain.render(renderPassUniforms, renderModelView,
+                        meshPool.vertexBuffer(), meshPool.indexBuffer(),
+                        hasTranslucentInstances(),
                         !uberOitAdditiveMultiDraws.isEmpty(), null, chunks, ber,
                         #if MC < 26.3 fabulous, #endif terrain, insertMode, nativeReplay,
-                        this::submitOitInsertProducerGeometry);
+                        this::submitOitInsertProducerGeometry, blocks ? sortedLayer : null);
             } catch (ProgramAvailability.Failure failure) {
                 throw failure;
             } catch (BackendUnavailableException failure) {
                 throw new ProgramAvailability.Failure(ProgramAvailability.insert(insertMode), failure);
             }
         }
-        return oitChain.render(renderModelView, meshPool.vertexBuffer(), meshPool.indexBuffer(),
-                !uberOitMultiDraws.isEmpty() || !uberOitAdditiveMultiDraws.isEmpty(),
+        return oitChain.render(renderPassUniforms, renderModelView,
+                meshPool.vertexBuffer(), meshPool.indexBuffer(),
+                hasTranslucentInstances(),
                 !uberOitAdditiveMultiDraws.isEmpty(), null, chunks, ber, #if MC < 26.3 fabulous, #endif terrain,
-                nativeReplay, this::submitOitProducerGeometry);
+                nativeReplay, this::submitOitProducerGeometry
+                #if MC < 26.4 , blocks ? sortedLayer : null #endif);
     }
 
     // Ahead of the chain, whose depth writeback would otherwise stand in for the terrain the coverage is tested against.
@@ -960,7 +1123,8 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         if (depthView == null) {
             return;
         }
-        OitFrame frame = OitFrame.capture(renderModelView, vertexBuffer, indexBuffer, null);
+        OitFrame frame = OitFrame.capture(renderPassUniforms.dynamicTransforms(renderModelView),
+                vertexBuffer, indexBuffer, null);
         GlCompat.pushDebugGroup("flywheel:gl/oit/instance_coverage");
         try (RenderPass pass = OitInstanceCoverage.begin(frame.encoder(), depthView, main.width, main.height,
                 FrameUniforms.getDepthFar())) {
@@ -977,6 +1141,7 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
     @Override
     public void delete() {
+        if (compute != null) compute.delete();
         OitInstanceCoverage.close();
         meshDepthUniforms.clear();
         instancers.values()
@@ -985,7 +1150,7 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
         super.delete();
 
         cullingGroups.clear();
-        frameGroups.clear();
+        frameModels.clear();
 
         buffers.delete();
 
@@ -1009,8 +1174,10 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
         renderPassUniforms.delete();
 
+        OitConfig.unregisterStorage(releaseOit);
         oitChain.delete();
         insertChain.delete();
+        sortedLayer.release();
     }
 
     @Override
@@ -1037,8 +1204,7 @@ public class IndirectDrawManager extends DrawManager<IndirectInstancer<?>> {
 
         CommandEncoder encoder = RenderSystem.getDevice()
                                              .createCommandEncoder();
-        var dynamicTransforms = RenderSystem.getDynamicUniforms()
-                                            .writeTransform(new Matrix4f(renderModelView));
+        var dynamicTransforms = renderPassUniforms.dynamicTransforms(renderModelView);
 
         TextureManager textureManager = mc.getTextureManager();
         GpuSampler atlasSampler = RenderSystem.getSamplerCache()

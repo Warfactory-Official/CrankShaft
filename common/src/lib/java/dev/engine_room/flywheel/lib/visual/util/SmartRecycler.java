@@ -20,8 +20,12 @@ public final class SmartRecycler<K, I extends Instance> {
     }
 
     public I get(K key) {
-        return recyclers.computeIfAbsent(key, k -> new InstanceRecycler<>(() -> factory.apply(k)))
-                        .get();
+        var recycler = recyclers.get(key);
+        if (recycler == null) {
+            recycler = new InstanceRecycler<>(() -> factory.apply(key));
+            recyclers.put(key, recycler);
+        }
+        return recycler.get();
     }
 
     public void discardExtra() {

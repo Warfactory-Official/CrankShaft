@@ -41,7 +41,7 @@ import dev.engine_room.flywheel.backend.gl.shader.GlProgram;
 import dev.engine_room.flywheel.compat.backend.UniformData;
 import dev.engine_room.flywheel.compat.backend.UniformStorage;
 import dev.engine_room.flywheel.compat.backend.UniformStorageOps;
-import dev.engine_room.flywheel.impl.mixin.sodium.ChunkRenderListAccessor;
+import dev.engine_room.flywheel.backend.mixin.ChunkRenderListAccessor;
 import dev.engine_room.flywheel.lib.memory.MemoryBlock;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
@@ -289,8 +289,7 @@ public final class TerrainDrawDispatcher implements TerrainDispatcher {
             cullProgram = programs.getTerrainCullProgram();
             translucentCullBuildProgram = programs.getTerrainTranslucentCullBuildProgram();
 
-            registry = new TerrainSectionRegistry(new GlTerrainResidentBuffers(stagingBuffer));
-            registry.ensureSectionVisCapacity(MAX_VISIBLE_REGIONS);
+            registry = new TerrainSectionRegistry(new GlTerrainResidentBuffers(stagingBuffer), MAX_VISIBLE_REGIONS);
             registry.setRegionFreedListener(this::pruneTranslucentFade);
 
             zeroFillResident(regionVisBuffer, (long) PASS_COUNT * MAX_VISIBLE_REGIONS * VISIBILITY_STRIDE);

@@ -37,6 +37,7 @@ public final class BackendManagerImpl {
                                                            .supported(() -> true)
                                                            .register(ResourceUtil.rl("off"));
 
+    private static final List<Runnable> MODEL_WARMUPS = new ArrayList<>();
     private static Backend backend = OFF_BACKEND;
 
     private BackendManagerImpl() {
@@ -99,6 +100,19 @@ public final class BackendManagerImpl {
         }
         chooseBackend();
         VisualizationManagerImpl.resetAll();
+    }
+
+    /**
+     * Register during client initialization. The render thread runs these once per successful resource reload,
+     * after models and atlases are ready and before the shader registry is sampled.
+     */
+    public static void registerModelWarmup(Runnable warmup) {
+        MODEL_WARMUPS.add(warmup);
+    }
+
+    public static void warmModels() {
+        if (!isBackendOn()) return;
+        for (var warmup : MODEL_WARMUPS) warmup.run();
     }
 
     public static void warmWithRecovery(Runnable warm) {

@@ -40,8 +40,6 @@ public final class ItemModels {
     // Port: bakes capture their stack, so each map rides one RendererReloadCache entry and drops with its reloads.
     private static final RendererReloadCache<Boolean, Map<ModelKey, Baked>> MODEL_CACHE = new RendererReloadCache<>(
             _ -> new ConcurrentHashMap<>());
-    private static final RendererReloadCache<Boolean, Map<SupportKey, Boolean>> SUPPORT_CACHE =
-            new RendererReloadCache<>(_ -> new ConcurrentHashMap<>());
 
     private ItemModels() {
     }
@@ -51,11 +49,13 @@ public final class ItemModels {
         if (stack.isEmpty()) {
             return false;
         }
-        return SUPPORT_CACHE.get(true).computeIfAbsent(
-                new SupportKey(stack.getItem(), stack.get(DataComponents.ITEM_MODEL), displayContext), _ -> {
-                    ItemMeshes result = BakedModelBufferer.INSTANCE.bufferItem(stack, displayContext, owner, seed);
-                    return result != null && result.stackDetermined();
-                });
+        var support = ItemModelSupport.of(stack).baked;
+        Boolean known = support.get(displayContext);
+        if (known != null) return known;
+        return support.computeIfAbsent(displayContext, context -> {
+            ItemMeshes result = BakedModelBufferer.bufferItem(stack, context, owner, seed);
+            return result != null && result.stackDetermined();
+        });
     }
 
     public static Model get(ItemStack stack, ItemDisplayContext displayContext, @Nullable ItemOwner owner, int seed) {
@@ -66,12 +66,10 @@ public final class ItemModels {
         if (stack.isEmpty()) {
             return EMPTY_BAKED;
         }
-        ItemMeshes result = BakedModelBufferer.INSTANCE.bufferItem(stack, displayContext, owner, seed);
+        ItemMeshes result = BakedModelBufferer.bufferItem(stack, displayContext, owner, seed);
         if (result == null || !result.stackDetermined()) {
             // Special-renderer/time-varying resolutions render via vanilla (the visual must draw nothing on top). Also DEMOTE the gate verdict: the support key is coarser than the resolution (e.g. custom_model_data selecting a special-renderer branch), so a sibling stack may have seeded TRUE -- the whole key goes vanilla and the visuals re-check the gate per frame.
-            SUPPORT_CACHE.get(true)
-                         .put(new SupportKey(stack.getItem(), stack.get(DataComponents.ITEM_MODEL), displayContext),
-                                 false);
+            ItemModelSupport.of(stack).baked.put(displayContext, false);
             return EMPTY_BAKED;
         }
         return MODEL_CACHE.get(true).computeIfAbsent(new ModelKey(displayContext, result.identity(), stack.getItem(),
@@ -158,6 +156,4 @@ public final class ItemModels {
                             @Nullable Identifier itemModel, boolean foil) {
     }
 
-    private record SupportKey(Item item, @Nullable Identifier modelId, ItemDisplayContext displayContext) {
-    }
 }

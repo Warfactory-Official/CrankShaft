@@ -43,11 +43,16 @@ public abstract class AbstractBlockEntityVisual<T extends BlockEntity> extends A
     protected SectionCollector lightSections;
 
     public AbstractBlockEntityVisual(VisualizationContext ctx, T blockEntity, float partialTick) {
+        this(ctx, blockEntity, partialTick, blockEntity.getBlockPos().subtract(ctx.renderOrigin()));
+    }
+
+    /** Retained visuals can supply a mutable relative position and refresh it on each origin change. */
+    protected AbstractBlockEntityVisual(VisualizationContext ctx, T blockEntity, float partialTick, BlockPos visualPos) {
         super(ctx, blockEntity.getLevel(), partialTick);
         this.blockEntity = blockEntity;
         this.pos = blockEntity.getBlockPos();
         this.blockState = blockEntity.getBlockState();
-        this.visualPos = pos.subtract(ctx.renderOrigin());
+        this.visualPos = visualPos;
     }
 
     /**
@@ -91,6 +96,7 @@ public abstract class AbstractBlockEntityVisual<T extends BlockEntity> extends A
         lightSections.sections(sections);
     }
 
+    /** Relative to the current origin. Copy with {@link BlockPos#immutable()} to keep a snapshot. */
     public BlockPos getVisualPosition() {
         return visualPos;
     }

@@ -65,13 +65,13 @@ final class GlFarLayerMeshCapture extends FarLayerMeshCapture {
 
     @Override
     public boolean ready(FarStore store) {
-        boolean[] ready = {slice.get() != null};
-        store.forEachTranslucentMaterial(material -> {
+        boolean sliceReady = drawReady();
+        boolean meshesReady = store.prepareTranslucentMaterials(material -> {
             var versions = versions(material);
             var selected = versions.select(ProgramGeneration.current(), key(material), this::compile);
-            ready[0] &= selected != null && versions.generation().covers(ProgramGeneration.current());
+            return selected != null && versions.generation().covers(ProgramGeneration.current());
         });
-        return ready[0];
+        return sliceReady && meshesReady;
     }
 
     @Override

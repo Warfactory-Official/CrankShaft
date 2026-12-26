@@ -13,9 +13,6 @@ diff --git a/Lib/BasicFunctions/Sunlight_Shadow.glsl b/Lib/BasicFunctions/Sunlig
 @@ -53,1 +53,1 @@
 -			vec3 shadowScreenPosRaw = shadowScreenPos * 0.5 + 0.5;
 +			vec3 shadowScreenPosRaw = shadowScreenPos * vec3(0.5, 0.5, -0.5) + 0.5;
-@@ -76,1 +76,1 @@
--				scatteringDepth += max(sampleCoord.z - sampleDepth, 1e-5);
-+				scatteringDepth += max(sampleDepth - sampleCoord.z, 1e-5);
 @@ -110,1 +110,1 @@
 -			shadowScreenPos = shadowScreenPos * 0.5 + 0.5;
 +			shadowScreenPos = shadowScreenPos * vec3(0.5, 0.5, -0.5) + 0.5;

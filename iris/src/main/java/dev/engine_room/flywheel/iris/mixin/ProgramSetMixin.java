@@ -41,7 +41,7 @@ abstract class ProgramSetMixin implements ContractProgramSet {
     @Unique
     private @Nullable ContractProperties flywheel$nativeOit;
     @Unique
-    private @Nullable ProgramSource flywheel$nativeWater;
+    private boolean flywheel$nativeTranslucent;
     @Unique
     private @Nullable ShaderPack flywheel$pack;
 
@@ -69,7 +69,7 @@ abstract class ProgramSetMixin implements ContractProgramSet {
     private void flywheel$readContract(AbsolutePackPath directory, Function<AbsolutePackPath, String> sourceProvider,
                                        ShaderProperties shaderProperties, ShaderPack pack, CallbackInfo _) {
         ProgramSet self = (ProgramSet) (Object) this;
-        for (ContractProgram program : ContractProgram.values()) {
+        for (ContractProgram program : ContractProgram.VALUES) {
             ProgramSource source = readProgramSource(directory, sourceProvider, program.sourceName, self,
                     shaderProperties, false);
             if (source.isValid()) {
@@ -77,10 +77,10 @@ abstract class ProgramSetMixin implements ContractProgramSet {
             }
         }
         ProgramSource translucent = flywheel$contract.get(ContractProgram.GBUFFERS_TRANSLUCENT);
-        if (translucent != null && translucent.getFragmentSource().orElseThrow()
-                                              .contains(ContractPatches.NATIVE_TRANSLUCENT)) {
-            flywheel$nativeWater = self.get(ProgramId.Water).orElseThrow();
-            flywheel$pack = pack;
+        if (translucent != null) {
+            flywheel$nativeTranslucent = translucent.getFragmentSource().orElseThrow()
+                                                  .contains(ContractPatches.NATIVE_TRANSLUCENT);
+            if (flywheel$nativeTranslucent || pack.flywheel$forwardOit()) flywheel$pack = pack;
         }
         DeferredOitProfile deferred = pack.flywheel$deferredOit();
         if (deferred != null) {
@@ -125,11 +125,17 @@ abstract class ProgramSetMixin implements ContractProgramSet {
 
     @Override
     public @Nullable ContractProperties flywheel$nativeOit() {
-        if (flywheel$nativeWater != null) {
+        if (flywheel$pack != null) {
             ContractShaderPack pack = flywheel$pack;
-            flywheel$nativeOit = ContractProperties.nativeForwardOit(flywheel$nativeWater, pack.flywheel$forwardOit(),
-                    pack.flywheel$contractProperties().oit(false));
-            flywheel$nativeWater = null;
+            var water = ((ProgramSet) (Object) this).get(ProgramId.Water).orElseThrow();
+            var properties = pack.flywheel$contractProperties();
+            if (flywheel$nativeTranslucent) {
+                flywheel$nativeOit = ContractProperties.nativeForwardOit(water, pack.flywheel$forwardOit(),
+                        properties.oit(false));
+            } else {
+                var wrapper = flywheel$contract.get(ContractProgram.GBUFFERS_TRANSLUCENT);
+                flywheel$nativeOit = properties.wrappedWaterOit(water, wrapper);
+            }
             flywheel$pack = null;
         }
         return flywheel$nativeOit;

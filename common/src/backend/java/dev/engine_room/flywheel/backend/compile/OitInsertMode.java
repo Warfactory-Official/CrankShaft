@@ -5,6 +5,7 @@ public enum OitInsertMode {
     MLAB("_FLW_OIT_MLAB"),
     ABUFFER("_FLW_OIT_ABUFFER");
 
+    public static final OitInsertMode[] VALUES = values();
     public final String define;
 
     OitInsertMode(String define) {

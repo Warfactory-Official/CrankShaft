@@ -39,7 +39,7 @@ public final class BakedModelBuilder {
     public Model build() {
         BlockMaterialFunction func = materialFunc != null ? materialFunc : ModelUtil::getMaterial;
 
-        EnumMap<ChunkSectionLayer, BakedMesh> meshes = BakedModelBufferer.INSTANCE.bufferModel(model, poseStack);
+        EnumMap<ChunkSectionLayer, BakedMesh> meshes = BakedModelBufferer.bufferModel(model, poseStack);
         return ModelUtil.buildModel(meshes, func);
     }
 }

@@ -9,6 +9,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.joml.Matrix3fc;
 import org.joml.Matrix4fc;
+import org.lwjgl.opengl.GL20C;
+import org.lwjgl.system.MemoryStack;
 
 import static org.lwjgl.opengl.GL31.*;
 
@@ -76,7 +78,11 @@ public class GlProgram extends GlObject {
             return;
         }
 
-        glUniformMatrix4fv(uniform, false, matrix.get(new float[16]));
+        try (var stack = MemoryStack.stackPush()) {
+            long values = stack.nmalloc(Float.BYTES, 16 * Float.BYTES);
+            matrix.getToAddress(values);
+            GL20C.nglUniformMatrix4fv(uniform, 1, false, values);
+        }
     }
 
     public void setMat3(String glslName, Matrix3fc matrix) {
@@ -86,7 +92,11 @@ public class GlProgram extends GlObject {
             return;
         }
 
-        glUniformMatrix3fv(uniform, false, matrix.get(new float[9]));
+        try (var stack = MemoryStack.stackPush()) {
+            long values = stack.nmalloc(Float.BYTES, 9 * Float.BYTES);
+            matrix.getToAddress(values);
+            GL20C.nglUniformMatrix3fv(uniform, 1, false, values);
+        }
     }
 
     public void setBool(String glslName, boolean bool) {

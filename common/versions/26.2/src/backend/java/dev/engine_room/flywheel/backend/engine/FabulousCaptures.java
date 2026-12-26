@@ -6,16 +6,14 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Captured vanilla clouds + weather geometry and the resolved item-entity/particle layers for the Improved
- * Transparency reroute: instead of vanilla's transparency post-chain layer-sorting five screen-sized targets,
- * the same content replays into the flywheel OIT producer passes ({@link LayerOitReplay} /
- * {@link WeatherOitReplay}) and vanilla's own clouds/weather draws are suppressed. Filled once per frame at
- * the OIT seam: clouds/weather by invoking the vanilla renderers in capture mode (their mixins cancel right
- * before the vanilla RenderPass opens and hand the prepared buffers here), the item/particle layer views from
- * {@link FabulousLayerTargets} (vanilla drew into them through the redirected getters); every buffer is valid
- * for the frame it was captured in. Render-thread only.
+ * Vanilla clouds and weather for {@link LayerOitReplay} and {@link WeatherOitReplay}. At the OIT seam the
+ * renderer mixins hand over their prepared buffers just before they would open a render pass. Improved
+ * Transparency additionally supplies resolved item and particle layers from {@link FabulousLayerTargets}.
+ * The render thread consumes these buffers in the frame that captured them.
  */
 public final class FabulousCaptures {
+    public boolean classic;
+
     // Clouds: CloudRenderer's prepared per-frame state (CloudInfo UBO + CloudFaces R8I face stream + quad
     // count). cloudsTransform is the level model-view written at capture time -- cloud geometry is
     // camera-relative, so the render-origin transform the instance producers use does not apply.
@@ -61,7 +59,7 @@ public final class FabulousCaptures {
     }
 
     /**
-     * Which resolved Improved-Transparency layers an insert resolve merges (bit 0 clouds, 1 item, 2 particles,
+     * Which resolved layers an insert resolve merges (bit 0 clouds, 1 item, 2 particles,
      * 3 weather-when-layered). Under exactFabulous, weather stays a geometry producer, so callers pass
      * {@code weatherIsLayered = false} and the weather producer inserts instead.
      */

@@ -1,5 +1,7 @@
 package dev.engine_room.flywheel.lib.util;
 
+import dev.engine_room.flywheel.api.compute.ComputeProgram;
+import dev.engine_room.flywheel.api.compute.InstanceBlock;
 import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.material.CardinalLightingMode;
 import dev.engine_room.flywheel.api.material.CutoutShader;
@@ -38,6 +40,8 @@ public final class ShaderWarmupRegistry {
     private static final Set<Material> MATERIALS = Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<ShaderVariant> VARIANTS = new TreeSet<>(ShaderVariant.ORDER);
     private static final Set<Material> PARTICLES_TRANSLUCENT_MATERIALS = Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<ComputeProgram> COMPUTE_PROGRAMS = new LinkedHashSet<>();
+    private static final Set<SortedVariants> SORTED_BLOCKS = new LinkedHashSet<>();
     private static final Set<ShaderVariant> MISSED_SET = new TreeSet<>(ShaderVariant.ORDER);
     private static final List<ShaderVariant> MISSED = new ArrayList<>();
     private static long misses;
@@ -63,6 +67,27 @@ public final class ShaderWarmupRegistry {
     }
 
     /**
+     * A program built with the other shaders at load, on backends that meet its requirements.
+     */
+    public static synchronized void register(ComputeProgram program) {
+        COMPUTE_PROGRAMS.add(program);
+    }
+
+    /**
+     * What an {@link InstanceBlock} of {@link InstanceBlock.Slots#FAR_TO_NEAR} slots draws, {@code variant} order
+     * independent, and the variants of the additive draws that show with it. Native backends blend such a block with
+     * programs of their own; without a registration the first block starts them building and is drawn more slowly until
+     * then. Registers the type and the variants too. Before the resource-apply warm-up; any thread.
+     */
+    public static synchronized void registerSortedBlock(InstanceType<?> type, ShaderVariant variant,
+                                                        ShaderVariant... additive) {
+        TYPES.add(type);
+        VARIANTS.add(variant);
+        VARIANTS.addAll(List.of(additive));
+        SORTED_BLOCKS.add(new SortedVariants(type, variant, List.of(additive)));
+    }
+
+    /**
      * A material a model draws as a translucent particle
      * ({@link dev.engine_room.flywheel.lib.model.PackIdentity#PARTICLES_TRANSLUCENT}); {@code PackTaggedModel}
      * registers its meshes' materials. Shaderpack guests warm that route only for these.
@@ -73,6 +98,18 @@ public final class ShaderWarmupRegistry {
 
     public static synchronized List<InstanceType<?>> types() {
         return List.copyOf(TYPES);
+    }
+
+    public static synchronized List<ComputeProgram> computePrograms() {
+        return List.copyOf(COMPUTE_PROGRAMS);
+    }
+
+    /**
+     * The {@link #registerSortedBlock} blocks, their variants represented as in {@link #materials}.
+     */
+    public static synchronized List<SortedBlock> sortedBlocks() {
+        return SORTED_BLOCKS.stream().map(block -> new SortedBlock(block.type, new VariantMaterial(block.variant),
+                block.additive.stream().<Material>map(VariantMaterial::new).toList())).toList();
     }
 
     /**
@@ -175,6 +212,12 @@ public final class ShaderWarmupRegistry {
             states.putIfAbsent(DrawState.of(material), material);
         }
         return states;
+    }
+
+    public record SortedBlock(InstanceType<?> type, Material material, List<Material> additive) {
+    }
+
+    private record SortedVariants(InstanceType<?> type, ShaderVariant variant, List<ShaderVariant> additive) {
     }
 
     private record DrawState(ShaderVariant variant, DepthTest depthTest, boolean depthWrite, boolean cull,

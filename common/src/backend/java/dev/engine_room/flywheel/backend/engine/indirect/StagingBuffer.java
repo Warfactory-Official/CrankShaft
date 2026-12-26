@@ -1,7 +1,14 @@
 package dev.engine_room.flywheel.backend.engine.indirect;
 
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.backend.opengl.GlCommandEncoder;
+#if MC >= 26.3
+import com.mojang.renderpearl.api.commands.GpuFence;
+import com.mojang.renderpearl.frontend.FrontendGpuDevice;
+#else
+import com.mojang.blaze3d.buffers.GpuFence;
+#endif
 import dev.engine_room.flywheel.backend.compile.IndirectPrograms;
-import dev.engine_room.flywheel.backend.gl.GlFence;
 import dev.engine_room.flywheel.backend.gl.buffer.GlBuffer;
 import dev.engine_room.flywheel.backend.gl.buffer.GlBufferUsage;
 import dev.engine_room.flywheel.lib.memory.FlwMemoryTracker;
@@ -39,6 +46,12 @@ public class StagingBuffer {
         return limit - limit % alignedCopies;
     }
 
+    // GL records scatter commands immediately. The encoder's submit fence covers every
+    // upload in that submission, including terrain uploads within an open frontend pass.
+    private final GlCommandEncoder encoder = (GlCommandEncoder)
+            #if MC >= 26.3 ((FrontendGpuDevice) RenderSystem.getDevice()).backend.createCommandEncoder();
+            #else RenderSystem.getDevice().backend.createCommandEncoder();
+            #endif
     private final int vbo;
     private final long map;
     private final long capacity;
@@ -47,8 +60,9 @@ public class StagingBuffer {
     private final OverflowStagingBuffer overflow = new OverflowStagingBuffer();
     private final BatchedStagingBuffer batches = new BatchedStagingBuffer();
     private final SourcePool sourcePool = new SourcePool();
-    private final List<SourceBuffer> pendingSources = new ArrayList<>();
-    private static final SourceBuffer[] NO_SOURCES = new SourceBuffer[0];
+    // Port: each batch owns its source until the enclosing submission completes.
+    private @Nullable SourceBuffer pendingHead;
+    private @Nullable SourceBuffer pendingTail;
     private final TransferList transfers = new TransferList();
     private final PriorityQueue<FencedRegion> fencedRegions = new ObjectArrayFIFOQueue<>();
     private final GlBuffer scatterBuffer = new GlBuffer(GlBufferUsage.STREAM_COPY);
@@ -180,7 +194,7 @@ public class StagingBuffer {
     /**
      * Snapshots small, scattered CPU ranges into cached memory for one bulk buffer upload at flush.
      */
-    void enqueueBatchedCopy(long ptr, long size, int dstVbo, long dstOffset) {
+    public void enqueueBatchedCopy(long ptr, long size, int dstVbo, long dstOffset) {
         assertMultipleOf4(size);
         batches.upload(ptr, size, dstVbo, dstOffset);
     }
@@ -216,7 +230,7 @@ public class StagingBuffer {
     }
 
     public void flush() {
-        if (transfers.isEmpty() && batches.isEmpty() && usedCapacity == 0 && pendingSources.isEmpty()) {
+        if (transfers.isEmpty() && batches.isEmpty() && usedCapacity == 0 && pendingHead == null) {
             return;
         }
 
@@ -228,10 +242,10 @@ public class StagingBuffer {
         batches.flush();
 
         transfers.reset();
-        if (usedCapacity > 0 || !pendingSources.isEmpty()) {
-            SourceBuffer[] sources = pendingSources.isEmpty() ? NO_SOURCES : pendingSources.toArray(NO_SOURCES);
-            pendingSources.clear();
-            fencedRegions.enqueue(new FencedRegion(new GlFence(), usedCapacity, sources));
+        if (usedCapacity > 0 || pendingHead != null) {
+            fencedRegions.enqueue(new FencedRegion(encoder.createFence(), usedCapacity, pendingHead));
+            pendingHead = null;
+            pendingTail = null;
         }
 
         usedCapacity = 0;
@@ -241,16 +255,22 @@ public class StagingBuffer {
     public void reclaim() {
         while (!fencedRegions.isEmpty()) {
             var region = fencedRegions.first();
-            if (!region.fence.isSignaled()) {
+            if (!region.fence.awaitCompletion(0L)) {
                 // We can't reclaim this region yet, and we know that all the regions after it are also not ready.
                 break;
             }
             fencedRegions.dequeue();
 
-            region.fence.delete();
+            region.fence.close();
 
             totalAvailable += region.capacity;
-            for (SourceBuffer source : region.sources) sourcePool.release(source);
+            var source = region.sources;
+            while (source != null) {
+                var next = source.next;
+                source.next = null;
+                sourcePool.release(source);
+                source = next;
+            }
         }
     }
 
@@ -269,10 +289,11 @@ public class StagingBuffer {
         scatterList.delete();
 
         while (!fencedRegions.isEmpty()) {
-            fencedRegions.dequeue().fence().delete();
+            fencedRegions.dequeue().fence().close();
         }
         sourcePool.delete();
-        pendingSources.clear();
+        pendingHead = null;
+        pendingTail = null;
 
         FlwMemoryTracker._freeCpuMemory(capacity + READ_AHEAD_BYTES);
     }
@@ -376,7 +397,7 @@ public class StagingBuffer {
         }
     }
 
-    private record FencedRegion(GlFence fence, long capacity, SourceBuffer[] sources) {
+    private record FencedRegion(GpuFence fence, long capacity, @Nullable SourceBuffer sources) {
     }
 
     private static final class SourcePool {
@@ -439,6 +460,7 @@ public class StagingBuffer {
         private final int handle;
         private final long map;
         private final long capacity;
+        private @Nullable SourceBuffer next;
 
         private SourceBuffer(int bucket, long capacity) {
             this.bucket = bucket;
@@ -495,7 +517,12 @@ public class StagingBuffer {
             }
             long bytes = length + READ_AHEAD_BYTES;
             SourceBuffer source = sourcePool.acquire(length);
-            pendingSources.add(source);
+            if (pendingTail == null) {
+                pendingHead = source;
+            } else {
+                pendingTail.next = source;
+            }
+            pendingTail = source;
             MemoryUtil.memCopy(data.ptr(), source.map, bytes);
             GL45C.glFlushMappedNamedBufferRange(source.handle, 0, bytes);
             dispatchComputeCopies(transfers, source.handle);

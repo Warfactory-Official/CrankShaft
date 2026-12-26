@@ -18,6 +18,9 @@ public final class IrisMixinPlugin implements IMixinConfigPlugin {
     }
 
     private static boolean selects(String mixinClassName) {
+        #if MC >= 26.4
+        if (mixinClassName.endsWith(".ShadowForestScopeMixin")) return MixinMods.loaded("sodium");
+        #endif
         if (mixinClassName.endsWith(".IrisLodFarMixin") || mixinClassName.endsWith(".FarDhMainMixin")
                 || mixinClassName.endsWith(".FarDhOitMixin") || mixinClassName.endsWith(".FarDhCompatMixin")
                 || mixinClassName.endsWith(".IrisDhProgramAccessor")

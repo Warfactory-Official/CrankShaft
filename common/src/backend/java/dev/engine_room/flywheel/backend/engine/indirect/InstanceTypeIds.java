@@ -14,6 +14,7 @@ public final class InstanceTypeIds {
     private static final List<InstanceType<?>> TYPES = new ArrayList<>();
     private static volatile Snapshot snapshot = new Snapshot(List.of());
     private static volatile int generation;
+    private static volatile boolean readsHeap;
 
     static {
         IDS.defaultReturnValue(-1);
@@ -33,6 +34,7 @@ public final class InstanceTypeIds {
         }
         IDS.put(type, id);
         TYPES.add(type);
+        if (!type.structs().isEmpty()) readsHeap = true;
         snapshot = new Snapshot(List.copyOf(TYPES));
         generation = TYPES.size();
         return id;
@@ -45,6 +47,13 @@ public final class InstanceTypeIds {
         return generation;
     }
 
+    /**
+     * Whether draw and cull programs may declare the compute heap.
+     */
+    public static boolean readsHeap() {
+        return readsHeap;
+    }
+
     public static synchronized int count() {
         return TYPES.size();
     }
@@ -54,5 +63,10 @@ public final class InstanceTypeIds {
     }
 
     public record Snapshot(List<InstanceType<?>> types) {
+        // Types only append, so equal lists and equal sizes coincide. Program caches look snapshots up every frame.
+        @Override
+        public int hashCode() {
+            return types.size();
+        }
     }
 }

@@ -27,6 +27,12 @@ public class EnvironmentStorage {
         }
     }
 
+    public void resetMotionHistory() {
+        for (var environment : environments) {
+            environment.resetMotionHistory();
+        }
+    }
+
     public void flush() {
         environments.removeIf(embeddedEnvironment -> {
             var deleted = embeddedEnvironment.isDeleted();

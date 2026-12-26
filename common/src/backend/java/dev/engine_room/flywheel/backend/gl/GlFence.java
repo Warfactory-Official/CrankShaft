@@ -14,7 +14,7 @@ public final class GlFence {
 
     public boolean isSignaled() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            long ptr = stack.ncalloc(Integer.BYTES, 0, Integer.BYTES);
+            long ptr = stack.nmalloc(Integer.BYTES);
             GL32.nglGetSynciv(fence, GL32.GL_SYNC_STATUS, 1, MemoryUtil.NULL, ptr);
             return MemoryUtil.memGetInt(ptr) == GL32.GL_SIGNALED;
         }

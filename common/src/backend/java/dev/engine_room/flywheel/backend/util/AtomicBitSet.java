@@ -132,6 +132,20 @@ public final class AtomicBitSet {
         }
     }
 
+    /**
+     * Include the preceding frame's changes and replace its snapshot with this frame's changes.
+     * The caller owns both sets exclusively after worker completion.
+     */
+    public void includePrevious(AtomicBitSet previous) {
+        int[] current = words;
+        int[] carried = previous.ensureCapacity(current.length);
+        for (int i = 0; i < current.length; i++) {
+            int changed = current[i];
+            current[i] = changed | carried[i];
+            carried[i] = changed;
+        }
+    }
+
     public boolean isEmpty() {
         int[] arr = words;
         for (int i = 0; i < arr.length; i++) {

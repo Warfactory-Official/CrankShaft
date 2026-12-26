@@ -112,6 +112,10 @@ public class MeshPool {
             recentlyAllocated.clear();
         }
         indexPool.flush();
+        // Repacking the shared index sequences can relocate every mesh in the pool.
+        for (var mesh : meshList) {
+            mesh.firstIndex = indexPool.firstIndex(mesh.mesh.indexSequence());
+        }
 
         if (verticesDirty) uploadAll();
         else uploadBounds();
@@ -422,6 +426,9 @@ public class MeshPool {
 
         private final Mesh mesh;
         private final @Nullable PooledMesh vertices;
+        private final int vertexCount;
+        private final int indexCount;
+        private int firstIndex;
         private float @Nullable [] positions;
         private int baseVertex = INVALID_BASE_VERTEX;
         // Base index of this mesh's per-meshlet bounding spheres in the pool's meshlet-bounds SSBO; assigned in
@@ -431,10 +438,12 @@ public class MeshPool {
         private PooledMesh(Mesh mesh, @Nullable PooledMesh vertices) {
             this.mesh = mesh;
             this.vertices = vertices;
+            vertexCount = mesh.vertexCount();
+            indexCount = mesh.indexCount();
         }
 
         public int vertexCount() {
-            return mesh.vertexCount();
+            return vertexCount;
         }
 
         /**
@@ -450,11 +459,11 @@ public class MeshPool {
         }
 
         public int byteSize() {
-            return vertices == null ? mesh.vertexCount() * InternalVertex.STRIDE : 0;
+            return vertices == null ? vertexCount * InternalVertex.STRIDE : 0;
         }
 
         public int indexCount() {
-            return mesh.indexCount();
+            return indexCount;
         }
 
         public int baseVertex() {
@@ -462,11 +471,11 @@ public class MeshPool {
         }
 
         public int firstIndex() {
-            return indexPool.firstIndex(mesh.indexSequence());
+            return firstIndex;
         }
 
         public boolean isInvalid() {
-            return mesh.vertexCount() == 0 || mesh.indexCount() == 0 || baseVertex == INVALID_BASE_VERTEX || isDeleted();
+            return vertexCount == 0 || indexCount == 0 || baseVertex == INVALID_BASE_VERTEX || isDeleted();
         }
 
         @Override

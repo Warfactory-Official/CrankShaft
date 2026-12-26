@@ -1,34 +1,27 @@
+#include "flywheel:internal/compute/sort.glsl"
+
 layout(local_size_x = 128) in;
 
-layout(std430, binding = 0) buffer FlwSortKeys {
-    uvec4 flw_keys[];
-};
-layout(std430, binding = 2) readonly buffer FlwSortControl {
-    uint flw_sortControl[];
-};
+shared uvec4 _flw_smallRecords[128];
 
-shared uvec4 flw_smallKeys[128];
-
-bool flw_keyGreater(uvec4 left, uvec4 right) {
-    return left.y > right.y || (left.y == right.y && left.x > right.x);
-}
-
+// The whole sort for a capacity of up to 128.
 void main() {
-    uint count = flw_sortControl[0];
+    uint count = _flw_sortCount();
+    uint source = flw_arg(0u);
     uint lane = gl_LocalInvocationID.x;
-    if (lane < count) flw_smallKeys[lane] = flw_keys[lane];
+    if (lane < count) _flw_smallRecords[lane] = _flw_sortLoad(source, lane);
     barrier();
     if (lane == 0u) {
         for (uint index = 1u; index < count; index++) {
-            uvec4 key = flw_smallKeys[index];
+            uvec4 record = _flw_smallRecords[index];
             uint destination = index;
-            while (destination > 0u && flw_keyGreater(flw_smallKeys[destination - 1u], key)) {
-                flw_smallKeys[destination] = flw_smallKeys[destination - 1u];
+            while (destination > 0u && _flw_sortGreater(_flw_smallRecords[destination - 1u], record)) {
+                _flw_smallRecords[destination] = _flw_smallRecords[destination - 1u];
                 destination--;
             }
-            flw_smallKeys[destination] = key;
+            _flw_smallRecords[destination] = record;
         }
     }
     barrier();
-    if (lane < count) flw_keys[lane] = flw_smallKeys[lane];
+    if (lane < count) _flw_sortStore(source, lane, _flw_smallRecords[lane]);
 }

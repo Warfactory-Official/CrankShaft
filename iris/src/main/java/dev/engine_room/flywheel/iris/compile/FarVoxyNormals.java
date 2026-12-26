@@ -136,39 +136,43 @@ final class FarVoxyNormals {
         }
     }
 
+    private abstract static class Search extends ASTBaseVisitor<Void> {
+        boolean found;
+
+        boolean matches(ASTNode node) {
+            visit(node);
+            return found;
+        }
+    }
+
     private static boolean readsFace(ASTNode node, Set<String> names) {
-        boolean[] found = {false};
-        new ASTBaseVisitor<Void>() {
+        return new Search() {
             @Override
             public Void visitMemberAccessExpression(MemberAccessExpression member) {
-                if (member.getMember().getName().equals("face")) found[0] = true;
+                if (member.getMember().getName().equals("face")) found = true;
                 return super.visitMemberAccessExpression(member);
             }
 
             @Override
             public Void visitReferenceExpression(ReferenceExpression reference) {
-                if (names.contains(reference.getIdentifier().getName())) found[0] = true;
+                if (names.contains(reference.getIdentifier().getName())) found = true;
                 return null;
             }
-        }.visit(node);
-        return found[0];
+        }.matches(node);
     }
 
     private static boolean references(ASTNode node, String name) {
-        boolean[] found = {false};
-        new ASTBaseVisitor<Void>() {
+        return new Search() {
             @Override
             public Void visitReferenceExpression(ReferenceExpression reference) {
-                if (reference.getIdentifier().getName().equals(name)) found[0] = true;
+                if (reference.getIdentifier().getName().equals(name)) found = true;
                 return null;
             }
-        }.visit(node);
-        return found[0];
+        }.matches(node);
     }
 
     private static boolean writesNormal(ASTNode node, String name) {
-        boolean[] found = {false};
-        new ASTBaseVisitor<Void>() {
+        return new Search() {
             @Override
             public Void visitBinaryExpression(BinaryExpression expression) {
                 switch (expression.getExpressionType()) {
@@ -176,14 +180,13 @@ final class FarVoxyNormals {
                          ADDITION_ASSIGNMENT, SUBTRACTION_ASSIGNMENT, LEFT_SHIFT_ASSIGNMENT,
                          RIGHT_SHIFT_ASSIGNMENT, BITWISE_AND_ASSIGNMENT, BITWISE_XOR_ASSIGNMENT,
                          BITWISE_OR_ASSIGNMENT -> {
-                        if (references(expression.getLeft(), name)) found[0] = true;
+                        if (references(expression.getLeft(), name)) found = true;
                     }
                     default -> {
                     }
                 }
                 return super.visitBinaryExpression(expression);
             }
-        }.visit(node);
-        return found[0];
+        }.matches(node);
     }
 }

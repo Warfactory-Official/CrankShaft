@@ -46,6 +46,8 @@ final class InstancedEquipmentLayer {
     private final LivingEntityVisual.RiddenPose @Nullable [] riddenPoses;
     @Nullable
     private final Matrix4fc rootOffset;
+    @Nullable
+    private final Matrix4f offsetPose;
     private ItemStack stack = ItemStack.EMPTY;
     private boolean lastFallback;
     private List<Draw> draws = List.of();
@@ -66,33 +68,17 @@ final class InstancedEquipmentLayer {
         this.fallbackAsset = equipment.fallbackAsset();
         this.riddenPoses = equipment.riddenPoses();
         this.rootOffset = equipment.rootOffset();
+        this.offsetPose = rootOffset == null ? null : new Matrix4f();
     }
 
     private static void finish(Draw draw, Matrix4f root, int light) {
-        draw.tree.updateInstances(root);
-        int color = draw.color;
-        draw.tree.traverse(instance -> {
-            instance.light(light);
-            instance.overlay(OverlayTexture.NO_OVERLAY);
-            instance.colorArgb(color);
-            instance.setChanged();
-        });
-    }
-
-    private static void flattenNamed(InstanceTree node, String name, List<InstanceTree> nodes, List<String> names) {
-        nodes.add(node);
-        names.add(name);
-        for (int i = 0; i < node.childCount(); i++) {
-            flattenNamed(node.child(i), node.childName(i), nodes, names);
-        }
+        draw.tree.updateInstances(root, light, OverlayTexture.NO_OVERLAY, draw.color);
     }
 
     void apply(ItemStack item, boolean ridden, boolean fallbackActive, float @Nullable [] selfPose,
                float[] transforms, boolean[] bodyDraw, Matrix4f root, int light) {
         if (hidden) {
-            for (Draw draw : draws) {
-                draw.tree.visible(true);
-            }
+            setVisible(true);
             hidden = false;
         }
         if (!ItemStack.matches(stack, item) || fallbackActive != lastFallback) {
@@ -102,10 +88,10 @@ final class InstancedEquipmentLayer {
             }
         }
         if (rootOffset != null && !draws.isEmpty()) {
-            root = new Matrix4f(root).mul(rootOffset);
+            root = offsetPose.set(root).mul(rootOffset);
         }
-        for (Draw draw : draws) {
-            pose(draw, ridden, selfPose, transforms, bodyDraw, root, light);
+        for (int i = 0; i < draws.size(); i++) {
+            pose(draws.get(i), ridden, selfPose, transforms, bodyDraw, root, light);
         }
     }
 
@@ -113,15 +99,19 @@ final class InstancedEquipmentLayer {
         if (hidden) {
             return;
         }
-        for (Draw draw : draws) {
-            draw.tree.visible(false);
-        }
+        setVisible(false);
         hidden = true;
     }
 
+    private void setVisible(boolean visible) {
+        for (int i = 0; i < draws.size(); i++) {
+            draws.get(i).tree.visible(visible);
+        }
+    }
+
     void delete() {
-        for (Draw draw : draws) {
-            draw.tree.delete();
+        for (int i = 0; i < draws.size(); i++) {
+            draws.get(i).tree.delete();
         }
         draws = List.of();
     }
@@ -172,7 +162,7 @@ final class InstancedEquipmentLayer {
                 : InstancedArmorLayer.orderedProvider(provider, drawBias), modelTree);
         List<InstanceTree> nodeList = new ArrayList<>();
         List<String> nameList = new ArrayList<>();
-        flattenNamed(tree, "", nodeList, nameList);
+        LayerInstances.flattenNamed(tree, "", nodeList, nameList);
         int[] map = new int[nodeList.size()];
         List<Integer> reins = new ArrayList<>();
         for (int i = 0; i < map.length; i++) {
@@ -242,11 +232,11 @@ final class InstancedEquipmentLayer {
                 node.scale(p.xScale(), p.yScale(), p.zScale());
             }
         }
-        finish(draw, root, light);
         // Saddle reins show only while ridden -- the saddle models gate them in setupAnim, which we don't run, so gate here.
         for (int ri : draw.reinNodes) {
             nodes[ri].skipDraw(!ridden);
         }
+        finish(draw, root, light);
     }
 
     private record Draw(InstanceTree tree, InstanceTree[] nodes, int[] nodeToBody, int color, int[] reinNodes,

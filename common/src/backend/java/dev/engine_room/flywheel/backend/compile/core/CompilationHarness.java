@@ -1,9 +1,11 @@
 package dev.engine_room.flywheel.backend.compile.core;
 
 import dev.engine_room.flywheel.backend.compile.GlAsyncCompiler;
+import dev.engine_room.flywheel.backend.compile.ProgramAvailability;
 import dev.engine_room.flywheel.backend.gl.GlObject;
 import dev.engine_room.flywheel.backend.gl.shader.GlProgram;
 import dev.engine_room.flywheel.backend.glsl.ShaderSources;
+import org.jspecify.annotations.Nullable;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -33,19 +35,27 @@ public class CompilationHarness<K> {
     }
 
     /**
-     * Compiles in the background where the driver compiles in parallel, published by {@link GlAsyncCompiler#poll};
-     * otherwise as {@link #get}.
+     * {@link #request(Object, ProgramAvailability.Feature)} without an owner.
      */
     public void request(K key) {
+        request(key, null);
+    }
+
+    /**
+     * Compiles in the background where the driver compiles in parallel, published by {@link GlAsyncCompiler#poll};
+     * otherwise as {@link #get}. A failure is attributed to {@code owner} when non-null.
+     */
+    public void request(K key, ProgramAvailability.@Nullable Feature owner) {
         if (programs.containsKey(key) || pending.containsKey(key)) return;
         if (!GlAsyncCompiler.available()) {
-            get(key);
+            if (owner == null) get(key);
+            else ProgramAvailability.run(owner, () -> get(key));
             return;
         }
         Stages stages = compiler.stages(key, sources);
         GlProgram[] linking = new GlProgram[1];
         pending.put(key, GlAsyncCompiler.submit(key.toString(), stages.types(), stages.sources(), stages.labels(),
-                NO_ATTRIBUTES, null, handle -> {
+                NO_ATTRIBUTES, owner, handle -> {
                     linking[0] = new GlProgram(handle);
                     compiler.preLink(key, linking[0]);
                 }, handle -> {

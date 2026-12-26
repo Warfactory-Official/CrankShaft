@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 /**
@@ -60,12 +61,54 @@ public final class VkFarPipelines {
                         VkUniformBlock fragment) {
     }
 
-    private final Map<RowKey, ProgramVersions<VkAsyncBuilds.Build<?>[]>> rows = new HashMap<>();
-    private final Map<CaptureKey, ProgramVersions<VkAsyncBuilds.Build<?>[]>> captures = new HashMap<>();
-    private final Map<CaptureKey, ProgramVersions<VkAsyncBuilds.Build<?>[]>> irisMeshCaptures = new HashMap<>();
-    private final Map<MeshProducerKey, ProgramVersions<VkAsyncBuilds.Build<?>[]>> meshProducers = new HashMap<>();
-    private final Map<BoxProducerKey, VkAsyncBuilds.Build<?>[]> boxProducers = new HashMap<>();
-    private final Map<BoxProducerKey, VkAsyncBuilds.Build<?>[]> waterProducers = new HashMap<>();
+    /** One asynchronous request and the exact generation its stages cover. Published as a unit. */
+    public static final class Group {
+        private final VkAsyncBuilds.Build<?>[] builds;
+        private final ProgramGeneration generation;
+
+        private Group(VkAsyncBuilds.Build<?>[] builds, ProgramGeneration generation) {
+            this.builds = builds;
+            this.generation = generation;
+        }
+
+        public ProgramGeneration generation() {
+            return generation;
+        }
+
+        public Built stage(int stage) {
+            return (Built) builds[stage].result();
+        }
+
+        private @Nullable Group ready() {
+            for (var build : builds) {
+                if (build.result() == null) return null;
+            }
+            return this;
+        }
+    }
+
+    private static final ProgramVersions.Tracker<Group> GROUPS = new ProgramVersions.Tracker<>() {
+        @Override
+        public ProgramVersions.State state(Group group) {
+            return VkAsyncBuilds.GROUP.state(group.builds);
+        }
+
+        @Override
+        public void release(Group group) {
+            VkAsyncBuilds.GROUP.release(group.builds);
+        }
+    };
+
+    private final BiFunction<RowKey, ProgramGeneration, Group> buildRows = this::requestRows;
+    private final BiFunction<CaptureKey, ProgramGeneration, Group> buildCapture = this::requestCapture;
+    private final BiFunction<CaptureKey, ProgramGeneration, Group> buildIrisMeshCapture = this::requestIrisMeshCapture;
+    private final BiFunction<MeshProducerKey, ProgramGeneration, Group> buildMeshProducers = this::requestMeshProducers;
+    private final Map<RowKey, ProgramVersions<Group>> rows = new HashMap<>();
+    private final Map<CaptureKey, ProgramVersions<Group>> captures = new HashMap<>();
+    private final Map<CaptureKey, ProgramVersions<Group>> irisMeshCaptures = new HashMap<>();
+    private final Map<MeshProducerKey, ProgramVersions<Group>> meshProducers = new HashMap<>();
+    private final Map<BoxProducerKey, Group> boxProducers = new HashMap<>();
+    private final Map<BoxProducerKey, Group> waterProducers = new HashMap<>();
     private final Map<NativeLayerKey, VkAsyncBuilds.Build<?>> nativeLayers = new HashMap<>();
     private final Map<Long, VkAsyncBuilds.Build<?>> statics = new HashMap<>();
     private VkAsyncBuilds.@Nullable Build<?> impostor;
@@ -79,86 +122,63 @@ public final class VkFarPipelines {
      * The newest built far target and bake rows of {@code material}, null before the first; builds the current
      * generation's. {@code surface}: the targets also take the shaderpack surface planes. Render thread.
      */
-    public Built @Nullable [] rows(Material material, LightSmoothness smoothness, boolean surface,
-                                   ProgramGeneration[] generation) {
+    public @Nullable Group rows(Material material, LightSmoothness smoothness, boolean surface) {
         var key = new RowKey(material.shaders(), material.light(), smoothness, FrameUniforms.debugMode(),
                 surface ? VkGraphicsPipeline.staticBlend(material) : VkGraphicsPipeline.bakedBlend(material), surface);
-        var entry = rows.computeIfAbsent(key, _ -> new ProgramVersions<>(VkAsyncBuilds.GROUP));
-        var group = entry.select(ProgramGeneration.current(), key, this::requestRows);
-        if (group == null) return null;
-        generation[0] = entry.generation();
-        return new Built[]{(Built) group[0].result(), (Built) group[1].result()};
+        var entry = rows.computeIfAbsent(key, _ -> new ProgramVersions<>(GROUPS));
+        return entry.selectWithGeneration(ProgramGeneration.current(), key, buildRows);
     }
 
     /**
      * The newest built layered capture of {@code material}, null before the first; builds the current generation's.
      * Render thread.
      */
-    public @Nullable Built capture(Material material, LightSmoothness smoothness,
-                                           ProgramGeneration[] generation) {
+    public @Nullable Group capture(Material material, LightSmoothness smoothness) {
         var key = new CaptureKey(material.shaders(), material.light(), smoothness);
-        var entry = captures.computeIfAbsent(key, _ -> new ProgramVersions<>(VkAsyncBuilds.GROUP));
-        var group = entry.select(ProgramGeneration.current(), key, this::requestCapture);
-        if (group == null) return null;
-        generation[0] = entry.generation();
-        return (Built) group[0].result();
+        var entry = captures.computeIfAbsent(key, _ -> new ProgramVersions<>(GROUPS));
+        return entry.selectWithGeneration(ProgramGeneration.current(), key, buildCapture);
     }
 
     /**
      * The newest built shaderpack record capture of {@code material}'s near-tier meshes, null before the first;
      * builds the current generation's. Render thread.
      */
-    public @Nullable Built irisMeshCapture(Material material, LightSmoothness smoothness,
-                                           ProgramGeneration[] generation) {
+    public @Nullable Group irisMeshCapture(Material material, LightSmoothness smoothness) {
         var key = new CaptureKey(material.shaders(), material.light(), smoothness);
-        var entry = irisMeshCaptures.computeIfAbsent(key, _ -> new ProgramVersions<>(VkAsyncBuilds.GROUP));
-        var group = entry.select(ProgramGeneration.current(), key, this::requestIrisMeshCapture);
-        if (group == null) return null;
-        generation[0] = entry.generation();
-        return (Built) group[0].result();
+        var entry = irisMeshCaptures.computeIfAbsent(key, _ -> new ProgramVersions<>(GROUPS));
+        return entry.selectWithGeneration(ProgramGeneration.current(), key, buildIrisMeshCapture);
     }
 
     /**
      * The newest built near-tier producers of {@code material} for {@code output}'s windows laid out as
      * {@code route}, one per stage, null before the first; builds the current generation's. Render thread.
      */
-    public Built @Nullable [] meshProducers(Material material, LightSmoothness smoothness,
-                                            FarLayerProducerShaders.Output output, VkRawOitPass.Route route,
-                                            int depthFormat, ProgramGeneration[] generation) {
+    public @Nullable Group meshProducers(Material material, LightSmoothness smoothness,
+                                          FarLayerProducerShaders.Output output, VkRawOitPass.Route route,
+                                          int depthFormat) {
         var key = new MeshProducerKey(material.shaders(), material.light(), smoothness, output, route, depthFormat);
-        var entry = meshProducers.computeIfAbsent(key, _ -> new ProgramVersions<>(VkAsyncBuilds.GROUP));
-        var group = entry.select(ProgramGeneration.current(), key, this::requestMeshProducers);
-        if (group == null) return null;
-        generation[0] = entry.generation();
-        return built(group);
+        var entry = meshProducers.computeIfAbsent(key, _ -> new ProgramVersions<>(GROUPS));
+        return entry.selectWithGeneration(ProgramGeneration.current(), key, buildMeshProducers);
     }
 
     /**
      * The layered box producers for {@code output}'s windows laid out as {@code route}, one per stage, null until
      * built. Render thread.
      */
-    public Built @Nullable [] boxProducers(FarLayerProducerShaders.Output output, VkRawOitPass.Route route,
-                                           int depthFormat) {
-        var group = boxProducers.computeIfAbsent(new BoxProducerKey(output, route, depthFormat),
-                this::requestBoxProducers);
-        for (var build : group) {
-            if (build.result() == null) return null;
-        }
-        return built(group);
+    public @Nullable Group boxProducers(FarLayerProducerShaders.Output output, VkRawOitPass.Route route,
+                                         int depthFormat) {
+        var key = new BoxProducerKey(output, route, depthFormat);
+        return boxProducers.computeIfAbsent(key, this::requestBoxProducers).ready();
     }
 
     /**
      * The native water layer's producers for {@code output}'s windows laid out as {@code route}, one per stage, null
      * until built. Render thread.
      */
-    public Built @Nullable [] waterProducers(FarLayerProducerShaders.Output output, VkRawOitPass.Route route,
-                                             int depthFormat) {
-        var group = waterProducers.computeIfAbsent(new BoxProducerKey(output, route, depthFormat),
-                this::requestWaterProducers);
-        for (var build : group) {
-            if (build.result() == null) return null;
-        }
-        return built(group);
+    public @Nullable Group waterProducers(FarLayerProducerShaders.Output output, VkRawOitPass.Route route,
+                                           int depthFormat) {
+        var key = new BoxProducerKey(output, route, depthFormat);
+        return waterProducers.computeIfAbsent(key, this::requestWaterProducers).ready();
     }
 
     /**
@@ -251,31 +271,29 @@ public final class VkFarPipelines {
         irisMeshCaptures.clear();
         meshProducers.values().forEach(ProgramVersions::release);
         meshProducers.clear();
-        boxProducers.values().forEach(group -> {
-            for (var build : group) {
-                if (build.result() != null) delete(build.result());
-            }
-        });
+        boxProducers.values().forEach(VkFarPipelines::deleteStages);
         boxProducers.clear();
-        waterProducers.values().forEach(group -> {
-            for (var build : group) {
-                if (build.result() != null) delete(build.result());
-            }
-        });
+        waterProducers.values().forEach(VkFarPipelines::deleteStages);
         waterProducers.clear();
         nativeLayers.values().forEach(build -> {
             if (build.result() != null) delete((Built) build.result());
         });
         nativeLayers.clear();
-        for (var build : new VkAsyncBuilds.Build<?>[]{impostor, surfaceImpostor, layerCapture}) {
-            if (build != null) VkAsyncBuilds.TRACKER.release(build);
-        }
+        if (impostor != null) VkAsyncBuilds.TRACKER.release(impostor);
+        if (surfaceImpostor != null) VkAsyncBuilds.TRACKER.release(surfaceImpostor);
+        if (layerCapture != null) VkAsyncBuilds.TRACKER.release(layerCapture);
         impostor = null;
         surfaceImpostor = null;
         layerCapture = null;
     }
 
-    private VkAsyncBuilds.Build<?>[] requestRows(RowKey key) {
+    private static void deleteStages(Group group) {
+        for (var build : group.builds) {
+            if (build.result() != null) delete(build.result());
+        }
+    }
+
+    private Group requestRows(RowKey key, ProgramGeneration generation) {
         boolean bindless = VkPrograms.bindlessTexturesEnabled();
         if (bindless) VkBindlessTable.setLayoutHandle();
         boolean drawIndex = VkPrograms.get().drawIndex();
@@ -289,9 +307,9 @@ public final class VkFarPipelines {
         });
         boolean debug = key.debug() != DebugMode.OFF;
         Consumer<Compilation> draw = key.surface() ? base.andThen(RenderPassShaders.FAR_SURFACE) : base;
-        String drawVs = RenderPassShaders.assembleUberIndirectVertex(key.shaders(), debug, draw, true);
+        String drawVs = RenderPassShaders.assembleUberIndirectVertex(key.shaders(), debug, draw, true, false);
         String drawFs = RenderPassShaders.uberFragment(key.light(), key.shaders(), key.smoothness(), key.debug(), draw);
-        String bakeVs = RenderPassShaders.assembleUberIndirectVertex(key.shaders(), debug, bake, true);
+        String bakeVs = RenderPassShaders.assembleUberIndirectVertex(key.shaders(), debug, bake, true, false);
         String bakeFs = RenderPassShaders.uberFragment(key.light(), key.shaders(), key.smoothness(), key.debug(), bake);
         var drawConfig = key.surface() ? surfaceRows(key.blend())
                 : VkGraphicsPipeline.material(VkGraphicsPipeline.Vertex.INTERNAL, COLOR_FORMAT, DEPTH_FORMAT, key.blend());
@@ -302,11 +320,12 @@ public final class VkFarPipelines {
                 VkGraphicsPipeline.Vertex.INTERNAL, VK10.VK_CULL_MODE_NONE, DEPTH_FORMAT, 0.0f, 0.0f, null, null,
                 VkGraphicsPipeline.Dynamic.material());
         var bakePipeline = VkCaps.DEPTH_CLAMP_NEGOTIATED ? bakeConfig.withDepthClamp() : bakeConfig;
-        return new VkAsyncBuilds.Build<?>[]{
+        var group = new VkAsyncBuilds.Build<?>[]{
                 VkAsyncBuilds.request(() -> VkPrograms.bindless(bindless,
                         () -> create("far_rows", drawVs, drawFs, drawConfig, bindless)), VkFarPipelines::delete),
                 VkAsyncBuilds.request(() -> VkPrograms.bindless(bindless,
                         () -> create("far_bake", bakeVs, bakeFs, bakePipeline, bindless)), VkFarPipelines::delete)};
+        return new Group(group, generation);
     }
 
     // As VkGraphicsPipeline.material, into the surface planes too: static blend, planes written unblended.
@@ -319,7 +338,7 @@ public final class VkFarPipelines {
                 VkGraphicsPipeline.Dynamic.material());
     }
 
-    private VkAsyncBuilds.Build<?>[] requestCapture(CaptureKey key) {
+    private Group requestCapture(CaptureKey key, ProgramGeneration generation) {
         boolean bindless = VkPrograms.bindlessTexturesEnabled();
         if (bindless) VkBindlessTable.setLayoutHandle();
         boolean drawIndex = VkPrograms.get().drawIndex();
@@ -335,11 +354,12 @@ public final class VkFarPipelines {
         var config = new VkGraphicsPipeline.Config(new int[0], new VkGraphicsPipeline.Blend[0], false, false,
                 VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.INTERNAL, VK10.VK_CULL_MODE_NONE,
                 VK10.VK_FORMAT_UNDEFINED);
-        return new VkAsyncBuilds.Build<?>[]{VkAsyncBuilds.request(() -> VkPrograms.bindless(bindless,
+        var group = new VkAsyncBuilds.Build<?>[]{VkAsyncBuilds.request(() -> VkPrograms.bindless(bindless,
                 () -> create("far_layer_capture", vs, fs, config, bindless)), VkFarPipelines::delete)};
+        return new Group(group, generation);
     }
 
-    private VkAsyncBuilds.Build<?>[] requestIrisMeshCapture(CaptureKey key) {
+    private Group requestIrisMeshCapture(CaptureKey key, ProgramGeneration generation) {
         boolean bindless = VkPrograms.bindlessTexturesEnabled();
         if (bindless) VkBindlessTable.setLayoutHandle();
         boolean drawIndex = VkPrograms.get().drawIndex();
@@ -359,11 +379,12 @@ public final class VkFarPipelines {
         var config = new VkGraphicsPipeline.Config(new int[0], new VkGraphicsPipeline.Blend[0], false, false,
                 VK10.VK_COMPARE_OP_ALWAYS, VkGraphicsPipeline.Vertex.INTERNAL, VK10.VK_CULL_MODE_NONE,
                 VK10.VK_FORMAT_UNDEFINED).withDynamic(VkGraphicsPipeline.Dynamic.material());
-        return new VkAsyncBuilds.Build<?>[]{VkAsyncBuilds.request(() -> VkPrograms.bindless(bindless,
+        var group = new VkAsyncBuilds.Build<?>[]{VkAsyncBuilds.request(() -> VkPrograms.bindless(bindless,
                 () -> create("far_layer_iris_mesh_capture", vs, fs, config, bindless)), VkFarPipelines::delete)};
+        return new Group(group, generation);
     }
 
-    private VkAsyncBuilds.Build<?>[] requestMeshProducers(MeshProducerKey key) {
+    private Group requestMeshProducers(MeshProducerKey key, ProgramGeneration generation) {
         boolean bindless = VkPrograms.bindlessTexturesEnabled();
         if (bindless) VkBindlessTable.setLayoutHandle();
         boolean drawIndex = VkPrograms.get().drawIndex();
@@ -382,10 +403,10 @@ public final class VkFarPipelines {
             group[stage] = VkAsyncBuilds.request(() -> VkPrograms.bindless(bindless,
                     () -> create("far_mesh_producer", vs, fs, config, bindless, subpasses)), VkFarPipelines::delete);
         }
-        return group;
+        return new Group(group, generation);
     }
 
-    private VkAsyncBuilds.Build<?>[] requestBoxProducers(BoxProducerKey key) {
+    private Group requestBoxProducers(BoxProducerKey key) {
         boolean bindless = VkPrograms.bindlessTexturesEnabled();
         if (bindless) VkBindlessTable.setLayoutHandle();
         Consumer<Compilation> device = producerDevice(bindless, key.route());
@@ -399,10 +420,10 @@ public final class VkFarPipelines {
             group[stage] = VkAsyncBuilds.request(() -> VkPrograms.bindless(bindless,
                     () -> create("far_box_producer", vs, fs, config, bindless, subpasses)), VkFarPipelines::delete);
         }
-        return group;
+        return new Group(group, ProgramGeneration.UNBOUNDED);
     }
 
-    private VkAsyncBuilds.Build<?>[] requestWaterProducers(BoxProducerKey key) {
+    private Group requestWaterProducers(BoxProducerKey key) {
         boolean bindless = VkPrograms.bindlessTexturesEnabled();
         if (bindless) VkBindlessTable.setLayoutHandle();
         Consumer<Compilation> device = producerDevice(bindless, key.route());
@@ -421,7 +442,7 @@ public final class VkFarPipelines {
                     () -> create("native_water_producer", vs, fs, untested, bindless, subpasses)),
                     VkFarPipelines::delete);
         }
-        return group;
+        return new Group(group, ProgramGeneration.UNBOUNDED);
     }
 
     // The host's own stages and state into the layer's colour.
@@ -447,7 +468,7 @@ public final class VkFarPipelines {
     // The wavelet stage a producer program draws; null for inserts and their emission.
     private static @Nullable OitMode stageMode(FarLayerProducerShaders.Output output, int stage) {
         if (output.insert() != null) return null;
-        return output.emission() ? OitMode.EVALUATE : OitMode.values()[stage + 1];
+        return output.emission() ? OitMode.EVALUATE : OitMode.PRODUCERS[stage];
     }
 
     private static VkGraphicsPipeline.Config producerConfig(VkRawOitPass.Route route, @Nullable OitMode mode,
@@ -528,9 +549,8 @@ public final class VkFarPipelines {
             return new Built(pipeline, bindings, vertex.block(), fragment.block());
         } catch (Throwable failure) {
             if (layout != null) layout.delete();
-            for (long module : new long[]{vs, fs}) {
-                if (module != 0L) VK10.vkDestroyShaderModule(VkContext.vkDevice(), module, null);
-            }
+            if (vs != 0L) VK10.vkDestroyShaderModule(VkContext.vkDevice(), vs, null);
+            if (fs != 0L) VK10.vkDestroyShaderModule(VkContext.vkDevice(), fs, null);
             throw failure;
         }
     }
@@ -548,12 +568,6 @@ public final class VkFarPipelines {
 
     private static void delete(Object built) {
         ((Built) built).pipeline().delete();
-    }
-
-    private static Built[] built(VkAsyncBuilds.Build<?>[] group) {
-        var built = new Built[group.length];
-        for (int i = 0; i < group.length; i++) built[i] = (Built) group[i].result();
-        return built;
     }
 
     private record NativeLayerKey(NativeLayerSource source, int depthFormat) {

@@ -5,8 +5,8 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import dev.engine_room.flywheel.api.visualization.VisualManager;
 import dev.engine_room.flywheel.api.visualization.VisualizationManager;
+import dev.engine_room.flywheel.compat.main.LoaderLevelEffects;
 import dev.engine_room.flywheel.impl.BackendManagerImpl;
-import dev.engine_room.flywheel.impl.FlwImplXplat;
 import dev.engine_room.flywheel.impl.compat.EntityCullingCompat;
 import dev.engine_room.flywheel.impl.visualization.ConcurrentExtraction;
 import dev.engine_room.flywheel.impl.visualization.EntityOutlineSubmits;
@@ -171,7 +171,7 @@ abstract class LevelExtractorMixin {
         Models.invalidate();
         RendererReloadCache.onReloadLevelRenderer();
         BackendManagerImpl.onReloadLevelRenderer(level);
-        FlwImplXplat.INSTANCE.dispatchReloadLevelRendererEvent(level);
+        LoaderLevelEffects.dispatchReloadLevelRendererEvent(level);
     }
 
     @Inject(method = "setBlockDirty(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)V", at = @At("TAIL"), require = 1)

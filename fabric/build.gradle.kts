@@ -15,10 +15,7 @@ val sourcesJar = tasks.register<Jar>("sourcesJar") {
     archiveClassifier = "sources"
     manifest.attributes("Source-Dialect" to "Tenon")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
-    for (set in listOf("main", "api", "lib", "backend")) {
-        from(project(siblingProjectPath("common")).sourceSets[set].allJava)
-        from(sourceSets[set].allJava)
-    }
+    for (set in listOf("main", "api", "lib", "backend")) from(sourceSets[set].allJava)
 }
 tenon.sourcesJar(sourcesJar, sourceSets["main"])
 
@@ -38,33 +35,12 @@ base {
     archivesName = "crankshaft-fabric"
 }
 
-val commonMainJava: Configuration = configurations.create("commonMainJava") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-}
-val commonApiJava: Configuration = configurations.create("commonApiJava") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-}
-val commonLibJava: Configuration = configurations.create("commonLibJava") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-}
-val commonBackendJava: Configuration = configurations.create("commonBackendJava") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-}
 val commonModResources: Configuration = configurations.create("commonModResources") {
     isCanBeResolved = true
     isCanBeConsumed = false
 }
 
 dependencies {
-    commonMainJava(project(path = siblingProjectPath("common"), configuration = "commonMainJava"))
-    commonApiJava(project(path = siblingProjectPath("common"), configuration = "commonApiJava"))
-    commonLibJava(project(path = siblingProjectPath("common"), configuration = "commonLibJava"))
-    commonBackendJava(project(path = siblingProjectPath("common"), configuration = "commonBackendJava"))
-
     commonModResources(project(path = siblingProjectPath("common"), configuration = "commonMainResources"))
     commonModResources(project(path = siblingProjectPath("common"), configuration = "commonApiResources"))
     commonModResources(project(path = siblingProjectPath("common"), configuration = "commonLibResources"))
@@ -76,24 +52,23 @@ sourceSets {
     val api = create("api")
     val lib = create("lib")
     val backend = create("backend")
-
-    val common = files(commonMainJava, commonApiJava, commonLibJava, commonBackendJava)
+    listOf(main, api, lib, backend).forEach(::compileShared)
 
     api.apply {
-        compileClasspath += main.compileClasspath + common
-        runtimeClasspath += main.runtimeClasspath + common
+        compileClasspath += main.compileClasspath
+        runtimeClasspath += main.runtimeClasspath
     }
     lib.apply {
-        compileClasspath += main.compileClasspath + common + api.output
-        runtimeClasspath += main.runtimeClasspath + common + api.output
+        compileClasspath += main.compileClasspath + api.output
+        runtimeClasspath += main.runtimeClasspath + api.output
     }
     backend.apply {
-        compileClasspath += main.compileClasspath + common + api.output + lib.output
-        runtimeClasspath += main.runtimeClasspath + common + api.output + lib.output
+        compileClasspath += main.compileClasspath + api.output + lib.output
+        runtimeClasspath += main.runtimeClasspath + api.output + lib.output
     }
     main.apply {
-        compileClasspath += common + api.output + lib.output + backend.output
-        runtimeClasspath += common + api.output + lib.output + backend.output
+        compileClasspath += api.output + lib.output + backend.output
+        runtimeClasspath += api.output + lib.output + backend.output
     }
 }
 
@@ -101,6 +76,7 @@ dependencies {
     minecraft("com.mojang:minecraft:${minecraftVersion}")
 
     compileOnly("net.caffeinemc:sodium-fabric-api:${sodiumVersion}")
+    compileOnly("net.caffeinemc:sodium-fabric:${sodiumVersion}")
 
     implementation("net.fabricmc:fabric-loader:${fabricLoaderVersion}")
 
@@ -126,8 +102,11 @@ dependencies {
     }
 }
 
+sharedCompileDependencies(polytoneCompileVersion)
+exportEngineClasses()
+
 loom {
-    accessWidenerPath.set(versionedModuleFile("src/main/resources/crankshaft.accesswidener"))
+    accessWidenerPath.set(versionedModuleFile("src/main/resources/crankshaft.classtweaker"))
 
     mixin {
         useLegacyMixinAp = false
@@ -152,10 +131,6 @@ loom {
 
 tasks {
     jar {
-        from(commonMainJava)
-        from(commonApiJava)
-        from(commonLibJava)
-        from(commonBackendJava)
         from(sourceSets["api"].output)
         from(sourceSets["lib"].output)
         from(sourceSets["backend"].output)

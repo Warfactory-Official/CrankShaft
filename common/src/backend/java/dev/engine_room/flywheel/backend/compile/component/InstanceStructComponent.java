@@ -9,6 +9,7 @@ import dev.engine_room.flywheel.lib.util.ResourceUtil;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.regex.Pattern;
 
 public class InstanceStructComponent implements SourceComponent {
@@ -27,11 +28,15 @@ public class InstanceStructComponent implements SourceComponent {
     }
 
     public InstanceStructComponent(InstanceType<?> type, String structName) {
-        layout = type.layout();
+        this(type.layout(), structName);
+    }
+
+    InstanceStructComponent(Layout layout, String structName) {
+        this.layout = layout;
         this.structName = structName;
     }
 
-    private static String memberName(String element) {
+    static String memberName(String element) {
         return element.equals(SELECTED_AS_METHOD) ? RENAMED_PREFIX + element : element;
     }
 
@@ -39,8 +44,18 @@ public class InstanceStructComponent implements SourceComponent {
      * {@code shader}, one of the type's own shaders, selecting the struct's renamed members by their declared names.
      */
     public static SourceComponent typeShader(InstanceType<?> type, SourceComponent shader) {
-        if (!renamesSelections(type.layout())) return shader;
-        return new RenamedSelections(shader.name(), selectRenamed(type.layout(), shader.source()), shader.included());
+        return selecting(List.of(type.layout()), shader);
+    }
+
+    /**
+     * {@code shader} selecting the renamed members of structs of {@code layouts} by their declared names.
+     */
+    static SourceComponent selecting(Collection<Layout> layouts, SourceComponent shader) {
+        for (Layout layout : layouts) {
+            if (!renamesSelections(layout)) continue;
+            return new RenamedSelections(shader.name(), selectRenamed(layout, shader.source()), shader.included());
+        }
+        return shader;
     }
 
     /**

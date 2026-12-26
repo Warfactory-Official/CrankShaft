@@ -5,7 +5,6 @@
   "plugin": "dev.engine_room.flywheel.impl.FlwImplMixinPlugin",
   "compatibilityLevel": "JAVA_25",
   "client": [
-    "ChunkRenderListAccessor",
     "LegacyShaderChunkRendererWarmupMixin",
     "LegacyUniformBufferManagerMixin",
     "MixinRenderRegion",

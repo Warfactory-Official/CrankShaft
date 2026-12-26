@@ -5,6 +5,7 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.buffer.VkBuffer;
+import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
@@ -32,6 +33,16 @@ public final class VkDescriptorWriter {
     private long[] imgSampler = new long[16];
     private boolean[] imgEmit = new boolean[16];
     private int imgCount;
+
+    /**
+     * Within a single draw loop sharing its descriptor values, keep using the layout of the last push while the
+     * pipeline layouts are compatible. The caller starts each loop with a null bound layout.
+     */
+    public static boolean reuseBindless(VkCommandBuffer cmd, @Nullable VkDescriptorLayout bound,
+                                        VkDescriptorLayout layout) {
+        return bound != null && bound == lastLayout[0] && layout.compatibleBindless(bound)
+                && pushToken(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, bound) == bindlessToken;
+    }
 
     // Push descriptor state is per command buffer; a submit can span several (the encoder ends its transient buffer
     // at every semaphore or external execution).

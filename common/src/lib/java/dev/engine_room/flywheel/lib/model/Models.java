@@ -34,7 +34,7 @@ import java.util.function.BiConsumer;
  */
 public final class Models {
     private static final Map<BlockState, Model> BLOCK_CACHE = new ConcurrentHashMap<>();
-    private static final Map<DisplayKey, Optional<Model>> DISPLAY_BLOCK_CACHE = new ConcurrentHashMap<>();
+    private static final Map<BlockDisplayContext, DisplayModels> DISPLAY_BLOCK_CACHE = new ConcurrentHashMap<>();
     private static final Map<SeededBlockKey, Model> SEEDED_BLOCK_CACHE = new ConcurrentHashMap<>();
     private static final Map<CulledKey, Model> CULLED_CACHE = new ConcurrentHashMap<>();
     private static final Map<PartialModel, Model> PARTIAL_CACHE = new ConcurrentHashMap<>();
@@ -63,8 +63,13 @@ public final class Models {
      */
     @Nullable
     public static Model displayBlock(BlockState state, BlockDisplayContext context, boolean zOffset) {
-        return DISPLAY_BLOCK_CACHE.computeIfAbsent(new DisplayKey(state, context, zOffset), Models::bakeDisplayBlock)
-                                  .orElse(null);
+        var models = DISPLAY_BLOCK_CACHE.computeIfAbsent(context, _ -> new DisplayModels());
+        var cache = zOffset ? models.offset : models.normal;
+        var result = cache.get(state);
+        if (result == null) {
+            result = cache.computeIfAbsent(state, block -> bakeDisplayBlock(block, context, zOffset));
+        }
+        return result.orElse(null);
     }
 
     /**
@@ -75,9 +80,9 @@ public final class Models {
                 0);
     }
 
-    private static Optional<Model> bakeDisplayBlock(DisplayKey key) {
-        List<BakedModelBufferer.DisplayMesh> buffered = BakedModelBufferer.INSTANCE.bufferDisplayBlock(key.state(),
-                key.context(), key.zOffset());
+    private static Optional<Model> bakeDisplayBlock(BlockState state, BlockDisplayContext context, boolean zOffset) {
+        List<BakedModelBufferer.DisplayMesh> buffered = BakedModelBufferer.bufferDisplayBlock(state,
+                context, zOffset);
         if (buffered == null) {
             return Optional.empty();
         }
@@ -166,7 +171,9 @@ public final class Models {
     private record CulledKey(BlockState state, int cullMask) {
     }
 
-    private record DisplayKey(BlockState state, BlockDisplayContext context, boolean zOffset) {
+    private static final class DisplayModels {
+        final Map<BlockState, Optional<Model>> normal = new ConcurrentHashMap<>();
+        final Map<BlockState, Optional<Model>> offset = new ConcurrentHashMap<>();
     }
 
     // The variant parts are baked singletons, so the list's element-identity equality keys the resolved outcome.

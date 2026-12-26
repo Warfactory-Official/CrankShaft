@@ -79,6 +79,10 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
             ? new InstancingDrawSelector() : null;
     private final WaveletOitChain oitChain = new WaveletOitChain();
     private final GlInsertOitChain insertChain = new GlInsertOitChain();
+    private final Runnable releaseOit = () -> {
+        oitChain.release();
+        insertChain.release();
+    };
     protected final Matrix4f renderModelView = new Matrix4f();
     private boolean needSort = false;
     private boolean hasLineDraws;
@@ -92,6 +96,7 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
 
         meshPool = new MeshPool();
         light = new InstancedLight();
+        OitConfig.registerStorage(releaseOit);
     }
 
     private static boolean lineMaterial(Material material) {
@@ -214,6 +219,11 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
     }
 
     @Override
+    public boolean hasTranslucentInstances() {
+        return !oitDraws.isEmpty() || !oitAdditiveDraws.isEmpty();
+    }
+
+    @Override
     public boolean renderOit(LightStorage lightStorage, EnvironmentStorage environmentStorage,
                              @Nullable ChunkSectionsToRender chunks, @Nullable BerTranslucentCapture ber,
                              #if MC < 26.3 @Nullable FabulousCaptures fabulous, #endif
@@ -245,23 +255,25 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
                         .prepareInstanceTexels();
             }
         };
-        boolean hasOit = !oitDraws.isEmpty() || !oitAdditiveDraws.isEmpty();
+        boolean hasOit = hasTranslucentInstances();
         OitInsertMode insertMode = OitConfig.resolveInsertMode();
         if (insertMode != null && (terrain == null || terrain.supportsInsert())
                 && (nativeReplay == null || nativeReplay.supportsInsert())) {
             try {
-                return insertChain.render(renderModelView, meshPool.vertexBuffer(), meshPool.indexBuffer(), hasOit,
+                return insertChain.render(renderPassUniforms, renderModelView,
+                        meshPool.vertexBuffer(), meshPool.indexBuffer(), hasOit,
                         !oitAdditiveDraws.isEmpty(), prePass, chunks, ber, #if MC < 26.3 fabulous, #endif terrain,
-                        insertMode, nativeReplay, this::submitOitInsertInstances);
+                        insertMode, nativeReplay, this::submitOitInsertInstances, null);
             } catch (ProgramAvailability.Failure failure) {
                 throw failure;
             } catch (BackendUnavailableException failure) {
                 throw new ProgramAvailability.Failure(ProgramAvailability.insert(insertMode), failure);
             }
         }
-        return oitChain.render(renderModelView, meshPool.vertexBuffer(), meshPool.indexBuffer(), hasOit,
+        return oitChain.render(renderPassUniforms, renderModelView,
+                meshPool.vertexBuffer(), meshPool.indexBuffer(), hasOit,
                 !oitAdditiveDraws.isEmpty(), prePass, chunks, ber, #if MC < 26.3 fabulous, #endif terrain,
-                nativeReplay, this::submitOitInstances);
+                nativeReplay, this::submitOitInstances #if MC < 26.4 , null #endif);
     }
 
     protected void submitPass(String label, List<InstancedDraw> list, Matrix4fc modelView,
@@ -282,8 +294,7 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
 
         CommandEncoder encoder = RenderSystem.getDevice()
                                              .createCommandEncoder();
-        var dynamicTransforms = RenderSystem.getDynamicUniforms()
-                                            .writeTransform(new Matrix4f(modelView));
+        var dynamicTransforms = renderPassUniforms.dynamicTransforms(modelView);
 
         for (var drawCall : list) {
             drawCall.instancer()
@@ -584,6 +595,7 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
             drawSelector.delete();
         }
 
+        OitConfig.unregisterStorage(releaseOit);
         oitChain.delete();
         insertChain.delete();
         if (noMoves != null) {
@@ -688,8 +700,7 @@ public class InstancedDrawManager extends DrawManager<InstancedInstancer<?>> {
 
         CommandEncoder encoder = RenderSystem.getDevice()
                                              .createCommandEncoder();
-        var dynamicTransforms = RenderSystem.getDynamicUniforms()
-                                            .writeTransform(new Matrix4f(renderModelView));
+        var dynamicTransforms = renderPassUniforms.dynamicTransforms(renderModelView);
 
         TextureManager textureManager = mc.getTextureManager();
         GpuSampler atlasSampler = RenderSystem.getSamplerCache()

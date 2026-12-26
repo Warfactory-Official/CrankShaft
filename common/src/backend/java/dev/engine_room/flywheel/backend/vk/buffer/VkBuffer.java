@@ -83,7 +83,7 @@ public final class VkBuffer {
     }
 
     public boolean ensureCapacity(long minBytes) {
-        return ensureCapacity(minBytes, true);
+        return ensureCapacity(minBytes, true, false);
     }
 
     /**
@@ -91,16 +91,23 @@ public final class VkBuffer {
      * remain alive until the host retires their last submission, just as with {@link #ensureCapacity(long)}.
      */
     public boolean ensureCapacityDiscard(long minBytes) {
-        return ensureCapacity(minBytes, false);
+        return ensureCapacity(minBytes, false, false);
     }
 
-    private boolean ensureCapacity(long minBytes, boolean preserve) {
+    /**
+     * {@link #ensureCapacityDiscard} without room to grow, for storage as large as the view.
+     */
+    public boolean ensureCapacityExact(long minBytes) {
+        return ensureCapacity(minBytes, false, true);
+    }
+
+    private boolean ensureCapacity(long minBytes, boolean preserve, boolean exact) {
         if (minBytes <= sizeBytes) {
             return false;
         }
         long limit = VkCaps.bufferSizeLimit(usage);
         long grownSize = sizeBytes > limit / 2L ? limit : sizeBytes * 2L;
-        long newSize = Math.max(minBytes, grownSize);
+        long newSize = exact ? minBytes : Math.max(minBytes, grownSize);
         long oldBuffer = buffer;
         long oldAllocation = allocation;
         long oldMapped = mappedAddress;

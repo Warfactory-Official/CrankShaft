@@ -18,11 +18,16 @@ import java.util.Map;
 import java.util.Set;
 
 final class SundialDeferredAdapter implements DeferredOitAdapter {
+    private static final String[] REFLECTION_PASSES = {"composite1", "composite1_a"};
+    private static final int[] ALPHA_REQUIRED = {1, 3, 6};
+    private static final int[] BETA_REQUIRED = {1, 2, 5};
+    private static final int[] ALPHA_PATCHED = {0, 1, 6};
+    private static final int[] BETA_PATCHED = {0, 1, 5};
     private static final DeferredPoolSpec POOL = new DeferredPoolSpec(1, 2, 6, 16, 1 << 16, 1 << 18, 16);
 
     private static String sortCompute() {
         return DeferredOitProfile.resource("layer_sort.comp")
-                                 .replace("_FLW_LAYER_STORAGE", DeferredOitProfile.resource("layer_storage.glsl"))
+                                 .replace("_FLW_LAYER_STORAGE", DeferredOitProfile.independentNodes("layer_storage.glsl"))
                                  .replace("_FLW_LAYER_LIGHT", DeferredOitProfile.resource("layer_light.glsl"))
                                  .replace("_FLW_LAYER_SORT", SundialDeferredPatch.materialSort()
                                                                                  .replace("_FLW_VISIBILITY_BODY",
@@ -56,12 +61,13 @@ final class SundialDeferredAdapter implements DeferredOitAdapter {
             if (present.contains(clear.getPathString()))
                 throw new IllegalStateException("Deferred clear program is occupied");
             overrides.put(clear.resolved(root), DeferredOitProfile.resource("layer_clear.comp")
+                                                                  .replace("_FLW_REAR_CLEAR", RearReflectionTiles.SUNDIAL.clear())
                                                                   .replace("_FLW_SNAPSHOT_BINDING",
                                                                           Integer.toString(POOL.snapshotBinding())));
             added.add(clear);
             // Placeholders for SundialRearReflection, generated from the resolve and reflection passes, and for the
             // sort, generated once the pack's depth convention is known.
-            for (String program : List.of("composite1", "composite1_a")) {
+            for (String program : REFLECTION_PASSES) {
                 AbsolutePackPath reflection = AbsolutePackPath.fromAbsolutePath(dir + program + ".csh");
                 if (present.contains(reflection.getPathString()))
                     throw new IllegalStateException("Rear reflection program is occupied: " + reflection);
@@ -87,7 +93,7 @@ final class SundialDeferredAdapter implements DeferredOitAdapter {
                 bufferObject.2 = 144
                 bufferObject.5 = 28 true 1.0 1.0
                 bufferObject.6 = 4 true 1.0 1.0
-                """;
+                """ + RearReflectionTiles.SUNDIAL.properties();
     }
 
     @Override
@@ -125,14 +131,18 @@ final class SundialDeferredAdapter implements DeferredOitAdapter {
         ProgramSource unlit = contracts.get(ContractProgram.GBUFFERS_UNLIT_TRANSLUCENT);
         result.put(unlit.getName(), SundialDeferredPatch.captureLight(unlit.getFragmentSource().orElseThrow(), false,
                 POOL.snapshotBinding()));
-        for (ContractProgram id : List.of(ContractProgram.GBUFFERS_ADDITIVE,
-                ContractProgram.GBUFFERS_NATIVE_ADDITIVE, ContractProgram.GBUFFERS_NATIVE_ADDITIVE_COLOR)) {
+        for (ContractProgram id : DeferredOitProfile.ADDITIVE_PROGRAMS) {
             ProgramSource emission = contracts.get(id);
             result.put(emission.getName(), SundialDeferredPatch.captureLight(emission.getFragmentSource().orElseThrow(),
                     id != ContractProgram.GBUFFERS_ADDITIVE, POOL.snapshotBinding()));
         }
         ProgramSource[] composite = programs.getComposite(ProgramArrayId.Composite);
-        for (int index : new int[]{1, 3, 6}) {
+        // Beta moved camera fog behind reflections. Its light merge is in composite5, which on Alpha
+        // is an optional reflection filter. Identify our merge in the active program set.
+        boolean lateFog = composite[5] != null && composite[5].getFragmentSource()
+                .filter(source -> source.contains("_flw_guestLight")).isPresent();
+        var required = lateFog ? BETA_REQUIRED : ALPHA_REQUIRED;
+        for (int index : required) {
             if (composite[index] == null || !composite[index].isValid()) {
                 throw new UnsupportedOperationException("Missing deferred resolve program composite" + index);
             }
@@ -143,20 +153,20 @@ final class SundialDeferredAdapter implements DeferredOitAdapter {
                 throw new UnsupportedOperationException("Missing deferred layer sort");
             result.put("composite.csh", sortCompute());
         }
-        for (int index : new int[]{0, 1, 6}) {
+        String reflection = composite[required[1]].getFragmentSource().orElseThrow();
+        for (int index : lateFog ? BETA_PATCHED : ALPHA_PATCHED) {
             ProgramSource source = composite[index];
             if (source != null && source.isValid()) {
                 result.put(source.getName(),
                         SundialDeferredPatch.composite(index, source.getFragmentSource().orElseThrow(),
-                                composite[3].getFragmentSource().orElseThrow(), reversed));
+                                reflection, reversed));
             }
         }
-        String reflection = composite[3].getFragmentSource().orElseThrow();
         if (SundialDeferredPatch.reflects(reflection)) {
             String resolve = composite[1].getFragmentSource().orElseThrow();
             String vertex = composite[1].getVertexSource().orElseThrow();
-            result.put("composite1.csh", SundialRearReflection.pass(resolve, vertex, reflection, true, reversed));
-            result.put("composite1_a.csh", SundialRearReflection.pass(resolve, vertex, reflection, false, reversed));
+            result.put("composite1.csh", SundialRearReflection.pass(resolve, vertex, reflection, true, reversed, lateFog));
+            result.put("composite1_a.csh", SundialRearReflection.pass(resolve, vertex, reflection, false, reversed, lateFog));
         }
         return Map.copyOf(result);
     }

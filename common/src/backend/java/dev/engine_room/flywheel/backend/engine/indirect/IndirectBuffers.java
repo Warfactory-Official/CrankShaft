@@ -69,6 +69,8 @@ public class IndirectBuffers {
      * one for the instance buffer, target buffer, model index buffer, model buffer, and draw buffer.
      */
     private final MemoryBlock multiBindBlock;
+    private int heap;
+    private long heapBytes;
 
     IndirectBuffers() {
         multiBindBlock = MemoryBlock.calloc(BUFFERS_SIZE_BYTES, 1);
@@ -114,8 +116,22 @@ public class IndirectBuffers {
         MemoryUtil.memPutAddress(ptr + DRAW_SIZE_OFFSET, DRAW_COMMAND_STRIDE * drawCount);
     }
 
+    /**
+     * The compute heap for the frame's culls and draws, or 0 while no program reads it.
+     */
+    void heap(int handle, long bytes) {
+        heap = handle;
+        heapBytes = bytes;
+    }
+
+    // After the slot's usual buffer, which programs reading the heap do not declare.
+    private void bindHeap(int binding) {
+        if (heap != 0) bindRange(binding, heap, heapBytes);
+    }
+
     public void bindForCull() {
         multiBind(0, 4);
+        bindHeap(BufferBindings.HEAP_CULL);
         bindRange(6, visWords.handle(), visWords.byteCapacity());
     }
 
@@ -124,6 +140,7 @@ public class IndirectBuffers {
         bindRange(BufferBindings.DRAW_INSTANCE_INDEX, drawInstanceIndex2.handle(), drawInstanceIndex2.byteCapacity());
         bindRange(BufferBindings.MODEL, model2.handle(), model2.byteCapacity());
         bindRange(6, visWords.handle(), visWords.byteCapacity());
+        bindHeap(BufferBindings.HEAP_CULL);
     }
 
     /**
@@ -151,6 +168,7 @@ public class IndirectBuffers {
 
     public void bindForDraw() {
         multiBind(1, 4);
+        bindHeap(BufferBindings.HEAP_DRAW);
         GlBufferType.DRAW_INDIRECT_BUFFER.bind(draw.handle());
     }
 
@@ -159,12 +177,14 @@ public class IndirectBuffers {
         bindRange(BufferBindings.DRAW_INSTANCE_INDEX, drawInstanceIndex2.handle(), drawInstanceIndex2.byteCapacity());
         bindRange(BufferBindings.MODEL, model2.handle(), model2.byteCapacity());
         bindRange(BufferBindings.DRAW, draw2.handle(), draw2.byteCapacity());
+        bindHeap(BufferBindings.HEAP_DRAW);
         GlBufferType.DRAW_INDIRECT_BUFFER.bind(draw2.handle());
     }
 
     public void bindForCrumbling() {
-        // All we need is the instance buffer. Crumbling uses its own draw buffer.
+        // All we need is the instances and what they read. Crumbling uses its own draw buffer.
         multiBind(BufferBindings.INSTANCE, 1);
+        bindHeap(BufferBindings.HEAP_DRAW);
     }
 
     private void multiBind(int base, int count) {

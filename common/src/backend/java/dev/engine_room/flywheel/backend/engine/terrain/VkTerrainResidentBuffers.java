@@ -64,7 +64,7 @@ public final class VkTerrainResidentBuffers implements TerrainResidentBuffers {
 
     public boolean hasDirty(int parity) {
         for (Buffer b : all) {
-            if (b.dirty[parity]) {
+            if (b.isDirty(parity)) {
                 return true;
             }
         }
@@ -98,9 +98,15 @@ public final class VkTerrainResidentBuffers implements TerrainResidentBuffers {
 
     @Override
     public TerrainResidentBuffer createDynamic() {
-        Buffer b = new Buffer(Integer.BYTES);
-        all.add(b);
-        return b;
+        return createDynamic(0L);
+    }
+
+    @Override
+    public TerrainResidentBuffer createDynamic(long initialBytes) {
+        var buffer = new Buffer(initialBytes);
+        buffer.markDirty(0, initialBytes);
+        all.add(buffer);
+        return buffer;
     }
 
     // VK folds host writes into the device copies via recordUploads(cmd, parity), driven by the manager on a command
@@ -118,7 +124,7 @@ public final class VkTerrainResidentBuffers implements TerrainResidentBuffers {
         // Dirty pages per parity, changed since that parity was last synced. One [lo, hi) span per buffer re-uploaded
         // ~950 MB/s in flight (scattered section feeds span most of the table).
         private final long[][] dirtyPages = new long[2][];
-        private final boolean[] dirty = new boolean[2];
+        private int dirtyMask;
         private long shadowPtr;
         private long shadowBytes;
 
@@ -161,12 +167,14 @@ public final class VkTerrainResidentBuffers implements TerrainResidentBuffers {
             shadowPtr = FlwMemoryTracker.realloc(shadowPtr, newBytes);
             MemoryUtil.memSet(shadowPtr + shadowBytes, 0, newBytes - shadowBytes);
             shadowBytes = newBytes;
-            staging[0].ensureCapacity(newBytes);
-            staging[1].ensureCapacity(newBytes);
+            // recordCopy fills every submitted range from shadowPtr. Reading the old mapped
+            // staging allocations back here would copy both frame slots just to overwrite them.
+            staging[0].ensureCapacityDiscard(newBytes);
+            staging[1].ensureCapacityDiscard(newBytes);
             device[0].ensureCapacity(newBytes);
             device[1].ensureCapacity(newBytes);
-            dirtyPages[0] = Arrays.copyOf(dirtyPages[0], pageWords(newBytes));
-            dirtyPages[1] = Arrays.copyOf(dirtyPages[1], pageWords(newBytes));
+            dirtyPages[0] = new long[pageWords(newBytes)];
+            dirtyPages[1] = new long[pageWords(newBytes)];
             markDirty(0L, newBytes);
             return true;
         }
@@ -208,8 +216,8 @@ public final class VkTerrainResidentBuffers implements TerrainResidentBuffers {
             }
             int first = (int) (lo >>> PAGE_SHIFT);
             int last = (int) ((hi - 1) >>> PAGE_SHIFT);
+            dirtyMask = 0b11;
             for (int p = 0; p < 2; p++) {
-                dirty[p] = true;
                 long[] pages = dirtyPages[p];
                 for (int w = first >>> 6; w <= last >>> 6; w++) {
                     long mask = -1L;
@@ -224,8 +232,12 @@ public final class VkTerrainResidentBuffers implements TerrainResidentBuffers {
             }
         }
 
+        private boolean isDirty(int parity) {
+            return (dirtyMask & (1 << parity)) != 0;
+        }
+
         boolean recordCopy(VkCommandBuffer cmd, int parity) {
-            if (!dirty[parity]) {
+            if (!isDirty(parity)) {
                 return false;
             }
             long[] pages = dirtyPages[parity];
@@ -249,7 +261,7 @@ public final class VkTerrainResidentBuffers implements TerrainResidentBuffers {
             VK12.vkCmdCopyBuffer(cmd, stage.vkBuffer(), device[parity].vkBuffer(), regions);
             regions.free();
             Arrays.fill(pages, 0L);
-            dirty[parity] = false;
+            dirtyMask &= ~(1 << parity);
             return true;
         }
 

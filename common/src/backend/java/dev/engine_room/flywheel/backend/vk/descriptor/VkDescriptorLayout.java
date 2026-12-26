@@ -4,6 +4,7 @@ import dev.engine_room.flywheel.backend.BackendUnavailableException;
 import dev.engine_room.flywheel.backend.compile.ProgramAvailability;
 import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.VkContext;
+import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.*;
@@ -30,7 +31,9 @@ public final class VkDescriptorLayout {
     private final boolean descriptorBuffer;
     private final boolean bindlessTextures;
     private final boolean pushFallbackAvailable;
-    private final boolean[] declared;
+    private final long[] bindingLayout;
+    private final int pushConstantSize;
+    private final int pushConstantStages;
     private long setSize;
     private long stagingPtr;
     private long[] bindingOffsets = EMPTY;
@@ -52,10 +55,10 @@ public final class VkDescriptorLayout {
     public VkDescriptorLayout(List<Binding> bindings, int pushConstantSize, int pushConstantStages,
                               boolean bindlessTextures, boolean descriptorBufferAllowed) {
         this.bindlessTextures = bindlessTextures && VkCaps.BINDLESS_TEXTURES_NEGOTIATED;
-        boolean descriptorBuffer = descriptorBufferAllowed && VkCaps.DESCRIPTOR_BUFFER_NEGOTIATED
-                && !this.bindlessTextures
-                && !(DB_ROUTE_FAULTING_SETS && hasFaultingDbBindings(bindings));
+        boolean descriptorBuffer = usesDescriptorBuffer(bindings, bindlessTextures, descriptorBufferAllowed);
         this.descriptorBuffer = descriptorBuffer;
+        this.pushConstantSize = pushConstantSize;
+        this.pushConstantStages = pushConstantStages;
         this.pushFallbackAvailable = bindings.size() <= VkCaps.MAX_PUSH_DESCRIPTORS;
         VkCaps.requireDescriptorLayout(bindings, pushConstantSize, pushConstantStages, descriptorBuffer);
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -108,9 +111,10 @@ public final class VkDescriptorLayout {
             for (Binding b : bindings) {
                 maxBinding = Math.max(maxBinding, b.binding());
             }
-            this.declared = new boolean[maxBinding + 1];
+            this.bindingLayout = new long[maxBinding + 1];
+            Arrays.fill(bindingLayout, -1L);
             for (Binding b : bindings) {
-                declared[b.binding()] = true;
+                bindingLayout[b.binding()] = ((long) b.type() << 32) | Integer.toUnsignedLong(b.stageFlags());
             }
             this.stagedEpoch = new long[maxBinding + 1];
             Arrays.fill(stagedEpoch, Long.MIN_VALUE);
@@ -140,6 +144,23 @@ public final class VkDescriptorLayout {
         }
     }
 
+    private static boolean usesDescriptorBuffer(List<Binding> bindings, boolean bindlessTextures, boolean allowed) {
+        return allowed && VkCaps.DESCRIPTOR_BUFFER_NEGOTIATED
+                && !(bindlessTextures && VkCaps.BINDLESS_TEXTURES_NEGOTIATED)
+                && !(DB_ROUTE_FAULTING_SETS && hasFaultingDbBindings(bindings));
+    }
+
+    /**
+     * The first device limit a layout of these bindings exceeds, or null.
+     */
+    public static @Nullable String limit(List<Binding> bindings, int pushConstantSize, int pushConstantStages,
+                                         boolean bindlessTextures) {
+        boolean descriptorBuffer = usesDescriptorBuffer(bindings, bindlessTextures,
+                ProgramAvailability.allows(ProgramAvailability.Feature.DESCRIPTOR_BUFFER));
+        return VkCaps.pipelineLayoutLimit(bindings, descriptorBuffer ? 0 : bindings.size(), pushConstantSize,
+                pushConstantStages);
+    }
+
     private static boolean hasFaultingDbBindings(List<Binding> bindings) {
         for (Binding b : bindings) {
             if (b.type() == TYPE_INPUT_ATTACHMENT
@@ -156,6 +177,17 @@ public final class VkDescriptorLayout {
 
     public boolean bindlessTextures() {
         return bindlessTextures;
+    }
+
+    public boolean declares(int binding) {
+        return binding < bindingLayout.length && bindingLayout[binding] != -1L;
+    }
+
+    // Bindless pipelines all share set 1. Set 0 has one descriptor per binding and no immutable samplers.
+    boolean compatibleBindless(VkDescriptorLayout other) {
+        return bindlessTextures && other.bindlessTextures && (this == other
+                || pushConstantSize == other.pushConstantSize && pushConstantStages == other.pushConstantStages
+                && Arrays.equals(bindingLayout, other.bindingLayout));
     }
 
     public boolean pushFallbackAvailable() {
@@ -193,7 +225,7 @@ public final class VkDescriptorLayout {
     }
 
     boolean pushStale(long token, int binding, long a, long b, long c) {
-        if (binding >= declared.length || !declared[binding]) {
+        if (binding >= bindingLayout.length || bindingLayout[binding] == -1L) {
             throw new IllegalStateException("Pushed binding " + binding + " is not declared by this layout");
         }
         if (stagedEpoch[binding] == token && stagedA[binding] == a && stagedB[binding] == b && stagedC[binding] == c) {

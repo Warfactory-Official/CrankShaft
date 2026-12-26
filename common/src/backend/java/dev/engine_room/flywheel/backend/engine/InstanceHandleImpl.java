@@ -31,6 +31,12 @@ public class InstanceHandleImpl<I extends Instance> implements InstanceHandle {
     }
 
     @Override
+    public void setRebased() {
+        // Faces, their chunk watches and any queued world changes are still valid.
+        state = state.setChanged(index);
+    }
+
+    @Override
     public void setDeleted() {
         state = state.setDeleted(index);
         // invalidate ourselves

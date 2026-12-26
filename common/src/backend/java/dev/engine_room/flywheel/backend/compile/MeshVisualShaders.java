@@ -4,10 +4,13 @@ import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.material.LightShader;
 import dev.engine_room.flywheel.backend.OitConfig;
 import dev.engine_room.flywheel.backend.compile.ShaderAssembly.RawSource;
+import dev.engine_room.flywheel.backend.compile.component.HeapComponent;
 import dev.engine_room.flywheel.backend.compile.component.InstanceStructComponent;
 import dev.engine_room.flywheel.backend.compile.component.SsboInstanceComponent;
+import dev.engine_room.flywheel.backend.compile.component.StructComponent;
 import dev.engine_room.flywheel.backend.compile.component.UberMaterialShaderComponent;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
+import dev.engine_room.flywheel.backend.engine.uniform.Uniforms;
 import dev.engine_room.flywheel.backend.glsl.SourceComponent;
 import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.lib.material.LightShaders;
@@ -41,6 +44,7 @@ public final class MeshVisualShaders {
     private static final Identifier DIFFUSE = ResourceUtil.rl("internal/diffuse.glsl");
     private static final Identifier INDIRECT_LIGHT = ResourceUtil.rl("internal/indirect/light.glsl");
     private static final Identifier MATRICES = ResourceUtil.rl("internal/indirect/matrices.glsl");
+    private static final Identifier FRAME_UNIFORMS = ResourceUtil.rl("internal/uniforms/frame.glsl");
     private static final Identifier MATRIX_UTIL = ResourceUtil.rl("util/matrix.glsl");
     private static final Identifier MV_HEADER = ResourceUtil.rl("meshvisual/visual_header.glsl");
     private static final Identifier MV_MESH_MAIN = ResourceUtil.rl("meshvisual/visual_main.mesh");
@@ -136,6 +140,7 @@ public final class MeshVisualShaders {
         roots.add(FlwPrograms.SOURCES.get(MATRICES));
         roots.add(FlwPrograms.SOURCES.get(MV_HEADER));
         roots.add(FlwPrograms.SOURCES.get(RenderPassShaders.RENDER_ORIGIN));
+        roots.addAll(StructComponent.of(type.structs(), HeapComponent.DRAW));
         roots.add(new InstanceStructComponent(type));
         roots.add(new SsboInstanceComponent(type));
         roots.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.vertexShader())));
@@ -152,6 +157,7 @@ public final class MeshVisualShaders {
         roots.add(FlwPrograms.SOURCES.get(DRAW_COMMAND));
         roots.add(FlwPrograms.SOURCES.get(MATRICES));
         roots.add(FlwPrograms.SOURCES.get(MV_HEADER));
+        roots.addAll(StructComponent.of(type.structs(), HeapComponent.DRAW));
         roots.add(new InstanceStructComponent(type));
         roots.add(new SsboInstanceComponent(type));
         roots.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.vertexShader())));
@@ -164,15 +170,20 @@ public final class MeshVisualShaders {
         ctx.define("flw_systemSeconds", "_flw_mvSystemSeconds");
         ctx.define("flw_glintSpeedOption", "_flw_mvGlintSpeed");
         ctx.define("flw_glintStrengthOption", "_flw_mvGlintStrength");
-        instanceTimeDefine(ctx);
-        ctx.define("flw_view", "_flw_mvModelView");
-    }
-
-    private static void instanceTimeDefine(Compilation ctx) {
         ctx.define("flw_partialTick", "_flw_mvPartialTick");
         ctx.define("flw_renderTicks", "_flw_mvRenderTicks");
         ctx.define("flw_renderSeconds", "_flw_mvRenderSeconds");
         ctx.define("flw_gameMillis", "_flw_mvGameMillis");
+        ctx.define("flw_view", "_flw_mvModelView");
+    }
+
+    /**
+     * The task stage's cull shader reads the whole frame block, as in the cull compute. Its render origin takes another
+     * name: the later stages of the program declare that one in {@code _FlwRenderOrigin}.
+     */
+    private static void taskFrameUniforms(Compilation ctx) {
+        ctx.define("_FLW_FRAME_UNIFORMS_BINDING", String.valueOf(Uniforms.FRAME_INDEX));
+        ctx.define("_flw_renderOrigin", "_flw_frameRenderOrigin");
     }
 
     // Optional NV task stage: per-meshlet frustum cull ahead of the mesh stage (large/unwelded models).
@@ -182,13 +193,15 @@ public final class MeshVisualShaders {
         roots.add(FlwPrograms.SOURCES.get(DRAW_COMMAND));
         roots.add(FlwPrograms.SOURCES.get(MATRICES));
         roots.add(FlwPrograms.SOURCES.get(MATRIX_UTIL));
+        roots.add(FlwPrograms.SOURCES.get(FRAME_UNIFORMS));
         roots.add(FlwPrograms.SOURCES.get(MV_HEADER));
+        roots.addAll(StructComponent.of(type.structs(), HeapComponent.DRAW));
         roots.add(new InstanceStructComponent(type));
         roots.add(new SsboInstanceComponent(type));
         roots.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.cullShader())));
         roots.add(FlwPrograms.SOURCES.get(MV_MESHLET_CULL));
         roots.add(FlwPrograms.SOURCES.get(MV_TASK_MAIN));
-        return assembleRaw(NV_MESH_PREAMBLE.andThen(MeshVisualShaders::instanceTimeDefine)
+        return assembleRaw(NV_MESH_PREAMBLE.andThen(MeshVisualShaders::taskFrameUniforms)
                                            .andThen(ctx -> ctx.requireExtension("GL_KHR_shader_subgroup_ballot")),
                 roots);
     }
@@ -209,6 +222,7 @@ public final class MeshVisualShaders {
         roots.add(FlwPrograms.SOURCES.get(MV_VK_HEADER));
         roots.add(FlwPrograms.SOURCES.get(MV_VK_PAYLOAD));
         roots.add(FlwPrograms.SOURCES.get(RenderPassShaders.RENDER_ORIGIN));
+        roots.addAll(StructComponent.of(type.structs(), HeapComponent.DRAW));
         roots.add(new InstanceStructComponent(type));
         roots.add(new SsboInstanceComponent(type));
         roots.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.vertexShader())));
@@ -229,6 +243,7 @@ public final class MeshVisualShaders {
         roots.add(FlwPrograms.SOURCES.get(DRAW_COMMAND));
         roots.add(FlwPrograms.SOURCES.get(MATRICES));
         roots.add(FlwPrograms.SOURCES.get(MV_VK_HEADER));
+        roots.addAll(StructComponent.of(type.structs(), HeapComponent.DRAW));
         roots.add(new InstanceStructComponent(type));
         roots.add(new SsboInstanceComponent(type));
         roots.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.vertexShader())));
@@ -244,15 +259,17 @@ public final class MeshVisualShaders {
         roots.add(FlwPrograms.SOURCES.get(DRAW_COMMAND));
         roots.add(FlwPrograms.SOURCES.get(MATRICES));
         roots.add(FlwPrograms.SOURCES.get(MATRIX_UTIL));
+        roots.add(FlwPrograms.SOURCES.get(FRAME_UNIFORMS));
         roots.add(FlwPrograms.SOURCES.get(MV_VK_HEADER));
         roots.add(FlwPrograms.SOURCES.get(MV_VK_PAYLOAD));
+        roots.addAll(StructComponent.of(type.structs(), HeapComponent.DRAW));
         roots.add(new InstanceStructComponent(type));
         roots.add(new SsboInstanceComponent(type));
         roots.add(InstanceStructComponent.typeShader(type, FlwPrograms.SOURCES.get(type.cullShader())));
         roots.add(FlwPrograms.SOURCES.get(MV_VK_MESHLET_CULL));
         roots.add(FlwPrograms.SOURCES.get(MV_VK_TASK_MAIN));
         return assembleRaw(((Consumer<Compilation>) MeshVisualShaders::vkMeshPreamble)
-                .andThen(MeshVisualShaders::instanceTimeDefine)
+                .andThen(MeshVisualShaders::taskFrameUniforms)
                 .andThen(ctx -> ctx.requireExtension("GL_KHR_shader_subgroup_ballot")), roots);
     }
 

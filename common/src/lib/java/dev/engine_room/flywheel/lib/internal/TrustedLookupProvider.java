@@ -5,6 +5,7 @@ import sun.misc.Unsafe;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Field;
 
+// TODO: sun.misc.Unsafe memory access is deprecated for removal (JEP 471); find another route to IMPL_LOOKUP.
 @SuppressWarnings("removal")
 public class TrustedLookupProvider {
     public static final MethodHandles.Lookup IMPL_LOOKUP;

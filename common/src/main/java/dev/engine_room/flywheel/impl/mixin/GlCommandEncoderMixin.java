@@ -1,5 +1,9 @@
 package dev.engine_room.flywheel.impl.mixin;
 
+#if MC >= 26.4
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
+import dev.engine_room.flywheel.impl.event.LevelRenderPassScope;
+#endif
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.renderpearl.backend.opengl.GlCommandEncoder;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
@@ -36,6 +40,22 @@ abstract class GlCommandEncoderMixin {
     #endif
 
     #if MC >= 26.4
+    // Engine draws between suspend and resume bind targets through the same state manager.
+    // Keep its actual FBO bound instead of going via the default framebuffer after each pass.
+    @WrapWithCondition(method = "submitRenderPass", at = @At(value = "INVOKE",
+            target = "Lcom/mojang/renderpearl/backend/opengl/GlStateManager;_glBindFramebuffer(II)V"))
+    private boolean flywheel$unbindOutsideEngine(GlStateManager _, int _, int _) {
+        return !LevelRenderPassScope.suspended();
+    }
+
+    // After attachment clears beginSubpass immediately binds the draw framebuffer.
+    // Leaving the last clear target bound lets the state manager reuse it when they coincide.
+    @WrapWithCondition(method = "createRenderPass", at = @At(value = "INVOKE",
+            target = "Lcom/mojang/renderpearl/backend/opengl/GlStateManager;_glBindFramebuffer(II)V", ordinal = 2))
+    private boolean flywheel$betweenClearAndSubpass(GlStateManager _, int _, int _) {
+        return false;
+    }
+
     @Redirect(method = "setupDraw", at = @At(value = "INVOKE", target = "Lorg/lwjgl/opengl/GL33C;glTexParameteri(III)V"))
     #elif MC >= 26.3
     @Redirect(method = "setupDraw", at = @At(value = "INVOKE",

@@ -3,8 +3,7 @@ package dev.engine_room.flywheel.backend.engine;
 import dev.engine_room.flywheel.api.backend.BackendManager;
 import dev.engine_room.flywheel.api.backend.Engine;
 import dev.engine_room.flywheel.api.backend.RenderContext;
-import dev.engine_room.flywheel.api.instance.GpuPopulation;
-import dev.engine_room.flywheel.api.instance.GpuSimulation;
+import dev.engine_room.flywheel.api.compute.GpuCompute;
 import dev.engine_room.flywheel.api.instance.Instance;
 import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.instance.Instancer;
@@ -15,13 +14,14 @@ import dev.engine_room.flywheel.api.visualization.VisualEmbedding;
 import dev.engine_room.flywheel.api.visualization.VisualizationContext;
 import dev.engine_room.flywheel.backend.BackendRecovery;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
-import dev.engine_room.flywheel.backend.FlwBackend;
 import dev.engine_room.flywheel.backend.GpuTimer;
 import dev.engine_room.flywheel.backend.compile.ProgramAvailability;
 import dev.engine_room.flywheel.backend.compile.RenderPipelineCompiler;
 import dev.engine_room.flywheel.backend.compile.ShaderWarmup;
 import dev.engine_room.flywheel.backend.compile.VkAsyncBuilds;
 import dev.engine_room.flywheel.backend.compile.VkPrograms;
+import dev.engine_room.flywheel.backend.engine.compute.ComputeScheduler;
+import dev.engine_room.flywheel.backend.engine.compute.GpuComputeImpl;
 import dev.engine_room.flywheel.backend.engine.embed.*;
 import dev.engine_room.flywheel.backend.engine.uniform.Uniforms;
 import dev.engine_room.flywheel.backend.vk.VkContext;
@@ -51,6 +51,7 @@ public class EngineImpl implements Engine {
     private final LightStorage lightStorage;
     private final FaceCulling faceCulling;
     private final boolean constantAmbientLight;
+    private final Matrix4f originView = new Matrix4f();
 
     private BlockPos renderOrigin = BlockPos.ZERO;
 
@@ -62,6 +63,8 @@ public class EngineImpl implements Engine {
         lightStorage = new LightStorage(level);
         faceCulling = new FaceCulling(drawManager, level);
         drawManager.faceCulling(faceCulling);
+        ComputeScheduler compute = drawManager.compute();
+        if (compute != null) compute.level(level);
         constantAmbientLight = level.dimensionType()
                                     .cardinalLightType() == CardinalLighting.Type.NETHER;
     }
@@ -93,15 +96,11 @@ public class EngineImpl implements Engine {
             return false;
         }
 
-        BlockPos oldOrigin = renderOrigin;
-        BlockPos newOrigin = BlockPos.containing(cameraPos);
-        FlwBackend.LOGGER.info("Attempting render origin change: {} -> {} (camera drift {} blocks)",
-                oldOrigin, newOrigin, (int) Math.sqrt(distanceSqr));
-        renderOrigin = newOrigin;
-        faceCulling.clear();
+        renderOrigin = BlockPos.containing(cameraPos);
+        // Face tests and their chunk watches are in world space. Actual pose and block changes
+        // still enter the usual dirty queues, including changes made earlier in this tick.
         drawManager.onRenderOriginChanged();
-        FlwBackend.LOGGER.debug("Render origin snap: {} -> {} (camera drift {} blocks); recreating all visuals",
-                oldOrigin, renderOrigin, Integer.toString((int) Math.sqrt(distanceSqr)));
+        environmentStorage.resetMotionHistory();
         return true;
     }
 
@@ -148,7 +147,7 @@ public class EngineImpl implements Engine {
     private Matrix4f renderOriginModelView(RenderContext context) {
         Vec3 cameraPos = context.camera()
                                 .position();
-        return new Matrix4f(context.modelView()).translate(
+        return originView.set(context.modelView()).translate(
                 (float) (renderOrigin.getX() - cameraPos.x),
                 (float) (renderOrigin.getY() - cameraPos.y),
                 (float) (renderOrigin.getZ() - cameraPos.z));
@@ -227,13 +226,19 @@ public class EngineImpl implements Engine {
         return drawManager.getInstancer(environment, type, model, bias);
     }
 
-    public boolean supportsGpuSimulation() {
-        return drawManager.supportsGpuSimulation();
+    /**
+     * Null on backends without compute.
+     */
+    public @Nullable ComputeScheduler compute() {
+        return drawManager.compute();
     }
 
-    public GpuPopulation gpuPopulation(Environment environment, Object identity, InstanceType<?> type, Model model,
-                                       GpuSimulation simulation, int capacity, int bias) {
-        return drawManager.getGpuPopulation(environment, identity, type, model, simulation, capacity, bias);
+    /**
+     * The compute whose instance blocks draw in {@code environment}.
+     */
+    public @Nullable GpuCompute compute(Environment environment) {
+        ComputeScheduler compute = compute();
+        return compute == null ? null : new GpuComputeImpl(compute, environment);
     }
 
     public EnvironmentStorage environmentStorage() {
@@ -261,6 +266,7 @@ public class EngineImpl implements Engine {
 
     private class VisualizationContextImpl implements VisualizationContext, TaggedVisualizationContexts {
         private final InstancerProviderImpl instancerProvider;
+        private final @Nullable GpuCompute compute;
         private final int drawTag;
         private final @Nullable ConcurrentHashMap<Integer, VisualizationContextImpl> tagged;
 
@@ -271,8 +277,9 @@ public class EngineImpl implements Engine {
         private VisualizationContextImpl(int drawTag) {
             this.drawTag = drawTag;
             tagged = drawTag == 0 ? new ConcurrentHashMap<>() : null;
-            instancerProvider = new InstancerProviderImpl(EngineImpl.this,
-                    drawTag == 0 ? GlobalEnvironment.INSTANCE : new TaggedEnvironment(drawTag));
+            Environment environment = drawTag == 0 ? GlobalEnvironment.INSTANCE : new TaggedEnvironment(drawTag);
+            instancerProvider = new InstancerProviderImpl(EngineImpl.this, environment);
+            compute = EngineImpl.this.compute(environment);
         }
 
         @Override
@@ -295,6 +302,11 @@ public class EngineImpl implements Engine {
         @Override
         public InstancerProvider instancerProvider() {
             return instancerProvider;
+        }
+
+        @Override
+        public @Nullable GpuCompute compute() {
+            return compute;
         }
 
         @Override

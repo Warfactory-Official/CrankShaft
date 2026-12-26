@@ -5,7 +5,6 @@ import dev.engine_room.flywheel.api.visualization.VisualizationContext;
 import dev.engine_room.flywheel.impl.compat.EntityFeatureCompat;
 import dev.engine_room.flywheel.lib.instance.InstanceTypes;
 import dev.engine_room.flywheel.lib.instance.TransformedInstance;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import dev.engine_room.flywheel.lib.visual.component.FireComponent;
 import dev.engine_room.flywheel.lib.visual.component.NameTagComponent;
@@ -25,7 +24,7 @@ import net.minecraft.world.phys.AABB;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
-public class ItemVisual extends AbstractEntityVisual<ItemEntity> implements SimpleDynamicVisual {
+public class ItemVisual extends VanillinEntityVisual<ItemEntity> implements SimpleDynamicVisual {
     private static final float ITEM_MIN_HOVER_HEIGHT = 0.0625f;
     private static final float FLAT_ITEM_DEPTH_THRESHOLD = 0.0625f;
     private static final TransformedInstance[] NO_INSTANCES = new TransformedInstance[0];
@@ -125,7 +124,7 @@ public class ItemVisual extends AbstractEntityVisual<ItemEntity> implements Simp
 
     @Override
     public void beginFrame(DynamicVisual.Context context) {
-        if (!isVisible(context.frustum())) {
+        if (!shouldUpdate(context.frustum())) {
             return;
         }
         if (!ItemStack.matches(entity.getItem(), currentStack)
@@ -149,6 +148,21 @@ public class ItemVisual extends AbstractEntityVisual<ItemEntity> implements Simp
         shadowComponent.beginFrame(context);
         fireComponent.beginFrame(context);
         nameTagComponent.beginFrame(context);
+    }
+
+    @Override
+    protected void setCameraVisible(boolean visible) {
+        for (var instance : instances) {
+            instance.setVisible(visible);
+        }
+        if (!visible) {
+            for (var slot : slots) {
+                slot.hide();
+            }
+            shadowComponent.delete();
+            fireComponent.delete();
+            nameTagComponent.delete();
+        }
     }
 
     private void animate(float partialTick) {

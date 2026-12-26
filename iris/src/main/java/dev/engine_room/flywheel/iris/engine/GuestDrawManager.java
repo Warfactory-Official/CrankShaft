@@ -3,19 +3,19 @@ package dev.engine_room.flywheel.iris.engine;
 import dev.engine_room.flywheel.api.material.Material;
 import dev.engine_room.flywheel.api.material.DepthTest;
 import dev.engine_room.flywheel.api.material.Transparency;
-import dev.engine_room.flywheel.backend.engine.LightStorage;
 import dev.engine_room.flywheel.backend.engine.OitTransparency;
 import dev.engine_room.flywheel.backend.engine.SubmissionOrder;
-import dev.engine_room.flywheel.backend.engine.embed.EnvironmentStorage;
 import dev.engine_room.flywheel.backend.engine.embed.TaggedEnvironment;
 import dev.engine_room.flywheel.iris.compile.PackRole;
 #if MC < 26.3
+import dev.engine_room.flywheel.backend.engine.LightStorage;
+import dev.engine_room.flywheel.backend.engine.embed.EnvironmentStorage;
 import dev.engine_room.flywheel.iris.compile.GuestPipelines;
-#endif
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.minecraft.core.Vec3i;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4fc;
+#endif
 
 interface GuestDrawManager {
     /**
@@ -97,6 +97,7 @@ interface GuestDrawManager {
                 && material.writeMask().color();
     }
 
+    #if MC < 26.3
     void prepareFrame(LightStorage lightStorage, EnvironmentStorage environmentStorage, Matrix4fc modelView,
                       Vec3i renderOrigin, boolean constantAmbientLight);
 
@@ -120,4 +121,5 @@ interface GuestDrawManager {
                                boolean blockEntities);
 
     void triggerFallback();
+    #endif
 }

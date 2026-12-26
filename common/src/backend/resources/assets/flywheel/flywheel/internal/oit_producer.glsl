@@ -116,6 +116,23 @@ layout(location = 0) out vec4 _flw_accumulate;
 
 #endif
 
+#ifdef _FLW_SORTED_BEHIND
+// GL: the transmittance of a sorted block (sorted.glsl) in front.
+#include "flywheel:internal/sorted_textures.glsl"
+#ifdef _FLW_OIT_EMISSION
+_FLW_SORTED_TEXTURE(5) _flw_sortedRange;
+_FLW_SORTED_TEXTURE(6) _flw_sortedAdditive0;
+_FLW_SORTED_TEXTURE(7) _flw_sortedAdditive1;
+#define _FLW_SORTED_IN_FRONT(linearDepth) _flw_sortedTransmittanceAt(_flw_sortedRange, _flw_sortedAdditive0, \
+        _flw_sortedAdditive1, linearDepth)
+#else
+_FLW_SORTED_TEXTURE(2) _flw_sortedSamples0;
+_FLW_SORTED_TEXTURE(3) _flw_sortedSamples1;
+#define _FLW_SORTED_IN_FRONT(linearDepth) _flw_sortedTransmittanceAt(_flw_depthRange, _flw_sortedSamples0, \
+        _flw_sortedSamples1, linearDepth)
+#endif
+#endif
+
 #ifndef _FLW_OIT_INSERT
 
 void _flw_oitEmitPremul(vec3 premultiplied, float alpha, float linearDepth) {
@@ -152,6 +169,10 @@ void _flw_oitEmitPremul(vec3 premultiplied, float alpha, float linearDepth) {
     float transmittance = signal_corrected_transmittance(_flw_coeffTexels, our_depth, our_transmittance);
 
     _flw_accumulate = vec4(premultiplied, alpha) * transmittance;
+    #ifdef _FLW_SORTED_BEHIND
+    // The composite normalizes by alpha, which the block does not take part in.
+    _flw_accumulate.rgb *= _FLW_SORTED_IN_FRONT(linearDepth);
+    #endif
 
     #endif
 }
@@ -171,6 +192,9 @@ void _flw_oitEmitAdditive(vec3 premultiplied, float linearDepth) {
     vec4 _flw_coeffTexels[4];
     _FLW_FETCH_COEFFS(_flw_coeffTexels);
     _flw_accumulate = vec4(premultiplied * transmittance(_flw_coeffTexels, our_depth), 0.);
+    #ifdef _FLW_SORTED_BEHIND
+    _flw_accumulate.rgb *= _FLW_SORTED_IN_FRONT(linearDepth);
+    #endif
 }
 
 #endif

@@ -1,54 +1,32 @@
+#include "flywheel:internal/compute/sort.glsl"
+
 layout(local_size_x = 128) in;
 
-layout(std430, binding = 0) readonly buffer FlwSortSourceKeys {
-    uvec4 flw_sourceKeys[];
-};
-
-layout(std430, binding = 2) readonly buffer FlwSortControl {
-    uint flw_sortControl[];
-};
-
-layout(std430, binding = 3) writeonly buffer FlwSortHistogram {
-    uint flw_sortHistogram[];
-};
-
-uniform uint flw_digit;
-
-shared uint flw_groupHistogram[16];
+shared uint _flw_groupHistogram[16];
 
 void main() {
-    uint count = flw_sortControl[0];
-    if (flw_sortControl[2] == 0u) {
+    if (!_flw_sortNeeded()) {
         return;
     }
-
+    uint count = _flw_sortCount();
     uint group = gl_WorkGroupID.x;
-    uint groupStart = group * 128u;
-    if (groupStart >= count) {
+    if (group * _FLW_SORT_GROUP >= count) {
         return;
     }
 
     uint lane = gl_LocalInvocationID.x;
     if (lane < 16u) {
-        flw_groupHistogram[lane] = 0u;
+        _flw_groupHistogram[lane] = 0u;
     }
     barrier();
 
-    uint index = groupStart + lane;
+    uint index = group * _FLW_SORT_GROUP + lane;
     if (index < count) {
-        uvec4 key = flw_sourceKeys[index];
-        uint keyWord = key.x;
-        uint wordDigit = flw_digit;
-        if (flw_digit >= 8u) {
-            keyWord = key.y;
-            wordDigit = flw_digit - 8u;
-        }
-        uint digit = (keyWord >> (wordDigit * 4u)) & 15u;
-        atomicAdd(flw_groupHistogram[digit], 1u);
+        atomicAdd(_flw_groupHistogram[_flw_sortDigit(_flw_sortLoad(flw_arg(0u), index))], 1u);
     }
     barrier();
 
     if (lane < 16u) {
-        flw_sortHistogram[group * 16u + lane] = flw_groupHistogram[lane];
+        flw_heap[_flw_sortHistogram(group) + lane] = _flw_groupHistogram[lane];
     }
 }

@@ -69,6 +69,9 @@ public final class HostSlab implements Slab {
      * Frees blocks retired two frames ago. Once per frame.
      */
     public void releaseRetired() {
+        if (retiredLastFrame.isEmpty() && retiredThisFrame.isEmpty()) {
+            return;
+        }
         for (Retired r : retiredLastFrame) r.free();
         retiredLastFrame.clear();
         List<Retired> tmp = retiredLastFrame;

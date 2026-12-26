@@ -7,8 +7,7 @@
 // The pull half of the decode-once translucent path: gather.comp already decoded + folded + sub-pixel-culled every
 // surviving quad into the flat cache, so this mesh shader is a trivial vertex pull -- read the cache, re-project with
 // ModelView/Proj (frame-constant, cheap), emit. Mesh-only (no task): one flat vkCmdDrawMeshTasksIndirectEXT with
-// groupCountX = ceil(maxQuads/16); the trailing (over-dispatched) workgroups clamp to the real quad count and emit
-// nothing. Feeds the SAME flw_chunk_oit producer interface the old task+mesh stage did, so the fragment is unchanged.
+// groupCountX = ceil(drawQuadCount/16). Only the final workgroup can be partial.
 layout(local_size_x = 64) in;
 layout(triangles, max_vertices = 64, max_primitives = 32) out;
 
@@ -25,7 +24,7 @@ layout(set = 0, binding = 4, std430) readonly buffer DrawCommand {
     uint groupCountX;
     uint groupCountY;
     uint groupCountZ;
-    uint drawQuadCount; // the gather's exact surviving-quad count -- bounds the over-dispatched workgroups
+    uint drawQuadCount;
 };
 layout(set = 0, binding = 16, std140) uniform Projection {
     mat4 ProjMat;
@@ -49,7 +48,6 @@ layout(location = 9) out float flw_oitViewZ[];
 layout(location = 13) out float flw_chunkVisibility[];
 #endif
 
-const uint QUADS_PER_MESH_WG = 16u;
 const uint TEXTURE_MAX_COORD = 1u << 15u;
 const uint TEXTURE_MAX_VALUE = TEXTURE_MAX_COORD - 1u;
 
@@ -63,9 +61,8 @@ layout(location=7) flat out uint _flw_terrainReceiver[];
 
 void main() {
     uint wgQuadBase = gl_WorkGroupID.x * QUADS_PER_MESH_WG;
-    uint total = drawQuadCount;
-    uint quadsInWg = wgQuadBase < total ? min(QUADS_PER_MESH_WG, total - wgQuadBase) : 0u;
-    // Uniform: total is a uniform SSBO read, so every invocation computes the same output sizes (EXT requirement).
+    uint quadsInWg = min(QUADS_PER_MESH_WG, drawQuadCount - wgQuadBase);
+    // The uniform SSBO read gives every invocation the same output sizes (EXT requirement).
     SetMeshOutputsEXT(quadsInWg * 4u, quadsInWg * 2u);
 
     uint i = gl_LocalInvocationIndex;

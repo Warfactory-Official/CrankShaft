@@ -90,7 +90,7 @@ final class GlFarLayerCapture extends FarLayerCapture {
 
     @Override
     FarGpu.Scope scope(FarStore store) {
-        return FarGlState.capture()::close;
+        return FarGlState.capture();
     }
 
     @Override

@@ -29,6 +29,8 @@ public enum ContractProgram {
     SHADOW_LIGHTNING("clrwl_shadow_lightning", null, true),
     SHADOW_TRANSLUCENT("clrwl_shadow_translucent", SHADOW, true);
 
+    /** Pack lookup and discovery order. Read only. */
+    public static final ContractProgram[] VALUES = values();
     public final String sourceName;
     public final @Nullable ContractProgram base;
     final boolean shadow;
@@ -96,7 +98,7 @@ public enum ContractProgram {
     }
 
     public static @Nullable ContractProgram byName(String sourceName) {
-        for (ContractProgram program : values()) {
+        for (ContractProgram program : VALUES) {
             if (program.sourceName.equals(sourceName)) {
                 return program;
             }

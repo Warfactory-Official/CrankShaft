@@ -120,9 +120,6 @@ public final class FlywheelFabric implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
-        #if MC >= 26.3 && MC < 26.4
-        FlwImplXplatImpl.registerNativeVulkanFactories();
-        #endif
         FlwImpl.init();
         FabricFlwConfig.INSTANCE.load();
 

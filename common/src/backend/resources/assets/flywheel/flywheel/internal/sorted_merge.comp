@@ -1,0 +1,219 @@
+#include "flywheel:internal/sorted_list.glsl"
+#include "flywheel:internal/indirect/model_descriptor.glsl"
+#include "flywheel:internal/indirect/matrices.glsl"
+#include "flywheel:util/matrix.glsl"
+
+// Merges blocks sorted by view depth that share a mesh, material and pose into one list from far to near, so that they
+// draw as one block. Each round merges the next block into the list so far: a rank per instance of the block, made
+// monotonic, places both without a gap or a collision, whatever order the authors stored. A last phase finds the tiles
+// each instance may touch.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) restrict readonly buffer DrawBuffer {
+    MeshDrawCommand _flw_drawCommands[];
+};
+layout(std430, binding = 2) restrict readonly buffer TargetBuffer {
+    uint _flw_instanceIndices[];
+};
+layout(std430, binding = 3) restrict readonly buffer ModelBuffer {
+    ModelDescriptor _flw_models[];
+};
+layout(std430, binding = 7) restrict readonly buffer MatrixBuffer {
+    Matrices _flw_matrices[];
+};
+// Two lists the rounds alternate between, the block's ranks, one word per group of ranks, and the tiles.
+layout(std430, binding = 5) restrict buffer MergedBuffer {
+    uint _flw_merged[];
+};
+layout(std430, binding = 6) restrict buffer SortedListBuffer {
+    SortedList _flw_list;
+};
+
+uniform uint _flw_mergePhase;
+uniform uint _flw_firstDraw;
+uniform uint _flw_nextDraw;
+uniform uint _flw_mergeCapacity;
+uniform uint _flw_mergeRound;
+// In pixels.
+uniform uint _flw_mergeWidth;
+uniform uint _flw_mergeHeight;
+
+const uint _FLW_MERGE_COPY = 0u;
+const uint _FLW_MERGE_RANK = 1u;
+const uint _FLW_MERGE_SPREAD = 2u;
+const uint _FLW_MERGE_PLACE_NEXT = 3u;
+const uint _FLW_MERGE_PLACE_LIST = 4u;
+const uint _FLW_MERGE_FINISH = 5u;
+const uint _FLW_MERGE_TILES = 6u;
+
+// The culls list a block from near to far.
+uint _flw_fromFar(uint draw, uint i) {
+    return _flw_instanceIndices[_flw_drawCommands[draw].baseInstance + _flw_drawCommands[draw].instanceCount - 1u - i];
+}
+
+shared uint _flw_groupRanks[64];
+shared uvec4 _flw_groupTiles[64];
+
+void _flw_boundingSphere(uint objectUint, out vec3 center, out float radius) {
+    uint modelIndex = _flw_drawCommands[_flw_firstDraw].modelIndex;
+    _flw_unpackBoundingSphere(_flw_models[modelIndex].boundingSphere, center, radius);
+    // Built for the blocks' instance type alone.
+    _flw_transformBoundingSphereUber(0u, objectUint, center, radius);
+    uint matrixIndex = _flw_drawCommands[_flw_firstDraw].matrixIndex;
+    if (matrixIndex > 0u) {
+        transformBoundingSphere(_flw_matrices[matrixIndex].pose, center, radius);
+    }
+}
+
+// Distance along the view direction; a camera-facing billboard has one.
+float _flw_viewDepth(uint objectUint) {
+    vec3 center;
+    float radius;
+    _flw_boundingSphere(objectUint, center, radius);
+    return -(flw_view * vec4(center, 1.0)).z;
+}
+
+// The planes through the camera that touch the sphere cut the screen's axis at the roots of a quadratic, whatever the
+// projection holds besides the lens.
+vec2 _flw_sphereExtent(vec4 axis, vec4 w, vec4 center, float radius) {
+    float a = dot(axis, center);
+    float b = dot(w, center);
+    float r2 = radius * radius;
+    float p = b * b - r2 * dot(w.xyz, w.xyz);
+    float q = a * b - r2 * dot(axis.xyz, w.xyz);
+    float root = sqrt(max(q * q - p * (a * a - r2 * dot(axis.xyz, axis.xyz)), 0.0));
+    return vec2(q - root, q + root) / p;
+}
+
+// The first and last tile in x and y; everything around a sphere that reaches the camera.
+uvec4 _flw_tilesOf(uint objectUint) {
+    vec3 center;
+    float radius;
+    _flw_boundingSphere(objectUint, center, radius);
+    vec2 size = vec2(_flw_mergeWidth, _flw_mergeHeight);
+    mat4 rows = transpose(flw_viewProjection);
+    vec4 center4 = vec4(center, 1.0);
+    vec4 bounds = vec4(0.0, 0.0, size);
+    if (dot(rows[3], center4) > radius * length(rows[3].xyz) * 1.001) {
+        vec2 x = _flw_sphereExtent(rows[0], rows[3], center4, radius);
+        vec2 y = _flw_sphereExtent(rows[1], rows[3], center4, radius);
+        bounds = (vec4(x.x, y.x, x.y, y.y) * 0.5 + 0.5) * size.xyxy + vec4(-1.0, -1.0, 1.0, 1.0);
+    }
+    return uvec4(clamp(bounds, vec4(0.0), size.xyxy - 1.0)) >> _FLW_SORTED_TILE_SHIFT;
+}
+
+void _flw_findTiles(uint i) {
+    uint count = _flw_list.command.instanceCount;
+    uvec4 tiles = uvec4(0xFFFFu, 0xFFFFu, 0u, 0u);
+    if (i < count) {
+        tiles = _flw_tilesOf(_flw_merged[_flw_list.command.baseInstance + i]);
+        _flw_merged[_flw_list.rects + 2u * i] = tiles.x | tiles.z << 16u;
+        _flw_merged[_flw_list.rects + 2u * i + 1u] = tiles.y | tiles.w << 16u;
+    }
+    _flw_groupTiles[gl_LocalInvocationID.x] = tiles;
+    barrier();
+    if (gl_LocalInvocationID.x != 0u || i >= count) {
+        return;
+    }
+    for (uint k = 0u; k < min(count - i, 64u); ++k) {
+        uvec4 other = _flw_groupTiles[k];
+        tiles = uvec4(min(tiles.xy, other.xy), max(tiles.zw, other.zw));
+    }
+    atomicMin(_flw_list.minX, tiles.x);
+    atomicMin(_flw_list.minY, tiles.y);
+    atomicMax(_flw_list.maxX, tiles.z);
+    atomicMax(_flw_list.maxY, tiles.w);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (_flw_mergePhase == _FLW_MERGE_COPY) {
+        MeshDrawCommand first = _flw_drawCommands[_flw_firstDraw];
+        if (i < first.instanceCount) {
+            _flw_merged[i] = _flw_fromFar(_flw_firstDraw, i);
+        }
+        if (i == 0u) {
+            first.baseInstance = 0u;
+            _flw_list.command = first;
+            _flw_list.minX = _flw_list.minY = 0xFFFFu;
+            _flw_list.maxX = _flw_list.maxY = 0u;
+            _flw_list.rects = 3u * _flw_mergeCapacity + _flw_mergeCapacity / 64u + 1u;
+        }
+        return;
+    }
+    if (_flw_mergePhase == _FLW_MERGE_TILES) {
+        _flw_findTiles(i);
+        return;
+    }
+
+    uint list = (_flw_mergeRound & 1u) * _flw_mergeCapacity;
+    uint target = _flw_mergeCapacity - list;
+    uint ranks = 2u * _flw_mergeCapacity;
+    uint groups = 3u * _flw_mergeCapacity;
+    uint listCount = _flw_list.command.instanceCount;
+    uint nextCount = _flw_drawCommands[_flw_nextDraw].instanceCount;
+
+    if (_flw_mergePhase == _FLW_MERGE_RANK) {
+        uint rank = 0u;
+        if (i < nextCount) {
+            float depth = _flw_viewDepth(_flw_fromFar(_flw_nextDraw, i));
+            uint end = listCount;
+            while (rank < end) {
+                uint middle = (rank + end) >> 1u;
+                if (_flw_viewDepth(_flw_merged[list + middle]) >= depth) {
+                    rank = middle + 1u;
+                } else {
+                    end = middle;
+                }
+            }
+        }
+        _flw_groupRanks[gl_LocalInvocationID.x] = rank;
+        barrier();
+        uint most = 0u;
+        for (uint k = 0u; k <= gl_LocalInvocationID.x; ++k) {
+            most = max(most, _flw_groupRanks[k]);
+        }
+        if (i < nextCount) {
+            _flw_merged[ranks + i] = most;
+        }
+        if (gl_LocalInvocationID.x == 63u) {
+            _flw_merged[groups + gl_WorkGroupID.x] = most;
+        }
+    } else if (_flw_mergePhase == _FLW_MERGE_SPREAD) {
+        if (i != 0u) {
+            return;
+        }
+        uint most = 0u;
+        for (uint group = 0u; group < (nextCount + 63u) >> 6u; ++group) {
+            uint own = _flw_merged[groups + group];
+            _flw_merged[groups + group] = most;
+            most = max(most, own);
+        }
+    } else if (_flw_mergePhase == _FLW_MERGE_PLACE_NEXT) {
+        if (i >= nextCount) {
+            return;
+        }
+        uint rank = max(_flw_merged[ranks + i], _flw_merged[groups + (i >> 6u)]);
+        _flw_merged[ranks + i] = rank;
+        _flw_merged[target + i + rank] = _flw_fromFar(_flw_nextDraw, i);
+    } else if (_flw_mergePhase == _FLW_MERGE_PLACE_LIST) {
+        if (i >= listCount) {
+            return;
+        }
+        // The block's instances that go before this one.
+        uint before = 0u;
+        uint end = nextCount;
+        while (before < end) {
+            uint middle = (before + end) >> 1u;
+            if (_flw_merged[ranks + middle] <= i) {
+                before = middle + 1u;
+            } else {
+                end = middle;
+            }
+        }
+        _flw_merged[target + i + before] = _flw_merged[list + i];
+    } else if (i == 0u) {
+        _flw_list.command.instanceCount = listCount + nextCount;
+        _flw_list.command.baseInstance = target;
+    }
+}

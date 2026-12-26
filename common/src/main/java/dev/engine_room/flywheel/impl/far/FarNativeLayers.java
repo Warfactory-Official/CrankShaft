@@ -51,17 +51,17 @@ final class FarNativeLayers implements AutoCloseable {
         }
         var output = new Output(mode, false);
         var box = boxes.computeIfAbsent(output, this::boxPrograms);
-        boolean[] ready = {AsyncGlProgram.GROUP.state(box) == ProgramVersions.State.PUBLISHED};
+        boolean ready = AsyncGlProgram.GROUP.state(box) == ProgramVersions.State.PUBLISHED;
         if (store.hasEmissiveLayers()) {
             var emission = boxes.computeIfAbsent(new Output(mode, true), this::boxPrograms);
-            ready[0] &= AsyncGlProgram.GROUP.state(emission) == ProgramVersions.State.PUBLISHED;
+            ready &= AsyncGlProgram.GROUP.state(emission) == ProgramVersions.State.PUBLISHED;
         }
-        store.forEachTranslucentMaterial(material -> {
+        boolean meshesReady = store.prepareTranslucentMaterials(material -> {
             var versions = meshVersions(material, output);
             var programs = versions.select(ProgramGeneration.current(), key(material, output), this::meshPrograms);
-            if (complete) ready[0] &= programs != null && versions.generation().covers(ProgramGeneration.current());
+            return !complete || programs != null && versions.generation().covers(ProgramGeneration.current());
         });
-        return ready[0];
+        return ready && meshesReady;
     }
 
     void draw(FarStore store, FarLayerView view, RawOitPass pass, float radius, boolean main) {

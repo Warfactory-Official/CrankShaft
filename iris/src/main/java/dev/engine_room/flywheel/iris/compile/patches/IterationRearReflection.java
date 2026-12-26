@@ -32,7 +32,7 @@ final class IterationRearReflection {
             RearReflectionCompute.fragmentPosition(tree, root, parser);
             ShaderDeclarations.uniform(tree, root, parser, "vec2", "screenSize");
             ShaderDeclarations.uniform(tree, root, parser, "sampler2D", "pixelData2D");
-            inject(tree, parser, DeferredOitProfile.resource("iteration_layers.glsl")
+            inject(tree, parser, DeferredOitProfile.independentNodes("iteration_layers.glsl")
                             + DeferredOitProfile.resource("iteration_materials.glsl")
                             + DeferredOitProfile.resource("iteration_light_resolve.glsl"),
                     ASTInjectionPoint.BEFORE_DECLARATIONS);
@@ -53,17 +53,15 @@ final class IterationRearReflection {
             if (trace) RearReflectionCompute.vertexInputs(tree, root, parser, vertex);
             String pixelGlobals = RearReflectionCompute.pixelGlobals(tree);
             RearReflectionCompute.computeStage(tree, root, parser);
-            inject(tree, parser, trace
-                            ? DeferredOitProfile.resource("iteration_rear_trace.glsl")
-                                                .replace("_FLW_PIXEL_GLOBALS", pixelGlobals)
-                                                .replace("texelFetch(depthtex0, pixel, 0).x", front)
-                            : RearReflectionCompute.filter("flw_materialHeads", SLOT,
-                                                           "ViewPos_From_ScreenPos((vec2(pixel) + 0.5) / screenSize, uintBitsToFloat(flw_nodes[node].y))",
-                                                           "normalize(mat3(gbufferModelView) * DecodeNormal(unpackUnorm2x16(flw_nodes[node + 1u].w)))",
-                                                           "(_FLW_REVERSED_DEPTH ? -1.0 : 2.0)").replace("texelFetch(depthtex0, pixel, 0).x", front)
-                                                   .replace("texelFetch(depthtex0, neighbour, 0).x",
-                                                           front.replace("pixel", "neighbour")),
-                    ASTInjectionPoint.END);
+            String shader = trace
+                    ? DeferredOitProfile.resource("iteration_rear_trace.glsl")
+                                        .replace("_FLW_PIXEL_GLOBALS", pixelGlobals)
+                                        .replace("texelFetch(depthtex0, pixel, 0).x", front)
+                    : RearReflectionCompute.filter("flw_materialHeads", SLOT,
+                                                   "ViewPos_From_ScreenPos((vec2(pixel) + 0.5) / screenSize, uintBitsToFloat(flw_nodes[node].y))",
+                                                   "normalize(mat3(gbufferModelView) * DecodeNormal(unpackUnorm2x16(flw_nodes[node + 1u].w)))",
+                                                   "(_FLW_REVERSED_DEPTH ? -1.0 : 2.0)").replace("texelFetch(depthtex0, pixel, 0).x", front);
+            inject(tree, parser, RearReflectionTiles.ITERATION.dispatch(shader), ASTInjectionPoint.END);
         });
     }
 

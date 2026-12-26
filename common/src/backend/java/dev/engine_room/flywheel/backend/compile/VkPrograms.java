@@ -1,9 +1,12 @@
 package dev.engine_room.flywheel.backend.compile;
 
+import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.backend.BackendUnavailableException;
+import dev.engine_room.flywheel.backend.compile.component.HeapComponent;
 import dev.engine_room.flywheel.backend.compile.component.UberCullComponent;
 import dev.engine_room.flywheel.backend.compile.core.Compilation;
 import dev.engine_room.flywheel.backend.compile.core.ShaderCache;
+import dev.engine_room.flywheel.backend.engine.indirect.BufferBindings;
 import dev.engine_room.flywheel.backend.engine.indirect.InstanceTypeIds;
 import dev.engine_room.flywheel.backend.gl.shader.ShaderType;
 import dev.engine_room.flywheel.backend.glsl.GlslVersion;
@@ -37,6 +40,8 @@ import static dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout.
  * instance-path compute (uber cull / apply / HiZ downsample); the graphics pipelines live in per-domain factories.
  */
 public class VkPrograms extends AtomicReferenceCounted {
+    private static final int[] ORDER_BINDINGS = {0, 1, 2, 3, 4, 6};
+    private static final Binding CULL_HEAP = new Binding(BufferBindings.HEAP_CULL, TYPE_STORAGE_BUFFER, STAGE_COMPUTE);
     public static final Consumer<Compilation> VK = ctx -> ctx.define("_FLW_VK");
     public static final Consumer<Compilation> LOCAL_READ = ctx -> ctx.define("_FLW_OIT_LOCAL_READ");
     public static final Consumer<Compilation> BINDLESS = ctx -> {
@@ -90,12 +95,16 @@ public class VkPrograms extends AtomicReferenceCounted {
     private final VkFarPrograms far;
     private final VkFarPipelines farPipelines = new VkFarPipelines();
     private final ProgramVersions<VkAsyncBuilds.Build<?>[]> cull = new ProgramVersions<>(VkAsyncBuilds.GROUP);
-    private final Map<GpuProgramKey, VkComputePipeline> gpuComputePipelines = new HashMap<>();
+    private final Map<InstanceType<?>, VkAsyncBuilds.Build<VkComputePipeline>> sortedMerges = new HashMap<>();
+    private final VkComputePrograms compute;
     private final @Nullable VkMeshTerrainPrograms meshTerrain;
+    private final boolean heap;
+    private final boolean meshHeap;
     @Nullable
     private VkComputePipeline applyPipeline;
     @Nullable
     private VkComputePipeline orderPipeline;
+    private VkAsyncBuilds.@Nullable Build<VkComputePipeline> sortedBatches;
     @Nullable
     private VkComputePipeline scatterPipeline;
     @Nullable
@@ -114,6 +123,7 @@ public class VkPrograms extends AtomicReferenceCounted {
         oit = new VkOitPipelines(depthFormat, VkContext.mainColorFormat());
         terrain = new VkTerrainPrograms(sources, depthFormat);
         far = new VkFarPrograms(sources);
+        compute = new VkComputePrograms(sources);
         hiZRoute = VkCaps.MULTI_MIP_HIZ && ProgramAvailability.allows(ProgramAvailability.Feature.HIZ_MULTI)
                 ? HiZRoute.MULTI_MIP
                 : VkCaps.SINGLE_MIP_HIZ && ProgramAvailability.allows(ProgramAvailability.Feature.HIZ_SINGLE)
@@ -134,6 +144,25 @@ public class VkPrograms extends AtomicReferenceCounted {
                 && VkCaps.canComputeWorkgroup(32, 1, 1)
                 && ProgramAvailability.allows(ProgramAvailability.Feature.INSTANCE_SCATTER);
         meshTerrain = meshTerrainFactory != null && VkCaps.MESH_SHADER_NEGOTIATED ? meshTerrainFactory.apply(this) : null;
+        String limit = HeapSupport.addedLimit(cullBindings(false), CULL_HEAP, 0, 0, false);
+        heap = HeapSupport.fits("flywheel:vk_indirect",
+                limit != null ? limit : VkUberPipelines.heapLimit(bindlessTextures));
+        meshHeap = heap && VkCaps.MESH_SHADER_NEGOTIATED
+                && HeapSupport.fits("flywheel:vk_mesh_shader", VkMeshVisualPipelines.heapLimit(bindlessTextures));
+    }
+
+    /**
+     * Whether types reading structs have a case in the merged programs, and the engines drawing with them compute.
+     */
+    public boolean heap() {
+        return heap && instanceRoute == InstanceRoute.INDIRECT;
+    }
+
+    /**
+     * {@link #heap} for the mesh tier, which draws types through programs of their own.
+     */
+    public boolean meshHeap() {
+        return meshHeap && heap();
     }
 
     /**
@@ -325,7 +354,7 @@ public class VkPrograms extends AtomicReferenceCounted {
         return VkShaderCompiler.compileModule(name, vk, VkShaderCompiler.KIND_COMPUTE);
     }
 
-    private static List<Binding> cullBindings() {
+    private static List<Binding> cullBindings(boolean heap) {
         List<Binding> b = new ArrayList<>();
         b.add(new Binding(0, TYPE_STORAGE_BUFFER, STAGE_COMPUTE));
         b.add(new Binding(1, TYPE_STORAGE_BUFFER, STAGE_COMPUTE));
@@ -338,6 +367,7 @@ public class VkPrograms extends AtomicReferenceCounted {
         b.add(new Binding(18, TYPE_UNIFORM_BUFFER, STAGE_COMPUTE));
         b.add(new Binding(19, TYPE_UNIFORM_BUFFER, STAGE_COMPUTE));
         b.add(new Binding(10, TYPE_COMBINED_IMAGE_SAMPLER, STAGE_COMPUTE));
+        if (heap) b.add(CULL_HEAP);
         return b;
     }
 
@@ -350,7 +380,7 @@ public class VkPrograms extends AtomicReferenceCounted {
 
     private static List<Binding> orderBindings() {
         List<Binding> b = new ArrayList<>();
-        for (int binding : new int[]{0, 1, 2, 3, 4, 6}) {
+        for (int binding : ORDER_BINDINGS) {
             b.add(new Binding(binding, TYPE_STORAGE_BUFFER, STAGE_COMPUTE));
         }
         return b;
@@ -389,6 +419,10 @@ public class VkPrograms extends AtomicReferenceCounted {
 
     public VkFarPrograms far() {
         return far;
+    }
+
+    public VkComputePrograms compute() {
+        return compute;
     }
 
     public VkFarPipelines farPipelines() {
@@ -437,6 +471,28 @@ public class VkPrograms extends AtomicReferenceCounted {
         return orderPipeline;
     }
 
+    /**
+     * The phases of a sorted block's batches; null until built, requesting it. Pushes four uints.
+     */
+    public @Nullable VkComputePipeline sortedBatchesPipeline() {
+        if (sortedBatches == null) {
+            List<Binding> bindings = new ArrayList<>();
+            bindings.add(new Binding(0, TYPE_STORAGE_IMAGE, STAGE_COMPUTE));
+            for (int storage = 16; storage <= 20; storage++) {
+                bindings.add(new Binding(storage, TYPE_STORAGE_BUFFER, STAGE_COMPUTE));
+            }
+            for (int texture = 0; texture < 2; texture++) {
+                bindings.add(new Binding(VkShaderTransform.SORTED_TEXTURE + texture, TYPE_COMBINED_IMAGE_SAMPLER,
+                        STAGE_COMPUTE));
+            }
+            sortedBatches = VkAsyncBuilds.request(() -> optional(ProgramAvailability.Feature.SORTED_BLOCKS,
+                    () -> buildComputePipeline("utilities/sorted_batches",
+                            ResourceUtil.rl("internal/sorted_batches.comp"), bindings, 4 * Integer.BYTES)),
+                    VkComputePipeline::delete);
+        }
+        return sortedBatches.result();
+    }
+
     public VkComputePipeline scatterPipeline() {
         if (scatterPipeline == null) {
             scatterPipeline = optional(ProgramAvailability.Feature.INSTANCE_SCATTER,
@@ -446,57 +502,6 @@ public class VkPrograms extends AtomicReferenceCounted {
                                     new Binding(2, TYPE_STORAGE_BUFFER, STAGE_COMPUTE)), Integer.BYTES));
         }
         return scatterPipeline;
-    }
-
-    public VkComputePipeline gpuSimulationPipeline(Identifier source, boolean doublePrecision, List<String> defines) {
-        return gpuComputePipelines.computeIfAbsent(new GpuProgramKey(source, 8, 12, doublePrecision, defines),
-                this::buildGpuComputePipeline);
-    }
-
-    public VkComputePipeline gpuSortPipeline(Identifier source) {
-        return gpuComputePipelines.computeIfAbsent(new GpuProgramKey(source, 5, 4, false, List.of()),
-                this::buildGpuComputePipeline);
-    }
-
-    public VkComputePipeline gpuPublishPipeline(Identifier source) {
-        return gpuComputePipelines.computeIfAbsent(new GpuProgramKey(source, 4, 4, false, List.of()),
-                this::buildGpuComputePipeline);
-    }
-
-    private VkComputePipeline buildGpuComputePipeline(GpuProgramKey key) {
-        Compilation compilation = new Compilation();
-        compilation.version(GlslVersion.V460);
-        compilation.define(ShaderType.COMPUTE.define);
-        compilation.define("_FLW_VK");
-        for (String define : key.defines()) {
-            compilation.define(define);
-        }
-        if (key.doublePrecision()) {
-            compilation.requireExtension("GL_ARB_gpu_shader_fp64");
-        }
-        ShaderCache.expand(List.of(sources.get(key.source())), compilation::appendComponent);
-        String source = VkShaderTransform.toVulkan(compilation.assembledSource(), VkShaderTransform.Stage.COMPUTE);
-        long module = VkShaderCompiler.compileModule("population/" + key.source(), source,
-                VkShaderCompiler.KIND_COMPUTE);
-        List<Binding> bindings = new ArrayList<>();
-        for (int i = 0; i < key.bindings(); i++) {
-            bindings.add(new Binding(i, TYPE_STORAGE_BUFFER, STAGE_COMPUTE));
-        }
-        VkDescriptorLayout layout = null;
-        try {
-            layout = new VkDescriptorLayout(bindings, key.pushBytes(), key.pushBytes() == 0 ? 0 : STAGE_COMPUTE);
-            return new VkComputePipeline(layout, module);
-        } catch (Throwable failure) {
-            if (layout != null) {
-                layout.delete();
-            }
-            destroyModule(module);
-            throw failure;
-        }
-    }
-
-    private record GpuProgramKey(Identifier source, int bindings, int pushBytes, boolean doublePrecision,
-                                 List<String> defines) {
     }
 
     public VkComputePipeline downsampleFirstPipeline() {
@@ -556,16 +561,51 @@ public class VkPrograms extends AtomicReferenceCounted {
         }
     }
 
+    /**
+     * Merges sorted blocks of {@code type}; null until built, requesting it. Pushes seven uints.
+     */
+    public @Nullable VkComputePipeline sortedMergePipeline(InstanceType<?> type) {
+        return sortedMerges.computeIfAbsent(type, _ -> VkAsyncBuilds.request(
+                () -> optional(ProgramAvailability.Feature.SORTED_BLOCKS, () -> buildSortedMerge(type)),
+                VkComputePipeline::delete)).result();
+    }
+
+    private VkComputePipeline buildSortedMerge(InstanceType<?> type) {
+        List<InstanceType<?>> types = List.of(type);
+        List<Binding> bindings = new ArrayList<>();
+        for (int storage : new int[]{0, 1, 2, 3, 5, 6, 7}) {
+            bindings.add(new Binding(storage, TYPE_STORAGE_BUFFER, STAGE_COMPUTE));
+        }
+        for (int uniform = 16; uniform <= 19; uniform++) {
+            bindings.add(new Binding(uniform, TYPE_UNIFORM_BUFFER, STAGE_COMPUTE));
+        }
+        if (heap() && HeapComponent.readBy(types)) bindings.add(CULL_HEAP);
+        long module = compileCompute("sorted_merge/" + ResourceUtil.toDebugFileNameNoExtension(type.cullShader()),
+                List.of(sources.get(CULL_API_IMPL), new UberCullComponent(types, sources, heap()),
+                        sources.get(ResourceUtil.rl("internal/sorted_merge.comp"))));
+        VkDescriptorLayout layout = null;
+        try {
+            layout = new VkDescriptorLayout(bindings, 7 * Integer.BYTES, STAGE_COMPUTE);
+            return new VkComputePipeline(layout, module);
+        } catch (Throwable t) {
+            if (layout != null) {
+                layout.delete();
+            }
+            destroyModule(module);
+            throw t;
+        }
+    }
+
     private VkComputePipeline buildCull(InstanceTypeIds.Snapshot snapshot, boolean pass2) {
         List<SourceComponent> roots = List.of(
                 sources.get(CULL_API_IMPL),
-                new UberCullComponent(snapshot.types(), sources),
+                new UberCullComponent(snapshot.types(), sources, heap()),
                 sources.get(CULL_MAIN));
         String name = "culling/uber" + snapshot.types().size() + (pass2 ? "_pass2" : "");
         long module = compileCompute(name, roots, pass2 ? "_FLW_CULL_PASS2" : "_FLW_CULL_VIS_OUT");
         VkDescriptorLayout layout = null;
         try {
-            layout = new VkDescriptorLayout(cullBindings(), 0, 0);
+            layout = new VkDescriptorLayout(cullBindings(heap() && HeapComponent.readBy(snapshot.types())), 0, 0);
             return new VkComputePipeline(layout, module);
         } catch (Throwable t) {
             if (layout != null) {
@@ -578,11 +618,12 @@ public class VkPrograms extends AtomicReferenceCounted {
 
     @Override
     protected void _delete() {
-        gpuComputePipelines.values().forEach(VkComputePipeline::delete);
-        gpuComputePipelines.clear();
         VkAsyncBuilds.join();
+        compute.delete();
         if (meshTerrain != null) meshTerrain.delete();
         cull.release();
+        sortedMerges.values().forEach(VkAsyncBuilds.TRACKER::release);
+        sortedMerges.clear();
         if (applyPipeline != null) {
             applyPipeline.delete();
             applyPipeline = null;
@@ -590,6 +631,10 @@ public class VkPrograms extends AtomicReferenceCounted {
         if (orderPipeline != null) {
             orderPipeline.delete();
             orderPipeline = null;
+        }
+        if (sortedBatches != null) {
+            VkAsyncBuilds.TRACKER.release(sortedBatches);
+            sortedBatches = null;
         }
         if (scatterPipeline != null) {
             scatterPipeline.delete();

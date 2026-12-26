@@ -1,6 +1,7 @@
 package dev.engine_room.flywheel.impl.mixin.fabric;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import dev.engine_room.flywheel.impl.LevelFrame;
 import dev.engine_room.flywheel.impl.event.RenderContextImpl;
 import dev.engine_room.flywheel.impl.visualization.VisualizationManagerImpl;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -17,7 +18,7 @@ import java.util.SortedSet;
 
 @Mixin(value = LevelRenderer.class, priority = 1001)
 abstract class LevelRendererMixin {
-    @Inject(method = "*",
+    @Inject(method = LevelFrame.MAIN_PASS_TASK,
             at = @At(value = "INVOKE",
                     target =
                     "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;executeSolid()V",

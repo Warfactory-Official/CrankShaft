@@ -2,6 +2,12 @@ package dev.engine_room.flywheel.impl;
 
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.ClassNode;
+#if MC >= 26.4
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
+#endif
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 
@@ -12,7 +18,6 @@ import java.util.List;
 import java.util.Set;
 
 public final class FlwImplMixinPlugin implements IMixinConfigPlugin {
-    private static final boolean NEOFORGE_PRESENT = MixinMods.classPresent("net.neoforged.fml.loading.FMLLoader");
     #if MC < 26.3
     private static final String MIXIN_CHUNK_SECTIONS_TO_RENDER = "dev.engine_room.flywheel.impl.mixin.MixinChunkSectionsToRender";
     #endif
@@ -56,10 +61,15 @@ public final class FlwImplMixinPlugin implements IMixinConfigPlugin {
     }
 
     private static boolean selects(String mixinClassName) {
-        if (mixinClassName.equals("dev.engine_room.flywheel.impl.mixin.SectionCompilerReceiverMixin")) {
-            return !NEOFORGE_PRESENT;
+        #if MC >= 26.4
+        if (mixinClassName.equals("dev.engine_room.flywheel.impl.mixin.ChunkSectionInfoMixin")
+                || mixinClassName.equals("dev.engine_room.flywheel.impl.mixin.LevelRendererSectionDrawMixin")
+                || mixinClassName.equals("dev.engine_room.flywheel.impl.mixin.RenderSectionDrawMixin")
+                || mixinClassName.equals("dev.engine_room.flywheel.impl.mixin.SectionCommandStorageMixin")
+                || mixinClassName.equals("dev.engine_room.flywheel.impl.mixin.SectionInfoStorageMixin")) {
+            return !MixinMods.loaded("sodium");
         }
-        #if MC < 26.3
+        #elif MC < 26.3
         if (MIXIN_CHUNK_SECTIONS_TO_RENDER.equals(mixinClassName)) {
             return !MixinMods.loaded("sodium");
         }
@@ -111,8 +121,46 @@ public final class FlwImplMixinPlugin implements IMixinConfigPlugin {
     }
 
     @Override
-    public void preApply(String _, ClassNode _, String _, IMixinInfo _) {
+    public void preApply(String _, ClassNode owner, String mixin, IMixinInfo _) {
+        #if MC >= 26.4
+        if (mixin.equals("dev.engine_room.flywheel.impl.mixin.AttachmentListMixin")) {
+            replaceAttachmentMapping(owner);
+        }
+        #endif
     }
+
+    #if MC >= 26.4
+    // Redirecting toList() alone still builds the stream and its map stage. Leave the source list and
+    // the original method reference on the stack for a single call with the same List result.
+    private static void replaceAttachmentMapping(ClassNode owner) {
+        boolean encoder = owner.name.endsWith("/FrontendCommandEncoder");
+        String methodName = encoder ? "createRenderPass" : "<init>";
+        String accessor = encoder ? "textureView" : "texture";
+        String source = encoder ? "com/mojang/renderpearl/api/commands/RenderPassDescriptor$Attachment"
+                : "com/mojang/renderpearl/api/textures/GpuTextureView";
+        for (var method : owner.methods) {
+            if (!method.name.equals(methodName)) continue;
+            var code = method.instructions;
+            for (var instruction : code) {
+                if (!(instruction instanceof MethodInsnNode stream) || !stream.owner.equals("java/util/List")
+                        || !stream.name.equals("stream")) continue;
+                if (!(stream.getNext() instanceof InvokeDynamicInsnNode mapper)
+                        || !(mapper.bsmArgs[1] instanceof Handle reference)
+                        || !reference.getOwner().equals(source) || !reference.getName().equals(accessor)) continue;
+                if (!(mapper.getNext() instanceof MethodInsnNode map) || !map.owner.equals("java/util/stream/Stream")
+                        || !map.name.equals("map") || !(map.getNext() instanceof MethodInsnNode collect)
+                        || !collect.owner.equals(map.owner) || !collect.name.equals("toList")) continue;
+
+                code.remove(stream);
+                code.remove(map);
+                code.set(collect, new MethodInsnNode(Opcodes.INVOKESTATIC, owner.name, "flywheel$mapAttachments",
+                        "(Ljava/util/List;Ljava/util/function/Function;)Ljava/util/List;", false));
+                return;
+            }
+        }
+        throw new IllegalStateException("Missing attachment mapping in " + owner.name + "." + methodName);
+    }
+    #endif
 
     @Override
     public void postApply(String _, ClassNode _, String _, IMixinInfo _) {

@@ -14,6 +14,7 @@ import java.util.function.Function;
  */
 public final class WarmupCache<K, V> {
     private final Map<K, V> values = new HashMap<>();
+    private final Map<K, VkAsyncBuilds.Build<V>> requested = new HashMap<>();
     private final Function<? super K, ? extends V> factory;
 
     public WarmupCache(Function<? super K, ? extends V> factory) {
@@ -21,15 +22,30 @@ public final class WarmupCache<K, V> {
     }
 
     /**
-     * Warm-up; builds the variant when absent. A failed build leaves no entry.
+     * Warm-up; builds the variant when absent, unless {@link #request} began to. A failed build leaves no entry.
      */
     public synchronized V warm(K key) {
         V value = values.get(key);
         if (value == null) {
-            value = factory.apply(key);
+            var build = requested.remove(key);
+            value = build == null ? null : build.await();
+            if (value == null) value = factory.apply(key);
             values.put(key, value);
         }
         return value;
+    }
+
+    /**
+     * Draw-time request of a variant no warm-up builds: whether it exists, else built by {@code build} on a worker.
+     * Vulkan, render thread.
+     */
+    public synchronized boolean request(K key, Function<? super K, VkAsyncBuilds.Build<V>> build) {
+        if (values.containsKey(key)) return true;
+        V built = requested.computeIfAbsent(key, build).result();
+        if (built == null) return false;
+        requested.remove(key);
+        values.put(key, built);
+        return true;
     }
 
     /**
@@ -45,6 +61,8 @@ public final class WarmupCache<K, V> {
     }
 
     public synchronized void delete(Consumer<? super V> deleter) {
+        requested.values().forEach(VkAsyncBuilds.Build::release);
+        requested.clear();
         values.values().forEach(deleter);
         values.clear();
     }

@@ -38,6 +38,16 @@ uint _flw_guestTexSlot;
 layout(std430, binding = _FLW_PREV_MOVED_BINDING) restrict readonly buffer _FlwPrevMovedBuffer {
     uint _flw_movedInstances[];
 };
+
+bool _flw_instanceMoved(uint instanceOffset) {
+    return (_flw_movedInstances[instanceOffset >> 5u] & 1u << (instanceOffset & 31u)) != 0u;
+}
+
+// Not drawn last frame: only its pose moves it.
+bool _flw_instanceNoPast(uint instanceOffset) {
+    uint word = (uint(_flw_movedInstances.length()) >> 1u) + (instanceOffset >> 5u);
+    return (_flw_movedInstances[word] & 1u << (instanceOffset & 31u)) != 0u;
+}
 #endif
 
 void _flw_guestVertex() {
@@ -65,26 +75,25 @@ void _flw_guestVertex() {
 
     #ifdef _FLW_GUEST_PREV_INSTANCES
     // Unwritten under an unchanged pose, an instance stood last frame where it stands now, unless its type or material
-    // animates it from time.
-    #ifdef _FLW_GUEST_STORAGE_HISTORY
+    // animates it from time or the compute heap. One without a past reads neither as of last frame.
     bool moved = _flw_instanceMoved(instanceIndex);
-    #else
-    bool moved = (_flw_movedInstances[instanceIndex >> 5u] & 1u << (instanceIndex & 31u)) != 0u;
-    #endif
+    bool past = !_flw_instanceNoPast(instanceIndex);
     #ifdef _FLW_GUEST_TIME_ANIMATED
-    bool previousPass = true;
+    bool previousPass = past;
     #elif defined(_FLW_CRUMBLING)
     bool previousPass = moved;
     #else
-    bool poseChanged = draw.matrixIndex > 0u && _flw_prevMatrices[draw.matrixIndex].pose != pose;
-    bool previousPass = moved || poseChanged || _flw_timeAnimatedUber(draw.packedTexIndices >> 16u);
+    bool previousPass = moved || past && _flw_timeAnimatedUber(draw.packedTexIndices >> 16u);
+    #endif
+    #ifndef _FLW_CRUMBLING
+    previousPass = previousPass || draw.matrixIndex > 0u && _flw_prevMatrices[draw.matrixIndex].pose != pose;
     #endif
     vec4 previousPos;
     #ifdef _FLW_GUEST_STORAGE_HISTORY
     previousPass = previousPass && _flw_hasPreviousFrame;
     #endif
     if (previousPass) {
-        _flw_guestTime(true);
+        _flw_guestTime(past);
         _flw_meshLayout();
         #ifdef _FLW_CRUMBLING
         if (moved) {

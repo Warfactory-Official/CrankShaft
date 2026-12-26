@@ -11,32 +11,39 @@ layout(std140) uniform _FlwTerrainCull { ivec4 cameraAndShadow; };
 void main() {
     uint slot = gl_WorkGroupID.x;
     uint section = gl_LocalInvocationID.x;
+    uint visible = visibility[slot * 8u + (section >> 5u)];
+    if ((visible & (1u << (section & 31u))) == 0u) return;
+
     uvec4 region = regions[slot];
     uint base = (region.z * 256u + section) * 3u;
-    uvec4 a = sections[base];
     uvec4 b = sections[base + 1u];
+    uint mask = b.x & 127u;
+    if (mask == 0u) return;
+
+    // Only main-view opaque terrain rejects faces by camera position.
+    if (cameraAndShadow.w == 0) {
+        ivec3 sectionOrigin = (_flw_unpackRegionOrigin(region)
+                + ivec3((section >> 5u) & 7u, section & 3u, (section >> 2u) & 7u)) * 16;
+        ivec3 relative = sectionOrigin - cameraAndShadow.xyz;
+        uint facingMask = 1u << 6u;
+        if (relative.x < 3) facingMask |= 1u << 0u;
+        if (relative.y < 3) facingMask |= 1u << 1u;
+        if (relative.z < 3) facingMask |= 1u << 2u;
+        if (relative.x > -19) facingMask |= 1u << 3u;
+        if (relative.y > -19) facingMask |= 1u << 4u;
+        if (relative.z > -19) facingMask |= 1u << 5u;
+        mask &= facingMask;
+        if (mask == 0u) return;
+    }
+
+    uvec4 a = sections[base];
     uvec4 c = sections[base + 2u];
     uint counts[7] = uint[7](b.y, b.z, b.w, c.x, c.y, c.z, c.w);
-    bool visible = (visibility[slot * 8u + (section >> 5u)] & (1u << (section & 31u))) != 0u;
-    ivec3 sectionOrigin = (_flw_unpackRegionOrigin(region)
-    + ivec3((section >> 5u) & 7u, section & 3u, (section >> 2u) & 7u)) * 16;
-    ivec3 relative = sectionOrigin - cameraAndShadow.xyz;
-    uint mask = 1u << 6u;
-    if (cameraAndShadow.w != 0) mask = 127u;
-    else {
-        if (relative.x < 3) mask |= 1u << 0u;
-        if (relative.y < 3) mask |= 1u << 1u;
-        if (relative.z < 3) mask |= 1u << 2u;
-        if (relative.x > -19) mask |= 1u << 3u;
-        if (relative.y > -19) mask |= 1u << 4u;
-        if (relative.z > -19) mask |= 1u << 5u;
-    }
-    mask &= b.x;
     uint vertex = a.y;
     for (uint facing = 0u; facing < 7u; ++facing) {
         uint direction = facing < 4u ? (a.z >> (facing * 8u)) & 255u : (a.w >> ((facing - 4u) * 8u)) & 255u;
         uint count = (counts[facing] >> 2u) * 6u;
-        if (!visible || count == 0u || (mask & (1u << direction)) == 0u) {
+        if (count == 0u || (mask & (1u << direction)) == 0u) {
             vertex += counts[facing];
             continue;
         }

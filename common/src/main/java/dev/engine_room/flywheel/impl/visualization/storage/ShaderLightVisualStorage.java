@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.Reference2ReferenceOpenHashMap;
 
 import java.util.Map;
+import java.util.function.Predicate;
 
 public class ShaderLightVisualStorage {
     private final Map<ShaderLightVisual, SectionTracker> trackers = new Reference2ReferenceOpenHashMap<>();
@@ -48,6 +49,10 @@ public class ShaderLightVisualStorage {
         if (tracker != null) {
             markDirty();
         }
+    }
+
+    void removeIf(Predicate<? super ShaderLightVisual> predicate) {
+        if (trackers.keySet().removeIf(predicate)) markDirty();
     }
 
     public void clear() {

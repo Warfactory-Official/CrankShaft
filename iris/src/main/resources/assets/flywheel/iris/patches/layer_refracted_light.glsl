@@ -3,8 +3,9 @@ vec3 flw_resolveRefractedLight(vec3 background, vec2 coord, float back, vec4 pla
     ivec2 pixel = ivec2(coord * screenSize);
     if (any(greaterThanEqual(uvec2(pixel), uvec2(screenSize)))) return background;
     uint node = flw_lightHeads[uint(pixel.y) * uint(screenSize.x) + uint(pixel.x)];
+    if (node == 0xffffffffu) return background;
     vec3 light = vec3(0.0);
-    if (node != 0xffffffffu && (node & FLW_LIGHT_UNSORTED) != 0u) {
+    if ((node & FLW_LIGHT_UNSORTED) != 0u) {
         uint summary = flw_lightSummaryOffset(uint(pixel.y) * uint(screenSize.x) + uint(pixel.x), uvec2(screenSize));
         uint stride = uint(screenSize.x) * uint(screenSize.y);
         float nearest = uintBitsToFloat(flw_lightHeads[summary + 3u * stride]);

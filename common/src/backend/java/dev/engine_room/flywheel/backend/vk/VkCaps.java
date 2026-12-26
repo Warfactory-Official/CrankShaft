@@ -320,12 +320,21 @@ public final class VkCaps {
      */
     public static void requirePipelineLayout(List<Binding> bindings, int pushDescriptors, int pushConstantSize,
                                              int pushConstantStages) {
+        String limit = pipelineLayoutLimit(bindings, pushDescriptors, pushConstantSize, pushConstantStages);
+        if (limit != null) throw new BackendUnavailableException(limit);
+    }
+
+    /**
+     * The first limit such a layout exceeds, or null.
+     */
+    public static @Nullable String pipelineLayoutLimit(List<Binding> bindings, int pushDescriptors,
+                                                       int pushConstantSize, int pushConstantStages) {
         if (pushConstantSize < 0 || (pushConstantSize & 3) != 0
                 || pushConstantSize > 0 && pushConstantStages == 0) {
             throw new IllegalArgumentException("Invalid push constant range: " + pushConstantSize);
         }
-        requireLimit("Push constant size", pushConstantSize, maxPushConstantsSize);
-        requireLimit("Push descriptors", pushDescriptors, MAX_PUSH_DESCRIPTORS);
+        String limit = limit("Push constant size", pushConstantSize, maxPushConstantsSize);
+        if (limit == null) limit = limit("Push descriptors", pushDescriptors, MAX_PUSH_DESCRIPTORS);
         long[] total = new long[7];
         long[][] perStage = new long[8][7];
         var declared = new HashSet<Integer>();
@@ -339,15 +348,23 @@ public final class VkCaps {
                 if ((stages & (1 << stage)) != 0) addDescriptor(perStage[stage], binding.type());
             }
         }
-        for (int type = 0; type < SET_DESCRIPTORS.length; type++) {
-            requireLimit("Pipeline-layout " + DESCRIPTOR_NAMES[type], total[type], SET_DESCRIPTORS[type]);
+        for (int type = 0; limit == null && type < SET_DESCRIPTORS.length; type++) {
+            limit = limit("Pipeline-layout " + DESCRIPTOR_NAMES[type], total[type], SET_DESCRIPTORS[type]);
         }
         for (int stage = 0; stage < perStage.length; stage++) {
-            for (int type = 0; type < PER_STAGE_DESCRIPTORS.length; type++) {
-                requireLimit(STAGE_NAMES[stage] + " " + DESCRIPTOR_NAMES[type],
-                        perStage[stage][type], perStageDescriptorLimit(type));
+            for (int type = 0; limit == null && type < PER_STAGE_DESCRIPTORS.length; type++) {
+                limit = limit(STAGE_NAMES[stage] + " " + DESCRIPTOR_NAMES[type], perStage[stage][type],
+                        perStageDescriptorLimit(type));
             }
         }
+        return limit;
+    }
+
+    /**
+     * Over all stages and sets of a pipeline layout.
+     */
+    public static long maxLayoutStorageBuffers() {
+        return SET_DESCRIPTORS[DESCRIPTOR_STORAGE];
     }
 
     private static long perStageDescriptorLimit(int type) {
@@ -386,9 +403,12 @@ public final class VkCaps {
     }
 
     private static void requireLimit(String label, long required, long available) {
-        if (required > available) {
-            throw new BackendUnavailableException(label + " requires " + required + "; device limit " + available);
-        }
+        String limit = limit(label, required, available);
+        if (limit != null) throw new BackendUnavailableException(limit);
+    }
+
+    public static @Nullable String limit(String label, long required, long available) {
+        return required > available ? label + " requires " + required + "; device limit " + available : null;
     }
 
     private record FormatFeatures(int buffer, int optimal) {

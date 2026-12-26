@@ -20,7 +20,7 @@ public final class GlBufferView extends GlBuffer {
 
     public GlBufferView(int handle, long size) {
         #if MC >= 26.4
-        // GpuDevice.backend is access-widened (NeoForge accesstransformer.cfg / Fabric accesswidener).
+        // Both loaders expose GpuDevice.backend.
         super((GlDevice) ((FrontendGpuDevice) RenderSystem.getDevice()).backend, USAGE, size, handle, false);
         #else
         super(USAGE, size, handle, false);

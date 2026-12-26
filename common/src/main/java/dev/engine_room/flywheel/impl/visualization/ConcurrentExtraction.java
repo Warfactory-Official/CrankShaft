@@ -29,7 +29,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RecursiveAction;
-import java.util.function.IntConsumer;
 
 /**
  * {@link ConcurrentRenderStateExtraction#supports} and the per-frame batch behind it. Within
@@ -57,8 +56,8 @@ public final class ConcurrentExtraction {
      */
     public static final EntityRenderState PENDING = new EntityRenderState();
     // Below this, task dispatch costs more than serial extraction.
-    private static final int MIN_BATCH = 16;
-    private static final int SLICE = 4;
+    private static final int SLICE = 8;
+    private static final int MIN_BATCH = 4 * SLICE;
     private static final EntityBatch ENTITIES = new EntityBatch();
     private static final BlockEntityBatch BLOCK_ENTITIES = new BlockEntityBatch();
     private static @Nullable Thread scope;
@@ -77,7 +76,7 @@ public final class ConcurrentExtraction {
      * Before {@code LevelExtractor.extract}'s entity loop.
      */
     public static void begin() {
-        scope = Thread.currentThread();
+        scope = FlwConfig.INSTANCE.concurrentExtraction() ? Thread.currentThread() : null;
     }
 
     /**
@@ -94,7 +93,7 @@ public final class ConcurrentExtraction {
      * {@link #slotEntity}.
      */
     public static boolean deferEntity(EntityRenderDispatcher dispatcher, Entity entity, float partialTick) {
-        if (scope != Thread.currentThread()) {
+        if (EMF || scope != Thread.currentThread()) {
             return false;
         }
         EntityRenderer<?, ?> renderer = dispatcher.getRenderer(entity);
@@ -122,43 +121,53 @@ public final class ConcurrentExtraction {
         return true;
     }
 
-    private static void forEach(int count, IntConsumer body) {
-        ForkJoinPool pool = FlwTaskExecutor.get()
-                                           .forkJoinPool();
-        if (count < MIN_BATCH || pool == null) {
-            for (int i = 0; i < count; i++) {
-                body.accept(i);
+    // A batch joins all of its slices before releasing the input lists or starting the next extraction.
+    private abstract static class Batch {
+        private final Slice root = new Slice();
+
+        abstract void extract(int index);
+
+        final void forEach(int count) {
+            ForkJoinPool pool = count < MIN_BATCH ? null : FlwTaskExecutor.get().forkJoinPool();
+            if (pool == null) {
+                for (int i = 0; i < count; i++) extract(i);
+            } else {
+                root.prepare(0, count);
+                pool.invoke(root);
             }
-        } else {
-            pool.invoke(new Slice(body, 0, count));
-        }
-    }
-
-    private static final class Slice extends RecursiveAction {
-        private final IntConsumer body;
-        private final int from;
-        private final int to;
-
-        private Slice(IntConsumer body, int from, int to) {
-            this.body = body;
-            this.from = from;
-            this.to = to;
         }
 
-        @Override
-        protected void compute() {
-            if (to - from > SLICE) {
+        private final class Slice extends RecursiveAction {
+            private int from;
+            private int to;
+            private Slice left;
+            private Slice right;
+
+            void prepare(int from, int to) {
+                reinitialize();
+                this.from = from;
+                this.to = to;
+            }
+
+            @Override
+            protected void compute() {
+                if (to - from <= SLICE) {
+                    for (int i = from; i < to; i++) extract(i);
+                    return;
+                }
+                if (left == null) {
+                    left = new Slice();
+                    right = new Slice();
+                }
                 int mid = (from + to) >>> 1;
-                invokeAll(new Slice(body, from, mid), new Slice(body, mid, to));
-                return;
-            }
-            for (int i = from; i < to; i++) {
-                body.accept(i);
+                left.prepare(from, mid);
+                right.prepare(mid, to);
+                invokeAll(left, right);
             }
         }
     }
 
-    private static final class EntityBatch {
+    private static final class EntityBatch extends Batch {
         // A renderer class's first extraction stays serial: NeoForge's createRenderState fills an unsynchronized
         // per-class cache (RenderStateExtensions) that later extractions only read.
         private final Set<Class<?>> warmed = new HashSet<>();
@@ -166,6 +175,7 @@ public final class ConcurrentExtraction {
         private final FloatArrayList partialTicks = new FloatArrayList();
         private final IntArrayList slots = new IntArrayList();
         private @Nullable List<EntityRenderState> output;
+        private @Nullable EntityRenderDispatcher dispatcher;
 
         private boolean defer(EntityRenderer<?, ?> renderer, Entity entity, float partialTick) {
             if (warmed.add(renderer.getClass())) {
@@ -185,24 +195,29 @@ public final class ConcurrentExtraction {
             if (slots.size() != entities.size()) {
                 throw new IllegalStateException("PENDING returned outside LevelExtractor.extractVisibleEntities");
             }
-            List<EntityRenderState> output = this.output;
-            if (output != null) {
-                // Distinct slots: set never resizes, so concurrent sets on an ArrayList are safe.
-                forEach(entities.size(), i -> {
-                    Entity entity = entities.get(i);
-                    EntityRenderState state = dispatcher.extractEntity(entity, partialTicks.getFloat(i));
-                    HeldItemHosts.extract(entity, state);
-                    output.set(slots.getInt(i), state);
-                });
+            if (output == null) {
+                return;
             }
+            this.dispatcher = dispatcher;
+            forEach(entities.size());
+            this.dispatcher = null;
             entities.clear();
             partialTicks.clear();
             slots.clear();
             this.output = null;
         }
+
+        @Override
+        void extract(int i) {
+            Entity entity = entities.get(i);
+            EntityRenderState state = dispatcher.extractEntity(entity, partialTicks.getFloat(i));
+            HeldItemHosts.extract(entity, state);
+            // Distinct slots: set never resizes, so concurrent sets on an ArrayList are safe.
+            output.set(slots.getInt(i), state);
+        }
     }
 
-    private static final class BlockEntityBatch {
+    private static final class BlockEntityBatch extends Batch {
         private final List<BlockEntityRenderer<?, ?>> renderers = new ArrayList<>();
         private final List<BlockEntity> blockEntities = new ArrayList<>();
         private final List<BlockEntityRenderState> states = new ArrayList<>();
@@ -222,10 +237,17 @@ public final class ConcurrentExtraction {
         }
 
         @SuppressWarnings({"unchecked", "rawtypes"})
+        @Override
+        void extract(int i) {
+            ((BlockEntityRenderer) renderers.get(i)).extractRenderState(blockEntities.get(i), states.get(i),
+                    partialTicks.getFloat(i), cameraPositions.get(i), breakProgress.get(i));
+        }
+
         private void run() {
-            forEach(renderers.size(), i -> ((BlockEntityRenderer) renderers.get(i)).extractRenderState(
-                    blockEntities.get(i), states.get(i), partialTicks.getFloat(i), cameraPositions.get(i),
-                    breakProgress.get(i)));
+            if (renderers.isEmpty()) {
+                return;
+            }
+            forEach(renderers.size());
             renderers.clear();
             blockEntities.clear();
             states.clear();

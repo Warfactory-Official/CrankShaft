@@ -4,8 +4,10 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
-layout(local_size_x = 256) in;
+layout(local_size_x = 64) in;
 
 #include "meshlet:terrain/vk/translucent/section_data.glsl"
 #include "meshlet:terrain/vk/vertex_format.glsl"
@@ -23,9 +25,6 @@ layout(set = 0, binding = 3, std430) readonly buffer GeoAddrTable {
 };
 layout(set = 0, binding = 4, std430) readonly buffer TranslucentVis {
     float translucentVis[];
-};
-layout(set = 0, binding = 8, std430) readonly buffer MeshCommands {
-    uint cmdWords[];
 };
 layout(set = 0, binding = 12) uniform sampler2D Sampler2;
 
@@ -50,41 +49,49 @@ layout(set = 0, binding = 18, std430) buffer DrawCommand {
     uint drawQuadCount;
 };
 
-const uint MESH_TASK_WORDS = 8u;
-
 void main() {
     uint slot = gl_WorkGroupID.x;
-    uint regionId = regionInput[slot].z;
-    if (regionId == 0xFFFFFFFFu) {
+    uint sectionBase = slot * COMPACT_STRIDE;
+    uint visible = compactSections[sectionBase];
+    if (visible == 0u) {
         return;
     }
-    uint visible = cmdWords[slot * MESH_TASK_WORDS + 0u];
+
+    // Assign one, two, four or eight groups per section, using spare Y groups to
+    // cooperatively decode large surfaces. The Y dispatch size is a power of two.
+    int sectionBits = findMSB(visible - 1u) + 1;
+    uint split = uint(clamp(findMSB(gl_NumWorkGroups.y) - sectionBits, 0, 3));
+    uint firstSection = gl_WorkGroupID.y >> split;
+    uint sectionStride = gl_NumWorkGroups.y >> split;
+    uint laneGroup = gl_WorkGroupID.y & ((1u << split) - 1u);
+    uint firstQuad = laneGroup * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    uint quadStride = gl_WorkGroupSize.x << split;
+    if (firstSection >= visible) {
+        return;
+    }
+    uint regionId = regionInput[slot].z;
     vec2 screenSize = vec2(cameraPosAndPad.w, float(cameraBlockPosAndPad.w));
     GeoRef geo = GeoRef(geoAddr[slot]);
-    uint lane = gl_LocalInvocationID.x;
 
-    for (uint i = 0u; i < visible; i++) {
-        uint sectionId = compactSections[slot * REGION_SIZE + i];
+    for (uint i = firstSection; i < visible; i += sectionStride) {
+        uint sectionId = compactSections[sectionBase + 1u + i];
         SectionFields f = decodeSection(regionId, sectionId);
         uint quadCount = f.totalVerts >> 2u;
         float fade = translucentVis[regionId * REGION_SIZE + sectionId];
         vec3 sectionOriginBlocks = vec3(sectionChunkOrigin(regionInput[slot], sectionId) * 16 - cameraBlockPosAndPad.xyz) - cameraPosAndPad.xyz;
 
-        for (uint q = lane; q < quadCount; q += 256u) {
+        for (uint q = firstQuad; q < quadCount; q += quadStride) {
             uint quadVertexBase = f.baseVertex + q * 4u;
 
-            vec3 pos[4];
-            vec4 col[4];
-            uint uvw[4];
+            CachedVert quad[4];
             vec2 smin = vec2(1e30);
             vec2 smax = vec2(-1e30);
             bool behind = false;
             for (uint k = 0u; k < 4u; k++) {
                 Vertex vert = geo.verts[quadVertexBase + k];
                 vec3 p = decodeVertexPosition(vert) + sectionOriginBlocks;
-                pos[k] = p;
-                uvw[k] = vert.uv;
-                col[k] = unpackUnorm4x8(vert.color) * textureLod(Sampler2, decodeLightUV(vert), 0.0);
+                vec4 color = unpackUnorm4x8(vert.color) * textureLod(Sampler2, decodeLightUV(vert), 0.0);
+                quad[k] = CachedVert(p.x, p.y, p.z, vert.uv, packHalf2x16(color.rg), packHalf2x16(color.ba));
 
                 vec4 clip = viewProjection * vec4(p, 1.0);
                 if (clip.w <= 0.0) {
@@ -97,11 +104,26 @@ void main() {
             }
 
             const float bias = 0.01;
-            if (!behind && screenSize.x > 0.0 && all(equal(round(smin - bias), round(smax + bias)))) {
+            bool culled = !behind && screenSize.x > 0.0 && all(equal(round(smin - bias), round(smax + bias)));
+            uvec4 kept = subgroupBallot(!culled);
+            uint count = subgroupBallotBitCount(kept);
+            if (count == 0u) {
                 continue;
             }
 
-            uint outQuad = atomicAdd(drawQuadCount, 1u);
+            // Reserve a contiguous range in lane order. Reservations can finish out of order,
+            // so the furthest end determines the indirect draw size for every OIT pass.
+            uint base = 0u;
+            if (subgroupElect()) {
+                base = atomicAdd(drawQuadCount, count);
+                atomicMax(groupCountX, (base + count + QUADS_PER_MESH_WG - 1u) / QUADS_PER_MESH_WG);
+            }
+            base = subgroupBroadcastFirst(base);
+            if (culled) {
+                continue;
+            }
+
+            uint outQuad = base + subgroupBallotExclusiveBitCount(kept);
             quadFade[outQuad] = fade;
             #ifdef _FLW_TERRAIN_RECEIVER_DATA
             ReceiverRef receivers = ReceiverRef(receiverAddr[slot]);
@@ -112,8 +134,7 @@ void main() {
             quadReceiver[outQuad] = receiver;
             #endif
             for (uint k = 0u; k < 4u; k++) {
-                cachedVerts[outQuad * 4u + k] = CachedVert(pos[k].x, pos[k].y, pos[k].z, uvw[k],
-                        packHalf2x16(col[k].rg), packHalf2x16(col[k].ba));
+                cachedVerts[outQuad * 4u + k] = quad[k];
             }
         }
     }

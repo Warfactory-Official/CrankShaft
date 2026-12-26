@@ -16,21 +16,20 @@ import org.lwjgl.system.MemoryStack;
 /**
  * State borrowed while a far surface is submitted inside a host's GL pass.
  */
-public final class FarIrisState implements AutoCloseable {
-    private static final int[] NO_UNITS = new int[0];
-    private final int program = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
-    private final int framebuffer = GL11C.glGetInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING);
-    private final int vertexArray = GL11C.glGetInteger(GL30C.GL_VERTEX_ARRAY_BINDING);
-    private final int indirect = GL11C.glGetInteger(GL40C.GL_DRAW_INDIRECT_BUFFER_BINDING);
-    private final int activeTexture = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
-    private final int storage = GL11C.glGetInteger(GL43C.GL_SHADER_STORAGE_BUFFER_BINDING);
+final class FarIrisState implements AutoCloseable {
+    private int program;
+    private int framebuffer;
+    private int vertexArray;
+    private int indirect;
+    private int activeTexture;
+    private int storage;
     private final int[] viewport = new int[4];
-    private final boolean depth = GL11C.glIsEnabled(GL11C.GL_DEPTH_TEST);
-    private final boolean depthMask = GL11C.glGetBoolean(GL11C.GL_DEPTH_WRITEMASK);
-    private final int depthFunc = GL11C.glGetInteger(GL11C.GL_DEPTH_FUNC);
-    private final boolean stencil = GL11C.glIsEnabled(GL11C.GL_STENCIL_TEST);
-    private final boolean cull = GL11C.glIsEnabled(GL11C.GL_CULL_FACE);
-    private final boolean scissor = GL11C.glIsEnabled(GL11C.GL_SCISSOR_TEST);
+    private boolean depth;
+    private boolean depthMask;
+    private int depthFunc;
+    private boolean stencil;
+    private boolean cull;
+    private boolean scissor;
     private final int[] ssbos;
     private final int[] storageBindings;
     private final long[] storageStarts;
@@ -41,9 +40,9 @@ public final class FarIrisState implements AutoCloseable {
     private final int[] bufferTextures;
     private final int[] samplers;
     private final boolean[] blends;
-    private final boolean[][] colors;
+    private final int[] colors;
 
-    private FarIrisState(int[] units, int[] bufferTextureUnits, int targets, int[] storageBindings) {
+    FarIrisState(int[] units, int[] bufferTextureUnits, int targets, int[] storageBindings) {
         this.units = units;
         this.bufferTextureUnits = bufferTextureUnits;
         this.storageBindings = storageBindings;
@@ -54,6 +53,24 @@ public final class FarIrisState implements AutoCloseable {
         textures = new int[units.length];
         bufferTextures = new int[bufferTextureUnits.length];
         samplers = new int[units.length];
+        blends = new boolean[targets];
+        colors = new int[targets];
+    }
+
+    // Each far program submits its main and LoD draws serially on the render thread.
+    FarIrisState capture() {
+        program = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
+        framebuffer = GL11C.glGetInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING);
+        vertexArray = GL11C.glGetInteger(GL30C.GL_VERTEX_ARRAY_BINDING);
+        indirect = GL11C.glGetInteger(GL40C.GL_DRAW_INDIRECT_BUFFER_BINDING);
+        activeTexture = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
+        storage = GL11C.glGetInteger(GL43C.GL_SHADER_STORAGE_BUFFER_BINDING);
+        depth = GL11C.glIsEnabled(GL11C.GL_DEPTH_TEST);
+        depthMask = GL11C.glGetBoolean(GL11C.GL_DEPTH_WRITEMASK);
+        depthFunc = GL11C.glGetInteger(GL11C.GL_DEPTH_FUNC);
+        stencil = GL11C.glIsEnabled(GL11C.GL_STENCIL_TEST);
+        cull = GL11C.glIsEnabled(GL11C.GL_CULL_FACE);
+        scissor = GL11C.glIsEnabled(GL11C.GL_SCISSOR_TEST);
         GL11C.glGetIntegerv(GL11C.GL_VIEWPORT, viewport);
         for (int i = 0; i < units.length; i++) {
             GlStateManager._activeTexture(GL13C.GL_TEXTURE0 + units[i]);
@@ -71,16 +88,16 @@ public final class FarIrisState implements AutoCloseable {
             if (ssbos[i] != 0) {
                 storageStarts[i] = GL32C.glGetInteger64i(GL43C.GL_SHADER_STORAGE_BUFFER_START, storageBindings[i]);
                 storageSizes[i] = GL32C.glGetInteger64i(GL43C.GL_SHADER_STORAGE_BUFFER_SIZE, storageBindings[i]);
+            } else {
+                storageSizes[i] = 0;
             }
         }
-        blends = new boolean[targets];
-        colors = new boolean[targets][4];
-        for (int i = 0; i < targets; i++) {
-            blends[i] = GL30C.glIsEnabledi(GL11C.GL_BLEND, i);
-            try (var stack = MemoryStack.stackPush()) {
-                var mask = stack.malloc(4);
+        try (var stack = MemoryStack.stackPush()) {
+            var mask = stack.malloc(4);
+            for (int i = 0; i < blends.length; i++) {
+                blends[i] = GL30C.glIsEnabledi(GL11C.GL_BLEND, i);
                 GL30C.glGetBooleani_v(GL11C.GL_COLOR_WRITEMASK, i, mask);
-                for (int j = 0; j < 4; j++) colors[i][j] = mask.get(j) != 0;
+                colors[i] = mask.get(0) | mask.get(1) << 1 | mask.get(2) << 2 | mask.get(3) << 3;
             }
         }
         GlStateManager._glUseProgram(program);
@@ -92,22 +109,9 @@ public final class FarIrisState implements AutoCloseable {
         scissor(scissor);
         for (int i = 0; i < blends.length; i++) {
             blend(i, blends[i]);
-            GlStateManager._colorMask(i, colorMask(colors[i]));
+            GlStateManager._colorMask(i, colors[i]);
         }
-    }
-
-    /**
-     * Borrows the named 2D texture/sampler units and storage bindings until close, on the render thread.
-     */
-    public static FarIrisState capture(int[] units, int targets, int... storageBindings) {
-        return new FarIrisState(units, NO_UNITS, targets, storageBindings);
-    }
-
-    /**
-     * Borrows 2D texture/sampler units, additional buffer-texture units and storage bindings until close. Render thread.
-     */
-    public static FarIrisState capture(int[] units, int[] bufferTextureUnits, int targets, int... storageBindings) {
-        return new FarIrisState(units, bufferTextureUnits, targets, storageBindings);
+        return this;
     }
 
     @Override
@@ -148,12 +152,8 @@ public final class FarIrisState implements AutoCloseable {
         scissor(scissor);
         for (int i = 0; i < blends.length; i++) {
             blend(i, blends[i]);
-            GlStateManager._colorMask(i, colorMask(colors[i]));
+            GlStateManager._colorMask(i, colors[i]);
         }
-    }
-
-    private static int colorMask(boolean[] mask) {
-        return (mask[0] ? 1 : 0) | (mask[1] ? 2 : 0) | (mask[2] ? 4 : 0) | (mask[3] ? 8 : 0);
     }
 
     private static void depth(boolean enabled) {

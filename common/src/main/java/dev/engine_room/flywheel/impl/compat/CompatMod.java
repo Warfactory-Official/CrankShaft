@@ -1,6 +1,6 @@
 package dev.engine_room.flywheel.impl.compat;
 
-import dev.engine_room.flywheel.impl.FlwImplXplat;
+import dev.engine_room.flywheel.impl.MixinMods;
 
 // 26.2: Sodium ships native NeoForge support; Embeddium fork is obsolete.
 public enum CompatMod {
@@ -19,6 +19,6 @@ public enum CompatMod {
 
     CompatMod(String modId) {
         id = modId;
-        isLoaded = FlwImplXplat.INSTANCE.isModLoaded(modId);
+        isLoaded = MixinMods.loaded(modId);
     }
 }

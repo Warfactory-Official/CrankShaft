@@ -16,7 +16,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.joml.Vector3f;
 import org.jspecify.annotations.Nullable;
 
-// Item variant of FabricMeshEmitter: consumes raw BakedQuads with a full display-space transform + a flat per-quad
+// Item variant of MeshEmitter: consumes raw BakedQuads with a full display-space transform + a flat per-quad
 // tint. Vanilla's (Fabric) BakedQuad has no bakedColors(), so the flat tint is used alone (no baked-shade multiply;
 // the NeoForge counterpart multiplies its patched bakedColors()).
 final class ItemMeshEmitter {
@@ -60,7 +60,7 @@ final class ItemMeshEmitter {
     }
 
     void accept(PoseStack.Pose pose, QuadView quad, int tint) {
-        AnimatedSprites.add(FabricMeshEmitter.sprite(quad));
+        AnimatedSprites.add(MeshEmitter.sprite(quad));
         int light = quad.emissive() ? LightCoordsUtil.FULL_BRIGHT : -1;
         for (int vertex = 0; vertex < BakedQuad.VERTEX_COUNT; vertex++) {
             pose.pose().transformPosition(quad.x(vertex), quad.y(vertex), quad.z(vertex), scratchPos);

@@ -1,0 +1,48 @@
+layout(local_size_x = 64) in;
+
+#ifndef _FLW_NO_PAGES
+// The page descriptors of indirect/cull.glsl.
+layout(std430, binding = 1) restrict buffer _FlwPages {
+    uvec4 _flw_pages[];
+};
+#endif
+
+#ifdef _FLW_BLOCK_HISTORY
+// Two sets of a bit per unit of the object buffer, at the first unit of an instance: it was drawn last frame and may
+// have been written since, and, from the word in the third argument on, it was not drawn last frame.
+layout(std430, binding = 2) restrict buffer _FlwMovedInstances {
+    uint _flw_movedInstances[];
+};
+#endif
+
+// Arguments: list, pages, first word of the second set. Per page five uints: the addresses of its visibility word and of
+// last frame's, 0 where slots stand for nothing across frames; its descriptor; its first word in the first set; its
+// instances' stride in units.
+void main() {
+    uint page = gl_GlobalInvocationID.x;
+    if (page >= flw_arg(1u)) {
+        return;
+    }
+    uint entry = flw_arg(0u) + page * 5u;
+    uint visible = flw_heap[flw_heap[entry]];
+    #ifndef _FLW_NO_PAGES
+    _flw_pages[flw_heap[entry + 2u]].y = visible;
+    #endif
+
+    #ifdef _FLW_BLOCK_HISTORY
+    uint previous = 0u;
+    uint past = flw_heap[entry + 1u];
+    if (past != 0u) {
+        previous = flw_heap[past];
+        flw_heap[past] = visible;
+    }
+    uint first = flw_heap[entry + 3u];
+    uint stride = flw_heap[entry + 4u];
+    for (uint slots = visible; slots != 0u; slots &= slots - 1u) {
+        uint slot = uint(findLSB(slots));
+        uint bit = slot * stride;
+        uint word = first + (bit >> 5u) + ((previous & 1u << slot) != 0u ? 0u : flw_arg(2u));
+        _flw_movedInstances[word] |= 1u << (bit & 31u);
+    }
+    #endif
+}

@@ -7,7 +7,6 @@ import dev.engine_room.flywheel.impl.compat.EntityFeatureCompat;
 import dev.engine_room.flywheel.lib.instance.InstanceTypes;
 import dev.engine_room.flywheel.lib.instance.TransformedInstance;
 import dev.engine_room.flywheel.lib.model.Models;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import dev.engine_room.flywheel.lib.visual.component.NameTagComponent;
 import dev.engine_room.flywheel.lib.visual.component.ShadowComponent;
@@ -23,7 +22,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 
-public class ItemDisplayVisual extends AbstractEntityVisual<Display.ItemDisplay> implements SimpleDynamicVisual {
+public class ItemDisplayVisual extends VanillinEntityVisual<Display.ItemDisplay> implements SimpleDynamicVisual {
     private final TransformedInstance instance;
     private final ShadowComponent shadowComponent;
     private final NameTagComponent nameTagComponent;
@@ -82,7 +81,7 @@ public class ItemDisplayVisual extends AbstractEntityVisual<Display.ItemDisplay>
         if (isFirstPersonCameraEntity() || renderState == null || !shouldVisualize(entity)) {
             instance.setVisible(false);
             slot.delete();
-            shadowComponent.radius(0.0f);
+            shadowComponent.radius(0.0f).beginFrame(ctx);
             nameTagComponent.delete();
             return;
         }

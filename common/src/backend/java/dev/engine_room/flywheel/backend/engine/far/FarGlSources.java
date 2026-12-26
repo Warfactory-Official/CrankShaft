@@ -99,8 +99,7 @@ public final class FarGlSources {
         bindLayerView(program, view);
         if (batch.material().backfaceCulling()) GlStateOps._enableCull();
         else GlStateOps._disableCull();
-        var frame = store.frameBlocks();
-        for (int block = 0; block < frame.length; block++) bindUniform(block, frame[block]);
+        for (int block = 0; block < 4; block++) bindUniform(block, store.frameBlock(block));
         bindStorage(1, batch.objectBuffer());
         bindStorage(2, batch.indexBufferTable());
         bindStorage(4, batch.drawBuffer());

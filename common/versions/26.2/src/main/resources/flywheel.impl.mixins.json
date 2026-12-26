@@ -6,6 +6,7 @@
     "LevelRenderStateMixin",
     "MixinChunkSectionsToRender",
     "ShaderManagerMixin",
-    "VulkanShaderInputMixin"
+    "VulkanShaderInputMixin",
+    "WeatherEffectRendererMixin"
   ]
 }

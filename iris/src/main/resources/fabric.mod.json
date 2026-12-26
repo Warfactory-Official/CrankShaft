@@ -10,6 +10,7 @@
     "flywheel.iris.mixins.json"
   ],
   "depends": {
+    "fabricloader": "${fabric_loader_range}",
     "minecraft": "${minecraft_fabric_range}"
   },
   "breaks": {

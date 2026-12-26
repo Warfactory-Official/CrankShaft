@@ -13,6 +13,8 @@ import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
 import dev.engine_room.flywheel.backend.vk.VkCmd;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.buffer.VkBuffer;
+import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout;
+import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorWriter;
 import dev.engine_room.flywheel.backend.vk.shader.VkComputePipeline;
 #if MC >= 26.4
 import dev.engine_room.flywheel.backend.vk.shader.VkGraphicsPipeline;
@@ -37,7 +39,7 @@ import java.util.List;
  */
 public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
     public VkMeshVisualDrawManager(VkPrograms programs) {
-        super(programs);
+        super(programs, programs.meshHeap());
     }
 
     private static void pushMeshVisualConstants(VkCommandBuffer cmd, VkMeshPipeline pipeline, MeshVisualInputs in,
@@ -90,6 +92,11 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
     }
 
     @Override
+    boolean ordersSortedBlocks() {
+        return false;
+    }
+
+    @Override
     int meshVisualDstStageBits() {
         return EXTMeshShader.VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | EXTMeshShader.VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
     }
@@ -102,7 +109,7 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
                     MeshVisualShaders.FRAME_UBO_BYTES);
         }
         long framePtr = fs.meshVisualModelView.mappedAddress();
-        renderModelView.get(0, MemoryUtil.memByteBuffer(framePtr, 64));
+        renderModelView.getToAddress(framePtr);
         MemoryUtil.memPutFloat(framePtr + 64L, (float) ((double) (System.nanoTime() / 1000000L) / 1000.0));
         MemoryUtil.memPutFloat(framePtr + 68L, Minecraft.getInstance().options.glintSpeed()
                                                                               .get()
@@ -161,7 +168,9 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
                 mvUbo);
     }
 
-    private void writeMeshVisualCommon(FrameSet fs, MeshVisualInputs in, long pyramidSampler) {
+    private void writeMeshVisualCommon(FrameSet fs, VkDescriptorLayout layout, MeshVisualInputs in,
+                                       long pyramidSampler) {
+        writeHeap(layout, BufferBindings.HEAP_DRAW);
         writer.storage(1, objectStorage.objectBuffer())
               .storage(2, fs.indexTable)
               .storage(4, fs.draw)
@@ -194,6 +203,7 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
 
         boolean bindless = VkPrograms.bindlessTexturesEnabled();
         materialState.begin();
+        VkDescriptorLayout bound = null;
 
         for (MeshDrawRun multiDraw : meshMultiDraws) {
             Material material = multiDraw.material();
@@ -207,18 +217,21 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
             long handle = pipeline.variant(#if MC >= 26.4 target #else null #endif, DepthState.draw(material));
             if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.draw(cmd, material);
-            if (!bindless) {
-                writeAtlasTrio(textureManager, material.texture(), VkContext.sampler(MaterialSamplers.get(material)),
-                        overlayView, overlaySampler, lightmapView);
+            if (!VkDescriptorWriter.reuseBindless(cmd, bound, pipeline.layout())) {
+                if (!bindless) {
+                    writeAtlasTrio(textureManager, material.texture(), VkContext.sampler(MaterialSamplers.get(material)),
+                            overlayView, overlaySampler, lightmapView);
+                }
+                writeMeshVisualCommon(fs, pipeline.layout(), in, pyramidSampler);
+                writeLight(fs);
+                writer.uniform(16, projection)
+                      .uniform(17, dynamicTransforms)
+                      .uniform(18, fog)
+                      .uniform(19, lights)
+                      .uniform(22, renderOriginSlice);
+                bound = pipeline.layout();
+                writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, bound);
             }
-            writeMeshVisualCommon(fs, in, pyramidSampler);
-            writeLight(fs);
-            writer.uniform(16, projection)
-                  .uniform(17, dynamicTransforms)
-                  .uniform(18, fog)
-                  .uniform(19, lights)
-                  .uniform(22, renderOriginSlice);
-            writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             drawCovered(cmd, pipeline, in, multiDraw, selection.generation());
         }
     }
@@ -239,6 +252,7 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
         boolean needsColor = mode != OitMode.DEPTH_RANGE;
         boolean bindless = VkPrograms.bindlessTexturesEnabled();
         materialState.begin();
+        VkDescriptorLayout bound = null;
 
         for (MeshDrawRun multiDraw : draws) {
             var selection = meshVisualPipelines().oitPipeline(multiDraw.type(), multiDraw.material(),
@@ -251,27 +265,30 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
             long handle = oitPipeline(pipeline, DepthState.undepthed(multiDraw.material()));
             if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.producer(cmd, multiDraw.material());
-            writeMeshVisualCommon(fs, in, pyramidSampler);
-            writer.uniform(16, f.projection()).uniform(17, f.dynamicTransforms()).uniform(22, f.renderOriginSlice());
-            if (needsColor) {
-                Material material = multiDraw.material();
-                if (!bindless) {
-                    writeAtlasTrio(f.textureManager(), material.texture(),
-                            VkContext.sampler(MaterialSamplers.get(material)),
-                            f.overlayView(), f.overlaySampler(), f.lightmapView());
-                    #if MC < 26.4
-                    writer.sampler(15, f.blueNoiseView(), f.blueNoiseSampler());
+            if (!VkDescriptorWriter.reuseBindless(cmd, bound, pipeline.layout())) {
+                writeMeshVisualCommon(fs, pipeline.layout(), in, pyramidSampler);
+                writer.uniform(16, f.projection()).uniform(17, f.dynamicTransforms()).uniform(22, f.renderOriginSlice());
+                if (needsColor) {
+                    Material material = multiDraw.material();
+                    if (!bindless) {
+                        writeAtlasTrio(f.textureManager(), material.texture(),
+                                VkContext.sampler(MaterialSamplers.get(material)),
+                                f.overlayView(), f.overlaySampler(), f.lightmapView());
+                        #if MC < 26.4
+                        writer.sampler(15, f.blueNoiseView(), f.blueNoiseSampler());
+                        #endif
+                    }
+                    writeLight(fs);
+                    writer.uniform(18, f.fog()).uniform(19, f.lights());
+                    #if MC >= 26.4
+                    VkNativeOitPass.writeInputs(writer, mode);
+                    #else
+                    VkWaveletOitChain.writeOitReads(writer, f, mode, folded);
                     #endif
                 }
-                writeLight(fs);
-                writer.uniform(18, f.fog()).uniform(19, f.lights());
-                #if MC >= 26.4
-                VkNativeOitPass.writeInputs(writer, mode);
-                #else
-                VkWaveletOitChain.writeOitReads(writer, f, mode, folded);
-                #endif
+                bound = pipeline.layout();
+                writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, bound);
             }
-            writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             drawCovered(cmd, pipeline, in, multiDraw, selection.generation());
         }
     }
@@ -284,8 +301,8 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
 
     @Override
     void drawMlabEmissionGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
-                                  VkMlabBuffers mlab #if MC < 26.3 , Runnable layers #endif) {
-        drawMlabGeometry(oitMode, cmd, f, mlab, meshOitAdditiveMultiDraws #if MC < 26.3 , layers #endif);
+                                  VkMlabBuffers mlab, Runnable reads) {
+        drawMlabGeometry(oitMode, cmd, f, mlab, meshOitAdditiveMultiDraws #if MC < 26.3 , reads #endif);
     }
 
     private void drawMlabGeometry(OitInsertMode oitMode, VkCommandBuffer cmd, VkOitRenderer.OitFrame f,
@@ -302,6 +319,7 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
         long pyramidSampler = VkContext.sampler(RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
         boolean bindless = VkPrograms.bindlessTexturesEnabled();
         materialState.begin();
+        VkDescriptorLayout bound = null;
 
         for (MeshDrawRun multiDraw : draws) {
             var selection = meshVisualPipelines().mlabPipeline(multiDraw.type(), multiDraw.material(),
@@ -314,21 +332,24 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
             long handle = oitPipeline(pipeline, DepthState.undepthed(multiDraw.material()));
             if (materialState.rebind(handle)) VK10.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, handle);
             materialState.producer(cmd, multiDraw.material());
-            writeMeshVisualCommon(fs, in, pyramidSampler);
-            writer.uniform(16, f.projection()).uniform(17, f.dynamicTransforms());
-            Material material = multiDraw.material();
-            if (!bindless) {
-                writeAtlasTrio(f.textureManager(), material.texture(),
-                        VkContext.sampler(MaterialSamplers.get(material)),
-                        f.overlayView(), f.overlaySampler(), f.lightmapView());
+            if (!VkDescriptorWriter.reuseBindless(cmd, bound, pipeline.layout())) {
+                writeMeshVisualCommon(fs, pipeline.layout(), in, pyramidSampler);
+                writer.uniform(16, f.projection()).uniform(17, f.dynamicTransforms());
+                Material material = multiDraw.material();
+                if (!bindless) {
+                    writeAtlasTrio(f.textureManager(), material.texture(),
+                            VkContext.sampler(MaterialSamplers.get(material)),
+                            f.overlayView(), f.overlaySampler(), f.lightmapView());
+                }
+                writeLight(fs);
+                writer.uniform(18, f.fog()).uniform(19, f.lights()).uniform(22, f.renderOriginSlice());
+                mlab.bind(writer);
+                #if MC < 26.3
+                if (layers != null) layers.run();
+                #endif
+                bound = pipeline.layout();
+                writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, bound);
             }
-            writeLight(fs);
-            writer.uniform(18, f.fog()).uniform(19, f.lights()).uniform(22, f.renderOriginSlice());
-            mlab.bind(writer);
-            #if MC < 26.3
-            if (layers != null) layers.run();
-            #endif
-            writer.flush(cmd, VK10.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout());
             drawCovered(cmd, pipeline, in, multiDraw, selection.generation());
         }
     }
@@ -358,6 +379,7 @@ public final class VkMeshVisualDrawManager extends VkIndirectDrawManager {
 
         Material material = draw.material();
         writer.storage(1, cf.objectBuffer());
+        writeHeap(pipeline.layout(), BufferBindings.HEAP_DRAW);
         writeLight(fs);
         writeAtlasTrio(cf.tm(), material.texture(), VkContext.sampler(MaterialSamplers.get(material)),
                 cf.overlayView(), cf.loSampler(), cf.lightmapView());

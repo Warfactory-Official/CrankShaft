@@ -18,6 +18,7 @@ public record ProgramGeneration(int types, int cutouts, int fogs) {
     public static final ProgramGeneration UNBOUNDED = new ProgramGeneration(Integer.MAX_VALUE, Integer.MAX_VALUE,
             Integer.MAX_VALUE);
     private static ProgramGeneration current = NONE;
+    private static ProgramGeneration currentMaterials = new ProgramGeneration(Integer.MAX_VALUE, 0, 0);
 
     /**
      * Render thread.
@@ -27,8 +28,13 @@ public record ProgramGeneration(int types, int cutouts, int fogs) {
         int cutouts = MaterialShaderIndices.cutoutSources().all().size();
         int fogs = MaterialShaderIndices.fogSources().all().size();
         ProgramGeneration last = current;
-        if (last.types != types || last.cutouts != cutouts || last.fogs != fogs) {
-            current = last = new ProgramGeneration(types, cutouts, fogs);
+        boolean materialsChanged = last.cutouts != cutouts || last.fogs != fogs;
+        if (materialsChanged) {
+            currentMaterials = new ProgramGeneration(Integer.MAX_VALUE, cutouts, fogs);
+        }
+        if (last.types != types || materialsChanged) {
+            last = new ProgramGeneration(types, cutouts, fogs);
+            current = last;
         }
         return last;
     }
@@ -45,13 +51,15 @@ public record ProgramGeneration(int types, int cutouts, int fogs) {
     }
 
     public ProgramGeneration min(ProgramGeneration other) {
-        if (types <= other.types && cutouts <= other.cutouts && fogs <= other.fogs) return this;
+        if (other.covers(this)) return this;
+        if (covers(other)) return other;
         return new ProgramGeneration(Math.min(types, other.types), Math.min(cutouts, other.cutouts),
                 Math.min(fogs, other.fogs));
     }
 
     public ProgramGeneration max(ProgramGeneration other) {
-        if (other.types <= types && other.cutouts <= cutouts && other.fogs <= fogs) return this;
+        if (covers(other)) return this;
+        if (other.covers(this)) return other;
         return new ProgramGeneration(Math.max(types, other.types), Math.max(cutouts, other.cutouts),
                 Math.max(fogs, other.fogs));
     }
@@ -60,6 +68,8 @@ public record ProgramGeneration(int types, int cutouts, int fogs) {
      * The material registries alone, for programs compiled per instance type.
      */
     public ProgramGeneration materials() {
+        var material = currentMaterials;
+        if (material.cutouts == cutouts && material.fogs == fogs) return material;
         return new ProgramGeneration(Integer.MAX_VALUE, cutouts, fogs);
     }
 
@@ -67,6 +77,10 @@ public record ProgramGeneration(int types, int cutouts, int fogs) {
      * Also limited to the instance types a cull program covers.
      */
     public ProgramGeneration culledBy(int cullTypes) {
-        return cullTypes >= types ? this : new ProgramGeneration(cullTypes, cutouts, fogs);
+        if (cullTypes >= types) return this;
+        // The published mesh pipeline can still cover an older material generation during an async rebuild.
+        var full = current;
+        if (full.types == cullTypes && full.cutouts == cutouts && full.fogs == fogs) return full;
+        return new ProgramGeneration(cullTypes, cutouts, fogs);
     }
 }

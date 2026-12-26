@@ -12,7 +12,6 @@ import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.lib.model.QuadMesh;
 import dev.engine_room.flywheel.lib.model.SingleMeshModel;
 import dev.engine_room.flywheel.lib.util.AnimatedSprites;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Sheets;
@@ -37,7 +36,7 @@ import org.jspecify.annotations.Nullable;
  * {@code PaintingRenderer} as two instances per 1x1 cell, each lit by its cell's block: the front art sub-rectangle
  * and the back with the outer-border strips that cell owns.
  */
-public final class PaintingVisual extends AbstractEntityVisual<Painting> implements SimpleDynamicVisual {
+public final class PaintingVisual extends VanillinEntityVisual<Painting> implements SimpleDynamicVisual {
     private static final Identifier BACK_SPRITE = Identifier.withDefaultNamespace("back");
     // Entity Texture Features' key for the back sprite.
     private static final Identifier BACK_TEXTURE = Identifier.withDefaultNamespace("textures/painting/back.png");
@@ -82,8 +81,23 @@ public final class PaintingVisual extends AbstractEntityVisual<Painting> impleme
             deleteInstances();
             return;
         }
-        if (isVisible(ctx.frustum())) {
+        if (shouldUpdate(ctx.frustum())) {
             update();
+        }
+    }
+
+    @Override
+    public void onRenderOriginChanged(float partialTick) {
+        super.onRenderOriginChanged(partialTick);
+        if (fronts.length != 0) {
+            positionCells();
+        }
+    }
+
+    @Override
+    protected void setCameraVisible(boolean visible) {
+        if (!visible) {
+            deleteInstances();
         }
     }
 
@@ -117,29 +131,42 @@ public final class PaintingVisual extends AbstractEntityVisual<Painting> impleme
         float du = 1.0F / width;
         float dv = 1.0F / height;
 
-        var origin = renderOrigin();
-        Vec3 pos = entity.position();
-        Matrix4f root = new Matrix4f().translation((float) (pos.x - origin.getX()), (float) (pos.y - origin.getY()),
-                                              (float) (pos.z - origin.getZ()))
-                                      .rotateY((180 - facing.get2DDataValue() * 90) * Mth.DEG_TO_RAD);
-        Matrix4f cell = new Matrix4f();
         for (int segmentY = 0; segmentY < height; segmentY++) {
             for (int segmentX = 0; segmentX < width; segmentX++) {
                 int i = segmentX + segmentY * width;
-                cell.set(root).translate(segmentX - width / 2.0F, segmentY - height / 2.0F, 0.0F);
 
                 float u0 = front.getU(du * (width - segmentX));
                 float u1 = front.getU(du * (width - (segmentX + 1)));
                 float v0 = front.getV(dv * (height - segmentY));
                 float v1 = front.getV(dv * (height - (segmentY + 1)));
                 fronts[i] = instancerProvider().instancer(InstanceTypes.UV_TRANSFORMED, FRONT).createInstance();
-                fronts[i].uvRegion(u0, v0, u1 - u0, v1 - v0).setTransform(cell);
+                fronts[i].uvRegion(u0, v0, u1 - u0, v1 - v0);
 
                 int sides = (segmentY == height - 1 ? TOP : 0) | (segmentY == 0 ? BOTTOM : 0)
                         | (segmentX == width - 1 ? MAX_X : 0) | (segmentX == 0 ? MIN_X : 0);
                 backs[i] = instancerProvider().instancer(InstanceTypes.UV_TRANSFORMED, BACKS[sides]).createInstance();
-                backs[i].uvRegion(back.getU0(), back.getV0(), back.getU1() - back.getU0(), back.getV1() - back.getV0())
-                        .setTransform(cell);
+                backs[i].uvRegion(back.getU0(), back.getV0(), back.getU1() - back.getU0(), back.getV1() - back.getV0());
+            }
+        }
+        positionCells();
+    }
+
+    private void positionCells() {
+        int width = variant.width();
+        int height = variant.height();
+        var origin = renderOrigin();
+        Vec3 pos = entity.position();
+        Matrix4f root = new Matrix4f().translation((float) (pos.x - origin.getX()), (float) (pos.y - origin.getY()),
+                                              (float) (pos.z - origin.getZ()))
+                                      .rotateY((180 - direction.get2DDataValue() * 90) * Mth.DEG_TO_RAD);
+        Matrix4f cell = new Matrix4f();
+        for (int segmentY = 0; segmentY < height; segmentY++) {
+            for (int segmentX = 0; segmentX < width; segmentX++) {
+                int i = segmentX + segmentY * width;
+                cell.set(root).translate(segmentX - width / 2.0F, segmentY - height / 2.0F, 0.0F);
+                fronts[i].setTransform(cell);
+                backs[i].setTransform(cell);
+                // updateLight publishes the new placement even when the light value stays the same.
                 lights[i] = -1;
             }
         }
@@ -179,6 +206,7 @@ public final class PaintingVisual extends AbstractEntityVisual<Painting> impleme
     }
 
     private void deleteInstances() {
+        variant = null;
         for (UvTransformedInstance instance : fronts) {
             instance.delete();
         }

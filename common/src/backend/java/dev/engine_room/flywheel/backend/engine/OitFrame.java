@@ -11,8 +11,6 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.engine_room.flywheel.backend.engine.indirect.OitFramebuffer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureManager;
-import org.joml.Matrix4f;
-import org.joml.Matrix4fc;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -27,11 +25,11 @@ public record OitFrame(CommandEncoder encoder, @Nullable GpuBuffer vertexBuffer,
      * Resizes {@code framebuffer} to the main target (allocating the wavelet chain targets), then
      * {@link #capture captures} the frame-constant handles.
      */
-    public static OitFrame prepare(OitFramebuffer framebuffer, Matrix4fc renderModelView,
+    public static OitFrame prepare(OitFramebuffer framebuffer, GpuBufferSlice dynamicTransforms,
                                    @Nullable GpuBuffer vertexBuffer, @Nullable GpuBuffer indexBuffer,
                                    GpuTextureView blueNoiseView) {
         framebuffer.prepare();
-        return capture(renderModelView, vertexBuffer, indexBuffer, blueNoiseView);
+        return capture(dynamicTransforms, vertexBuffer, indexBuffer, blueNoiseView);
     }
 
     /**
@@ -40,12 +38,10 @@ public record OitFrame(CommandEncoder encoder, @Nullable GpuBuffer vertexBuffer,
      * {@code blueNoiseView} means the caller's producers read no blue noise; the lightmap view fills the
      * record's non-null slot as a never-sampled placeholder.
      */
-    public static OitFrame capture(Matrix4fc renderModelView, @Nullable GpuBuffer vertexBuffer,
+    public static OitFrame capture(GpuBufferSlice dynamicTransforms, @Nullable GpuBuffer vertexBuffer,
                                    @Nullable GpuBuffer indexBuffer, @Nullable GpuTextureView blueNoiseView) {
         CommandEncoder encoder = RenderSystem.getDevice()
                                              .createCommandEncoder();
-        GpuBufferSlice dynamicTransforms = RenderSystem.getDynamicUniforms()
-                                                       .writeTransform(new Matrix4f(renderModelView));
 
         GpuSampler loSampler = RenderSystem.getSamplerCache()
                                            .getClampToEdge(FilterMode.LINEAR);

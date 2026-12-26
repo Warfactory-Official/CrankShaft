@@ -95,9 +95,7 @@ public final class FarHostOit implements AutoCloseable {
     private final IntOpenHashSet pack2d = new IntOpenHashSet(new int[]{0, 1, 2, 8, 9});
     private final IntOpenHashSet packArrays = new IntOpenHashSet();
     private final Map<Integer, IntOpenHashSet> packExtras = new HashMap<>();
-    private FarGlState.TextureBindings[] extraTextureBindings = new FarGlState.TextureBindings[0];
-    private int[] textureUnits = new int[0];
-    private int[] arrayTextureUnits = new int[0];
+    private FarGlState glState;
     private int scopeTextureBase = -1;
 
     private FarHostOit(String label, int[] buffers, BlendMode[] blends, ContractProperties properties) {
@@ -320,13 +318,15 @@ public final class FarHostOit implements AutoCloseable {
         }
         twoD.add(0);
         for (int slot = 0; slot < buffers.length; slot++) twoD.add(sets + 1 + slot);
-        textureUnits = twoD.toIntArray();
-        arrayTextureUnits = arrays.toIntArray();
+        int[] textureUnits = twoD.toIntArray();
+        int[] arrayTextureUnits = arrays.toIntArray();
         Arrays.sort(textureUnits);
         Arrays.sort(arrayTextureUnits);
-        extraTextureBindings = packExtras.entrySet().stream().map(entry -> new FarGlState.TextureBindings(
-                                                 entry.getKey(), bindingQuery(entry.getKey()), entry.getValue().toIntArray()))
-                                         .toArray(FarGlState.TextureBindings[]::new);
+        var extraTextureBindings = packExtras.entrySet().stream()
+                .map(entry -> new FarGlState.TextureBindings(entry.getKey(), bindingQuery(entry.getKey()),
+                        entry.getValue().toIntArray()))
+                .toArray(FarGlState.TextureBindings[]::new);
+        glState = new FarGlState(textureUnits, arrayTextureUnits, extraTextureBindings);
         scopeTextureBase = base;
     }
 
@@ -390,7 +390,7 @@ public final class FarHostOit implements AutoCloseable {
             library.appendComponent(new RawSource("host OIT equations",
                     FlwPrograms.SOURCES.get(GuestOitCodegen.LIBRARY).source()));
             var producer = parser.parseTranslationUnit(root, GuestShaders.PARSE_HEADER
-                    + GuestOitCodegen.producer(new GuestShaders.OitSpec(OitPass.values()[producerPass],
+                    + GuestOitCodegen.producer(new GuestShaders.OitSpec(OitPass.VALUES[producerPass],
                     properties.oit(false), buffers, false), demoted.outputs()));
             // Macro declarations belong to the translation unit, not its child nodes: expand before grafting them.
             var declarations = parser.parseTranslationUnit(root,
@@ -413,7 +413,7 @@ public final class FarHostOit implements AutoCloseable {
                        int nativeFramebuffer, IntUnaryOperator nativeColor,
                        Runnable replayNativeWater, Runnable drawRetained, Runnable bindNativeTarget) {
         scope(textureBase);
-        try (var _ = FarGlState.capture(textureUnits, arrayTextureUnits, extraTextureBindings)) {
+        try (var _ = glState.borrow()) {
             this.width = width;
             this.height = height;
             this.zeroToOne = zeroToOne;

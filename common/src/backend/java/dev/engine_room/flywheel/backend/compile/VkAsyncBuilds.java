@@ -164,6 +164,19 @@ public final class VkAsyncBuilds {
             return published;
         }
 
+        /**
+         * The built result, waited for on the render thread if no {@link #poll} published it; null for a failure a poll
+         * threw.
+         */
+        @Nullable T await() {
+            if (published == null && !released) {
+                PENDING.remove(this);
+                RuntimeException failure = complete();
+                if (failure != null) throw failure;
+            }
+            return published;
+        }
+
         private @Nullable RuntimeException complete() {
             try {
                 T value = future.join();
@@ -179,7 +192,7 @@ public final class VkAsyncBuilds {
             }
         }
 
-        private void release() {
+        void release() {
             released = true;
             if (published != null) {
                 destroy.accept(published);

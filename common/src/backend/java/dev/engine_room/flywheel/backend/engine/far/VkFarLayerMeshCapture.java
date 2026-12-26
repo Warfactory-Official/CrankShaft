@@ -65,15 +65,14 @@ final class VkFarLayerMeshCapture extends FarLayerMeshCapture {
 
     @Override
     public boolean ready(FarStore store) {
-        boolean[] ready = {drawReady()};
+        boolean sliceReady = drawReady();
         var pipelines = VkPrograms.get().farPipelines();
         var smoothness = BackendConfig.INSTANCE.lightSmoothness();
-        store.forEachTranslucentMaterial(material -> {
-            var generation = new ProgramGeneration[1];
-            var capture = pipelines.irisMeshCapture(material, smoothness, generation);
-            ready[0] &= capture != null && generation[0].covers(ProgramGeneration.current());
+        boolean meshesReady = store.prepareTranslucentMaterials(material -> {
+            var capture = pipelines.irisMeshCapture(material, smoothness);
+            return capture != null && capture.generation().covers(ProgramGeneration.current());
         });
-        return ready[0];
+        return sliceReady && meshesReady;
     }
 
     @Override
@@ -81,10 +80,9 @@ final class VkFarLayerMeshCapture extends FarLayerMeshCapture {
                    Consumer<FarLayerCapture.Window> shade) {
         if (batch.primitiveCount() == 0 || batch.maximumInstances() == 0) return;
         var material = batch.material();
-        var generation = new ProgramGeneration[1];
-        var built = VkPrograms.get().farPipelines().irisMeshCapture(material, BackendConfig.INSTANCE.lightSmoothness(),
-                generation);
-        if (built == null || !generation[0].covers(batch.required())) return;
+        var group = VkPrograms.get().farPipelines().irisMeshCapture(material, BackendConfig.INSTANCE.lightSmoothness());
+        if (group == null || !group.generation().covers(batch.required())) return;
+        var built = group.stage(0);
         var windows = (VkFarLayerCapture) capture;
         var gpu = (VkFarGpu) store.gpu();
         int maximumRecords = FarLayerCapture.maximumRecords(store);
@@ -139,7 +137,6 @@ final class VkFarLayerMeshCapture extends FarLayerMeshCapture {
         var material = batch.material();
         var mc = Minecraft.getInstance();
         long lightSampler = VkContext.sampler(RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
-        var frame = store.frameBlocks();
         var uniforms = store.renderPassUniforms();
         switch (binding) {
             case 1 -> storage(writer, binding, batch.objectBuffer());
@@ -154,7 +151,7 @@ final class VkFarLayerMeshCapture extends FarLayerMeshCapture {
             case 11 -> writer.sampler(binding, VkContext.imageView(mc.gameRenderer.overlayTexture().getTextureView()),
                     lightSampler);
             case 12 -> writer.sampler(binding, VkContext.imageView(mc.gameRenderer.lightmap()), lightSampler);
-            case 16, 17, 18, 19 -> writer.uniform(binding, frame[binding - 16]);
+            case 16, 17, 18, 19 -> writer.uniform(binding, store.frameBlock(binding - 16));
             case 20 -> writer.uniform(binding, RenderSystem.getGlobalSettingsUniform());
             case 21 -> writer.uniform(binding, uniforms.material(MaterialEncoder.packProperties(material)));
             case 22 -> writer.uniform(binding, uniforms.renderOriginSlice());
@@ -186,9 +183,14 @@ final class VkFarLayerMeshCapture extends FarLayerMeshCapture {
         writer.storage(0, VkContext.buffer(source), 0, source.size()).storage(3, window.vk(), 0, WINDOW_BYTES)
               .flush(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, kernel.layout());
         try (MemoryStack stack = MemoryStack.stackPush()) {
+            var constants = stack.mallocInt(5);
+            constants.put(0, (int) (batch.commandOffset() / Integer.BYTES));
+            constants.put(1, firstPrimitive);
+            constants.put(2, primitives);
+            constants.put(3, firstInstance);
+            constants.put(4, instances);
             VK10.vkCmdPushConstants(cmd, kernel.layout().pipelineLayout(), VkDescriptorLayout.STAGE_COMPUTE, 0,
-                    stack.ints((int) (batch.commandOffset() / Integer.BYTES), firstPrimitive, primitives,
-                            firstInstance, instances));
+                    constants);
         }
         VK10.vkCmdDispatch(cmd, 1, 1, 1);
         VkCmd.memoryBarrier(cmd, VK10.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK10.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,

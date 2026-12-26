@@ -33,7 +33,7 @@ record PackPatch(int schema, String name, List<String> testedVersions, List<Sour
     private static final String RESOURCE_ROOT = "/assets/flywheel/iris/patches/";
     static final Pattern INCLUDE = Pattern.compile("(?m)^\\h*#\\h*include\\h+\"([^\"]+)\"");
     private static final List<PackPatch> PATCHES = List.of("complementary", "euphoria", "solas", "iteration",
-                                                               "iteration_0831", "sundial", "bsl", "bsl_nodh",
+                                                               "iteration_0831", "sundial", "sundial_beta", "bsl", "bsl_nodh",
                                                                "makeup", "photon", "bliss", "sildur", "hysteria",
                                                                "seus_hrr21", "seus_hrr3", "seus_gfme", "rethinking_voxels",
                                                                "mellow", "astralex")
@@ -71,7 +71,7 @@ record PackPatch(int schema, String name, List<String> testedVersions, List<Sour
             if (patch.nativeDepth != null) {
                 if (patch.nativeDepth.patches.isEmpty() || patch.nativeDepth.depthLines.isEmpty()
                         || patch.nativeDepth.depthLines.values().stream()
-                                                       .anyMatch(hash -> !hash.matches("[0-9a-f]{16}"))) {
+                                                       .anyMatch(hash -> !hash.matches("[0-9a-f]{16}( [0-9a-f]{16})*"))) {
                     throw new IllegalStateException("Invalid native depth port: " + id);
                 }
                 for (String diff : patch.nativeDepth.patches) UnifiedPatch.parse(resource(diff));
@@ -197,10 +197,21 @@ record PackPatch(int schema, String name, List<String> testedVersions, List<Sour
 
     /**
      * Diffs giving every depth use in the pack's program closure Minecraft's raw reversed convention, staged as one
-     * transaction after the recipe. {@code depthLines} certifies each ported file's depth lines by fingerprint
+     * transaction after the recipe. {@code depthLines} lists space-separated, fixed-width fingerprints per file
      * ({@link NativeDepthAudit}); a pack whose depth lines differ keeps the forward contract.
      */
-    record NativeDepth(List<String> patches, Map<String, String> depthLines) {
+    record NativeDepth(List<String> patches, @Nullable DepthEdit edit, Map<String, String> depthLines) {
+        boolean applyEdit(Path root, Map<Path, String> staged) {
+            return switch (edit) {
+                case null -> true;
+                case ITERATION_SCATTERING -> IterationNativeDepth.apply(root, staged);
+                case SUNDIAL_BETA -> SundialBetaDepth.apply(root, staged);
+            };
+        }
+    }
+
+    enum DepthEdit {
+        ITERATION_SCATTERING, SUNDIAL_BETA
     }
 
     /**

@@ -1,0 +1,182 @@
+#include "flywheel:internal/sorted_list.glsl"
+
+// Draws a sorted list from its near end in batches that double in size. Before each but the first, the tiles where some
+// pixel still lets something through are summed up over both axes, and the instances that touch none of them are
+// dropped. After the last, stores the block's front for mlab.glsl.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 16) restrict buffer MergedBuffer {
+    uint _flw_merged[];
+};
+layout(std430, binding = 17) restrict buffer BatchBuffer {
+    MeshDrawCommand _flw_batches[32];
+    // Per batch the groups of the phases after the split.
+    uvec4 _flw_groups[32 * 4];
+};
+// Open tiles from the list's first one to each.
+layout(std430, binding = 18) restrict buffer TileBuffer {
+    uint _flw_open[];
+};
+layout(std430, binding = 19) restrict readonly buffer SortedListBuffer {
+    SortedList _flw_list;
+};
+// mlab.glsl's _FLW_MLAB_FRONTS.
+layout(std430, binding = 20) restrict writeonly buffer FrontBuffer {
+    uint _flw_fronts[];
+};
+layout(binding = 40) uniform sampler2D _flw_sortedColor;
+layout(binding = 41) uniform sampler2D _flw_sortedNearest;
+layout(binding = 0, r32f) uniform writeonly restrict image2D _flw_sortedTiles;
+
+uniform uint _flw_batchPhase;
+uniform uint _flw_batch;
+uniform uint _flw_batchCount;
+// Tiles per row of the screen.
+uniform uint _flw_tileStride;
+
+// Instances in the first batch.
+const uint _FLW_FIRST_BATCH = 64u;
+
+const uint _FLW_BATCH_SPLIT = 0u;
+const uint _FLW_BATCH_TILES = 1u;
+const uint _FLW_BATCH_ROWS = 2u;
+const uint _FLW_BATCH_COLUMNS = 3u;
+const uint _FLW_BATCH_DROP = 4u;
+const uint _FLW_BATCH_FRONT = 5u;
+
+shared uint _flw_shared[64];
+
+void _flw_split() {
+    uint batch = gl_LocalInvocationID.x;
+    if (batch >= _flw_batchCount) {
+        return;
+    }
+    MeshDrawCommand command = _flw_list.command;
+    uint total = command.instanceCount;
+    uint from = min(total, _FLW_FIRST_BATCH * ((1u << batch) - 1u));
+    uint to = min(total, _FLW_FIRST_BATCH * ((2u << batch) - 1u));
+    command.baseInstance += total - to;
+    command.instanceCount = to - from;
+    _flw_batches[batch] = command;
+    uint used = batch != 0u && to != from ? 1u : 0u;
+    uint wide = used * (_flw_list.maxX - _flw_list.minX + 1u);
+    uint high = used * (_flw_list.maxY - _flw_list.minY + 1u);
+    _flw_groups[batch * 4u] = uvec4(wide, high, used, 0u);
+    _flw_groups[batch * 4u + 1u] = uvec4(high, used, used, 0u);
+    _flw_groups[batch * 4u + 2u] = uvec4(wide, used, used, 0u);
+    _flw_groups[batch * 4u + 3u] = uvec4((to - from + 63u) >> 6u, used, used, 0u);
+}
+
+void _flw_findOpen() {
+    uvec2 tile = gl_WorkGroupID.xy + uvec2(_flw_list.minX, _flw_list.minY);
+    uint i = gl_LocalInvocationID.x;
+    if (i == 0u) {
+        _flw_shared[0] = 0u;
+    }
+    barrier();
+    // Four texels around each corner.
+    vec2 corner = vec2((tile << _FLW_SORTED_TILE_SHIFT) + uvec2(i & 7u, i >> 3u) * 2u + 1u);
+    vec4 through = textureGather(_flw_sortedColor, corner / vec2(textureSize(_flw_sortedColor, 0)), 3);
+    if (any(greaterThanEqual(through, vec4(1.0 / 512.0)))) {
+        atomicOr(_flw_shared[0], 1u);
+    }
+    barrier();
+    if (i == 0u) {
+        uint open = _flw_shared[0];
+        _flw_open[tile.y * _flw_tileStride + tile.x] = open;
+        imageStore(_flw_sortedTiles, ivec2(tile), vec4(float(open)));
+    }
+}
+
+// One line per group: each invocation sums its part, then adds the parts before it.
+void _flw_sumLine(uint first, uint step, uint length) {
+    uint part = (length + 63u) >> 6u;
+    uint from = gl_LocalInvocationID.x * part;
+    uint to = min(from + part, length);
+    uint sum = 0u;
+    for (uint i = from; i < to; ++i) {
+        sum += _flw_open[first + i * step];
+    }
+    _flw_shared[gl_LocalInvocationID.x] = sum;
+    barrier();
+    sum = 0u;
+    for (uint i = 0u; i < gl_LocalInvocationID.x; ++i) {
+        sum += _flw_shared[i];
+    }
+    for (uint i = from; i < to; ++i) {
+        sum += _flw_open[first + i * step];
+        _flw_open[first + i * step] = sum;
+    }
+}
+
+uint _flw_openTo(uint x, uint y) {
+    return _flw_open[y * _flw_tileStride + x];
+}
+
+void _flw_drop() {
+    uint i = gl_GlobalInvocationID.x;
+    if (_flw_openTo(_flw_list.maxX, _flw_list.maxY) == 0u) {
+        if (i != 0u) {
+            return;
+        }
+        // Nothing behind shows either.
+        for (uint batch = _flw_batch; batch < _flw_batchCount; ++batch) {
+            _flw_batches[batch].instanceCount = 0u;
+            for (uint phase = 0u; phase < 4u; ++phase) {
+                _flw_groups[batch * 4u + phase] = uvec4(0u);
+            }
+        }
+        return;
+    }
+    if (i >= _flw_batches[_flw_batch].instanceCount) {
+        return;
+    }
+    uint slot = _flw_batches[_flw_batch].baseInstance + i;
+    uint rect = _flw_list.rects + 2u * (slot - _flw_list.command.baseInstance);
+    uint x = _flw_merged[rect], y = _flw_merged[rect + 1u];
+    uvec2 near = uvec2(x & 0xFFFFu, y & 0xFFFFu);
+    uvec2 far = uvec2(x >> 16u, y >> 16u);
+    uint open = _flw_openTo(far.x, far.y);
+    if (near.x > _flw_list.minX) {
+        open -= _flw_openTo(near.x - 1u, far.y);
+    }
+    if (near.y > _flw_list.minY) {
+        open -= _flw_openTo(far.x, near.y - 1u);
+        if (near.x > _flw_list.minX) {
+            open += _flw_openTo(near.x - 1u, near.y - 1u);
+        }
+    }
+    if (open == 0u) {
+        _flw_merged[slot] = _FLW_SORTED_DROPPED;
+    }
+}
+
+void _flw_storeFront() {
+    uint i = gl_LocalInvocationID.x;
+    uvec2 px = gl_WorkGroupID.xy * 8u + uvec2(i & 7u, i >> 3u);
+    uvec2 size = uvec2(textureSize(_flw_sortedColor, 0));
+    if (any(greaterThanEqual(px, size))) {
+        return;
+    }
+    uint front = size.x * size.y + 2u * (px.y * size.x + px.x);
+    _flw_fronts[front] = floatBitsToUint(texelFetch(_flw_sortedNearest, ivec2(px), 0).r);
+    _flw_fronts[front + 1u] = floatBitsToUint(texelFetch(_flw_sortedColor, ivec2(px), 0).a);
+}
+
+void main() {
+    if (_flw_batchPhase == _FLW_BATCH_SPLIT) {
+        _flw_split();
+    } else if (_flw_batchPhase == _FLW_BATCH_TILES) {
+        _flw_findOpen();
+    } else if (_flw_batchPhase == _FLW_BATCH_ROWS) {
+        _flw_sumLine((gl_WorkGroupID.x + _flw_list.minY) * _flw_tileStride + _flw_list.minX, 1u,
+                _flw_list.maxX - _flw_list.minX + 1u);
+    } else if (_flw_batchPhase == _FLW_BATCH_COLUMNS) {
+        _flw_sumLine(_flw_list.minY * _flw_tileStride + gl_WorkGroupID.x + _flw_list.minX, _flw_tileStride,
+                _flw_list.maxY - _flw_list.minY + 1u);
+    } else if (_flw_batchPhase == _FLW_BATCH_DROP) {
+        _flw_drop();
+    } else {
+        _flw_storeFront();
+    }
+}

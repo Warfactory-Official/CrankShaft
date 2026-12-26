@@ -3,7 +3,6 @@ package dev.engine_room.vanillin.visuals;
 import dev.engine_room.flywheel.api.visual.DynamicVisual;
 import dev.engine_room.flywheel.api.visualization.VisualizationContext;
 import dev.engine_room.flywheel.lib.instance.TransformedInstance;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import dev.engine_room.vanillin.item.ItemModels;
 import net.minecraft.client.Minecraft;
@@ -20,7 +19,7 @@ import org.jspecify.annotations.Nullable;
 /**
  * Instanced flat-item projectile visual mirroring {@code ThrownItemRenderer}: one billboarded GROUND-baked instance.
  */
-public class ThrownItemVisual<T extends Entity & ItemSupplier> extends AbstractEntityVisual<T> implements SimpleDynamicVisual {
+public class ThrownItemVisual<T extends Entity & ItemSupplier> extends VanillinEntityVisual<T> implements SimpleDynamicVisual {
     private final float scale;
     private final boolean fullBright;
     private final Matrix4f pose = new Matrix4f();
@@ -44,7 +43,7 @@ public class ThrownItemVisual<T extends Entity & ItemSupplier> extends AbstractE
 
     @Override
     public void beginFrame(DynamicVisual.Context ctx) {
-        if (!isVisible(ctx.frustum())) {
+        if (!shouldUpdate(ctx.frustum())) {
             return;
         }
         if (!ItemStack.matches(entity.getItem(), currentStack)) {
@@ -54,6 +53,13 @@ public class ThrownItemVisual<T extends Entity & ItemSupplier> extends AbstractE
             return;
         }
         animate(ctx.partialTick(), ctx.camera().rotation());
+    }
+
+    @Override
+    protected void setCameraVisible(boolean visible) {
+        if (instance != null) {
+            instance.setVisible(visible);
+        }
     }
 
     private void updateItem() {

@@ -6,14 +6,13 @@ import dev.engine_room.flywheel.backend.TerrainMode;
 import dev.engine_room.flywheel.backend.compile.LightSmoothness;
 
 /**
- * Loader configuration supplied by {@link FlwImplXplat#getConfig()}. Client settings bindings call the setters
- * on the client thread and persist immediately outside a settings Apply batch. The UI handles renderer refresh
+ * Loader configuration. Client settings bindings call the setters on the client thread and persist immediately outside a settings Apply batch. The UI handles renderer refresh
  * and restart requirements.
  */
 public interface FlwConfig {
     String DEFAULT_BACKEND_STR = "DEFAULT";
 
-    FlwConfig INSTANCE = FlwImplXplat.INSTANCE.getConfig();
+    FlwConfig INSTANCE = #if FABRIC FabricFlwConfig.INSTANCE #else NeoForgeFlwConfig.INSTANCE #endif;
 
     Backend backend();
 

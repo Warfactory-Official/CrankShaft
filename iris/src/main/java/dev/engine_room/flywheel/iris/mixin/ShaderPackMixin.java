@@ -143,8 +143,14 @@ abstract class ShaderPackMixin implements ContractShaderPack {
     }
 
     // Adapt both base and lazy dimension ProgramSets while leaving the provider's final constructor write intact.
-    @ModifyExpressionValue(method = {"<init>(Ljava/nio/file/Path;Ljava/util/Map;Lcom/google/common/collect/ImmutableList;Z)V",
-            "lambda$getProgramSet$0"},
+    @ModifyExpressionValue(method = {
+            "<init>(Ljava/nio/file/Path;Ljava/util/Map;Lcom/google/common/collect/ImmutableList;Z)V",
+            #if MC >= 26.3 || !NEOFORGE
+            "getProgramSet -> apply"
+            #else
+            "lambda$getProgramSet$0"
+            #endif
+    },
             at = @At(value = "FIELD", target = "Lnet/irisshaders/iris/shaderpack/ShaderPack;sourceProvider:Ljava/util/function/Function;",
                     opcode = Opcodes.GETFIELD))
     private Function<AbsolutePackPath, String> flywheel$adaptIterationImages(

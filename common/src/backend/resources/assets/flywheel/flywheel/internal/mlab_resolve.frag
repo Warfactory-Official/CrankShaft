@@ -3,8 +3,26 @@ layout(location = 0) out vec4 frag;
 // Alpha 1: premultiplied blend => exact replace.
 layout(location = 1) out vec4 _flw_nearestOut;
 #define _FLW_TRACK_NODE(c, depth) if (!occluded && (c).a > 0.0) { occluded = true; nearestDepth = (depth); }
+#ifdef _FLW_SORTED_RESOLVE
+#define _FLW_RESOLVE_OUT(acc, transmittance, occluded, nearestDepth) { \
+    frag = vec4((acc) + _flw_sortedBlock.rgb + emission, 1.0 - (transmittance) * _flw_sortedBlock.a); \
+    _flw_nearestOut = vec4(max((occluded) ? (nearestDepth) : - 1.0, _flw_sortedBlockDepth), 0.0, 0.0, 1.0); }
+#define _FLW_RESOLVE_REST_EMPTY (emission == vec3(0.0) && _flw_sortedBlock.a == 1.0)
+#define _FLW_SORTED_NODE(slot, node) _flw_sortedNode(slot, node)
+#define _FLW_SORTED_OPAQUE(node) _flw_sortedOpaque(node)
+#ifdef _FLW_SORTED_LAYERS
+#define _FLW_SORTED_LAYER(layer, node) _flw_sortedLayerNode(layer, node)
+#else
+#define _FLW_SORTED_LAYER(layer, node) (node)
+#endif
+#else
 #define _FLW_RESOLVE_OUT(acc, transmittance, occluded, nearestDepth) { frag = vec4((acc) + emission, 1.0 - (transmittance)); \
     _flw_nearestOut = vec4((occluded) ? (nearestDepth) : - 1.0, 0.0, 0.0, 1.0); }
+#define _FLW_RESOLVE_REST_EMPTY (emission == vec3(0.0))
+#define _FLW_SORTED_NODE(slot, node) (node)
+#define _FLW_SORTED_OPAQUE(node) (node)
+#define _FLW_SORTED_LAYER(layer, node) (node)
+#endif
 
 #ifdef _FLW_OIT_EMISSION
 uniform sampler2D _flw_emission;
@@ -86,6 +104,10 @@ void main() {
     const vec3 emission = vec3(0.0);
     #endif
 
+    #ifdef _FLW_SORTED_RESOLVE
+    _flw_sortedLoad();
+    #endif
+
     bool hasL0 = false;
     bool hasL1 = false;
     bool hasL2 = false;
@@ -99,28 +121,28 @@ void main() {
         vec4 c = texelFetch(_flw_layerColor, px, 0);
         if (c.a >= 0.001) {
             hasL0 = true;
-            l0 = uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth, px, 0).r, 1e-9)), packUnorm4x8(c));
+            l0 = _FLW_SORTED_LAYER(0u, uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth, px, 0).r, 1e-9)), packUnorm4x8(c)));
         }
     }
     if ((_flw_mlabLayerMask & 2u) != 0u) {
         vec4 c = texelFetch(_flw_layerColor1, px, 0);
         if (c.a >= 0.001) {
             hasL1 = true;
-            l1 = uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth1, px, 0).r, 1e-9)), packUnorm4x8(c));
+            l1 = _FLW_SORTED_LAYER(1u, uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth1, px, 0).r, 1e-9)), packUnorm4x8(c)));
         }
     }
     if ((_flw_mlabLayerMask & 4u) != 0u) {
         vec4 c = texelFetch(_flw_layerColor2, px, 0);
         if (c.a >= 0.001) {
             hasL2 = true;
-            l2 = uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth2, px, 0).r, 1e-9)), packUnorm4x8(c));
+            l2 = _FLW_SORTED_LAYER(2u, uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth2, px, 0).r, 1e-9)), packUnorm4x8(c)));
         }
     }
     if ((_flw_mlabLayerMask & 8u) != 0u) {
         vec4 c = texelFetch(_flw_layerColor3, px, 0);
         if (c.a >= 0.001) {
             hasL3 = true;
-            l3 = uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth3, px, 0).r, 1e-9)), packUnorm4x8(c));
+            l3 = _FLW_SORTED_LAYER(3u, uvec2(floatBitsToUint(max(texelFetch(_flw_layerDepth3, px, 0).r, 1e-9)), packUnorm4x8(c)));
         }
     }
     #endif
@@ -128,14 +150,14 @@ void main() {
 
     #ifdef _FLW_OIT_KBUFFER
     uint count = min(_flw_mlabCount[p], _flw_mlabK);
-    if (count == 0u && !anyLayer && emission == vec3(0.0)) {
+    if (count == 0u && !anyLayer && _FLW_RESOLVE_REST_EMPTY) {
         discard;
     }
     uint base = p * _flw_mlabK;
     if (_flw_mlabK <= _FLW_MLAB_WINDOW) {
         uvec2 s[_FLW_MLAB_WINDOW];
         for (uint i = 0u; i < _FLW_MLAB_WINDOW; ++i) {
-            s[i] = i < count ? _flw_mlabData[base + i] : uvec2(0xFF800000u, 0u);
+            s[i] = i < count ? _FLW_SORTED_NODE(i, _flw_mlabData[base + i]) : uvec2(0xFF800000u, 0u);
         }
         #define _FLW_KB_CE(i, j) { if (uintBitsToFloat(s[j].x) > uintBitsToFloat(s[i].x)) { uvec2 t = s[i]; s[i] = s[j]; s[j] = t; } }
         if (_flw_mlabK <= 4u) {
@@ -179,7 +201,7 @@ _FLW_RESOLVE_OUT(acc, transmittance, occluded, nearestDepth)
 } else {
 uvec2 s[_FLW_MLAB_MAX];
 for (uint i = 0u; i < count; ++i) {
-    s[i] = _flw_mlabData[base + i];
+    s[i] = _FLW_SORTED_NODE(i, _flw_mlabData[base + i]);
 }
 for (uint i = 0u; i + 1u < count; ++i) {
     uint best = i;
@@ -212,7 +234,7 @@ _FLW_RESOLVE_OUT(acc, transmittance, occluded, nearestDepth)
 uint state = _flw_mlabCount[p];
 uint count = min(state & _FLW_MLAB_COUNT_MASK, _flw_mlabK);
 bool hasOpaque = (state & _FLW_MLAB_OPAQUE) != 0u;
-uvec2 opaque = hasOpaque ? _flw_mlabData[_flw_mlabOpaqueSlot(p)] : uvec2(0u);
+uvec2 opaque = hasOpaque ? _FLW_SORTED_OPAQUE(_flw_mlabData[_flw_mlabOpaqueSlot(p)]) : uvec2(0u);
 bool occluded = false;
 float nearestDepth = 0.0;
 _flw_mlabPrepareLayer(hasL0, l0, hasOpaque, opaque, occluded, nearestDepth);
@@ -224,7 +246,7 @@ hasL0 = hasL0 && uintBitsToFloat(l0.x) > opaqueDepth;
 hasL1 = hasL1 && uintBitsToFloat(l1.x) > opaqueDepth;
 hasL2 = hasL2 && uintBitsToFloat(l2.x) > opaqueDepth;
 hasL3 = hasL3 && uintBitsToFloat(l3.x) > opaqueDepth;
-if (count == 0u && !hasOpaque && !anyLayer && emission == vec3(0.0)) {
+if (count == 0u && !hasOpaque && !anyLayer && _FLW_RESOLVE_REST_EMPTY) {
     discard;
 }
 vec3 acc = vec3(0.0);
@@ -233,7 +255,7 @@ if (_flw_mlabK <= _FLW_MLAB_WINDOW) {
     uvec2 s[_FLW_MLAB_WINDOW];
     for (uint i = 0u; i < _FLW_MLAB_WINDOW; ++i) {
         if (i < count) {
-            s[i] = _flw_mlabData[_flw_mlabSlot(p, i)];
+            s[i] = _FLW_SORTED_NODE(i, _flw_mlabData[_flw_mlabSlot(p, i)]);
             _flw_mlabTrackNearest(s[i], occluded, nearestDepth);
         }
     }
@@ -252,7 +274,7 @@ if (_flw_mlabK <= _FLW_MLAB_WINDOW) {
 } else {
     uvec2 s[_FLW_MLAB_MAX];
     for (uint i = 0u; i < count; ++i) {
-        s[i] = _flw_mlabData[_flw_mlabSlot(p, i)];
+        s[i] = _FLW_SORTED_NODE(i, _flw_mlabData[_flw_mlabSlot(p, i)]);
         _flw_mlabTrackNearest(s[i], occluded, nearestDepth);
     }
     if (hasL0) { _flw_layerInsertM(s, count, _flw_mlabK, l0); }
@@ -276,8 +298,8 @@ if (hasOpaque) {
 #endif
 
 #ifdef _FLW_OIT_ABUFFER
-uint head = _flw_abufHead[p];
-if (head == 0xFFFFFFFFu && !anyLayer && emission == vec3(0.0)) {
+uint head = _flw_abufFirst(p);
+if (head == 0xFFFFFFFFu && !anyLayer && _FLW_RESOLVE_REST_EMPTY) {
     discard;
 }
 uint cap = min(_flw_mlabK, uint(_FLW_MLAB_MAX));
@@ -289,9 +311,11 @@ if (_flw_mlabK <= _FLW_MLAB_WINDOW) {
     uvec2 s[_FLW_MLAB_WINDOW];
     uint n = 0u;
     uint node = head;
+    uint walked = 0u;
     while (node != 0xFFFFFFFFu) {
-        uvec4 rec = _flw_abufNodes[node];
-        uvec2 samp = uvec2(rec.x, rec.y);
+        _FlwAbufNode rec = _flw_abufNodes[node];
+        uvec2 samp = _FLW_SORTED_NODE(walked, uvec2(rec.depth, rec.color));
+        ++walked;
         for (uint i = 0u; i < _FLW_MLAB_WINDOW; ++i) {
             if (i < n && uintBitsToFloat(samp.x) > uintBitsToFloat(s[i].x)) {
                 uvec2 t = s[i]; s[i] = samp; samp = t;
@@ -303,7 +327,7 @@ if (_flw_mlabK <= _FLW_MLAB_WINDOW) {
             }
             ++n;
         }
-        node = rec.z;
+        node = rec.next;
     }
     if (hasL0) { _flw_layerInsertW(s, n, l0); }
     if (hasL1) { _flw_layerInsertW(s, n, l1); }
@@ -321,9 +345,11 @@ transmittance *= 1.0 - c.a;
 uvec2 s[_FLW_MLAB_MAX];
 uint n = 0u;
 uint node = head;
+uint walked = 0u;
 while (node != 0xFFFFFFFFu) {
-    uvec4 rec = _flw_abufNodes[node];
-    uvec2 samp = uvec2(rec.x, rec.y);
+    _FlwAbufNode rec = _flw_abufNodes[node];
+    uvec2 samp = _FLW_SORTED_NODE(walked, uvec2(rec.depth, rec.color));
+    ++walked;
     if (n < cap) {
         uint i = n;
         while (i > 0u && uintBitsToFloat(s[i - 1u].x) < uintBitsToFloat(samp.x)) {
@@ -340,7 +366,7 @@ while (node != 0xFFFFFFFFu) {
         }
         s[i] = samp;
     }
-    node = rec.z;
+    node = rec.next;
 }
 if (hasL0) { _flw_layerInsertM(s, n, cap, l0); }
 if (hasL1) { _flw_layerInsertM(s, n, cap, l1); }

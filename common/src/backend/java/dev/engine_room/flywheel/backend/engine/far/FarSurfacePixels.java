@@ -22,6 +22,7 @@ public final class FarSurfacePixels implements AutoCloseable {
      * The draw: {@code count, instanceCount, firstIndex, baseVertex, baseInstance} for six indices per pixel.
      */
     public static final int COMMAND_BYTES = 20;
+    private static final int[] EMPTY_COMMAND = {6, 0, 0, 0, 0};
     private static final int DEPTH_UNIT = 13;
     private static final String COMPACT = """
             layout(local_size_x = 256) in;
@@ -79,7 +80,7 @@ public final class FarSurfacePixels implements AutoCloseable {
      */
     public void prepare(GpuTextureView depth, int width, int height) {
         pixels.ensure((long) width * height * Integer.BYTES);
-        command.writeInts(0, 6, 0, 0, 0, 0);
+        command.writeInts(0, EMPTY_COMMAND);
         command.bindStorage(0);
         pixels.bindStorage(1);
         GL45C.glBindTextureUnit(DEPTH_UNIT, ((GlTextureView) depth).glId());

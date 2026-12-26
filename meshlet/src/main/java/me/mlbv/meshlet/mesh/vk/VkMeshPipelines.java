@@ -29,7 +29,6 @@ import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.VK10;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -40,9 +39,6 @@ import java.util.function.Consumer;
  */
 final class VkMeshPipelines implements VkMeshTerrainPrograms {
     static final int QUAD_RECEIVER_BINDING = 19;
-    #if MC < 26.4
-    private static final int FMT_RGBA16F = VK10.VK_FORMAT_R16G16B16A16_SFLOAT;
-    #endif
 
     private static final int TASK = EXTMeshShader.VK_SHADER_STAGE_TASK_BIT_EXT;
     private static final int MESH = EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT;
@@ -69,24 +65,35 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     private static final int TASK_PUSH_BYTES = Integer.BYTES;
 
     // Translucent GATHER (decode-once compute): regionInput@0, sectionData@1, compactSections@2, geoAddrTable@3,
-    // translucentVis@4, HiZ UBO@5, meshCommands@8, lightmap@12; writes cache@16, per-quad fade@17, draw command@18.
+    // translucentVis@4, HiZ UBO@5, lightmap@12; writes cache@16, per-quad fade@17, draw command@18.
     // With receiver data it also reads the per-slot receiver tables and writes each quad's receiver.
     private static final List<Binding> GATHER_BINDINGS = List.of(
             new Binding(0, SSBO, COMP), new Binding(1, SSBO, COMP), new Binding(2, SSBO, COMP),
             new Binding(3, SSBO, COMP), new Binding(4, SSBO, COMP), new Binding(5, UBO, COMP),
-            new Binding(8, SSBO, COMP), new Binding(12, SAMPLER, COMP),
+            new Binding(12, SAMPLER, COMP),
             new Binding(16, SSBO, COMP), new Binding(17, SSBO, COMP), new Binding(18, SSBO, COMP));
-    private static final List<Binding> GATHER_RECEIVER_BINDINGS = with(GATHER_BINDINGS,
-            new Binding(TerrainOverlayPipelines.RECEIVER_BINDING, SSBO, COMP),
-            new Binding(QUAD_RECEIVER_BINDING, SSBO, COMP));
+    private static final List<Binding> GATHER_RECEIVER_BINDINGS = gatherReceiverBindings();
     private static final List<Binding> EMIT_BINDINGS = List.of(
-            new Binding(0, SSBO, COMP), new Binding(1, SSBO, COMP), new Binding(7, SSBO, COMP),
-            new Binding(8, SSBO, COMP), new Binding(14, SSBO, COMP),
+            new Binding(0, SSBO, COMP), new Binding(7, SSBO, COMP), new Binding(14, SSBO, COMP),
             new Binding(5, UBO, COMP), new Binding(10, SAMPLER, COMP));
 
+    private static final List<Binding> INSERT_BINDINGS = List.of(
+            new Binding(2, SSBO, MESH), new Binding(3, SSBO, MESH), new Binding(4, SSBO, MESH),
+            new Binding(10, SAMPLER, FRAG),
+            new Binding(16, UBO, MESH), new Binding(18, UBO, FRAG), new Binding(20, UBO, FRAG),
+            new Binding(21, UBO, MESH));
+    #if MC >= 26.4
+    private static final List<Binding> PRODUCER_BINDINGS = List.of(
+            new Binding(2, SSBO, MESH), new Binding(3, SSBO, MESH), new Binding(4, SSBO, MESH),
+            new Binding(10, SAMPLER, FRAG), new Binding(14, INPUT, FRAG),
+            new Binding(16, UBO, MESH), new Binding(18, UBO, FRAG), new Binding(20, UBO, FRAG),
+            new Binding(21, UBO, MESH), new Binding(24, INPUT, FRAG), new Binding(25, INPUT, FRAG));
+    #else
+    private static final List<Binding> PRODUCER_BINDINGS = producerBindings(SAMPLER);
+    private static final List<Binding> LOCAL_READ_BINDINGS = producerBindings(VkDescriptorLayout.TYPE_INPUT_ATTACHMENT);
+    #endif
+
     private static final Blend OPAQUE = new Blend(false, 0, 0, 0, 0, 0, 0, VkGraphicsPipeline.COLOR_WRITE_RGBA);
-    private static final List<OitMode> PRODUCER_MODES = Arrays.stream(OitMode.values())
-                                                              .filter(mode -> mode != OitMode.OFF).toList();
     private static final Consumer<Compilation> MESH_FRAGMENT = ctx -> {
         ctx.requireExtension("GL_EXT_mesh_shader");
         ctx.define("_FLW_MESH_PER_PRIMITIVE");
@@ -96,15 +103,24 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     private final VkPrograms programs;
     private final WarmupCache<DrawKey, VkMeshPipeline> draws = new WarmupCache<>(this::buildDraw);
     private final WarmupCache<Compute, VkComputePipeline> computes = new WarmupCache<>(VkMeshPipelines::buildCompute);
+    // Render-thread lookups only. WarmupCache owns the pipelines and handles each variant's first draw.
+    private @Nullable OpaqueDraw lastSolid;
+    private @Nullable OpaqueDraw lastCutout;
 
     VkMeshPipelines(VkPrograms programs) {
         this.programs = programs;
     }
 
-    private static List<Binding> with(List<Binding> base, Binding... extra) {
+    private static List<Binding> withReceiver(List<Binding> base, int binding, int stage) {
         var result = new ArrayList<>(base);
-        result.addAll(List.of(extra));
+        result.add(new Binding(binding, SSBO, stage));
         return result;
+    }
+
+    private static List<Binding> gatherReceiverBindings() {
+        var bindings = withReceiver(GATHER_BINDINGS, TerrainOverlayPipelines.RECEIVER_BINDING, COMP);
+        bindings.add(new Binding(QUAD_RECEIVER_BINDING, SSBO, COMP));
+        return bindings;
     }
 
     @Override
@@ -123,12 +139,12 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
         }
         if (!insertModes.isEmpty()) return;
         #if MC >= 26.4
-        for (OitMode mode : PRODUCER_MODES) warmDraws(new Producer(mode), overlays);
+        for (OitMode mode : OitMode.PRODUCERS) warmDraws(new Producer(mode), overlays);
         #else
-        for (OitMode mode : PRODUCER_MODES) warmDraws(new Producer(mode, false), overlays);
+        for (OitMode mode : OitMode.PRODUCERS) warmDraws(new Producer(mode, false), overlays);
         if (programs.localRead()) {
             ProgramAvailability.run(ProgramAvailability.Feature.LOCAL_READ, () -> {
-                for (OitMode mode : PRODUCER_MODES) warmDraws(new Producer(mode, true), overlays);
+                for (OitMode mode : OitMode.PRODUCERS) warmDraws(new Producer(mode, true), overlays);
             });
         }
         #endif
@@ -173,9 +189,11 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     private void warmShared(List<List<Identifier>> overlays, int colorFormat
                             #if MC >= 26.4 , VkGraphicsPipeline.Subpass opaque #endif) {
         if (BackendConfig.INSTANCE.terrainMode().ownsOpaque() && programs.usesGpuTerrain()) {
-            for (boolean cutout : new boolean[]{false, true}) {
+            for (int layerIndex = 0; layerIndex < 2; layerIndex++) {
+                boolean cutout = layerIndex != 0;
+                var program = new Opaque(cutout, colorFormat);
                 for (var sources : overlays) {
-                    var draw = draws.warm(DrawKey.current(new Opaque(cutout, colorFormat), sources));
+                    var draw = draws.warm(DrawKey.current(program, sources));
                     #if MC >= 26.4
                     draw.subpassHandle(opaque);
                     #endif
@@ -197,7 +215,21 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     }
 
     VkMeshPipeline opaquePipeline(boolean cutout, int colorFormat, List<Identifier> sources) {
-        return draws.get(DrawKey.current(new Opaque(cutout, colorFormat), sources));
+        boolean linear = TerrainAtlasFilter.linear();
+        boolean spherical = TerrainFog.spherical();
+        var last = cutout ? lastCutout : lastSolid;
+        if (last != null && last.matches(colorFormat, linear, spherical, sources)) {
+            return last.pipeline();
+        }
+
+        var key = new DrawKey(new Opaque(cutout, colorFormat), linear, spherical, sources);
+        var draw = new OpaqueDraw(key, draws.get(key));
+        if (cutout) {
+            lastCutout = draw;
+        } else {
+            lastSolid = draw;
+        }
+        return draw.pipeline();
     }
 
     #if MC >= 26.4
@@ -234,6 +266,8 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
 
     @Override
     public void delete() {
+        lastSolid = null;
+        lastCutout = null;
         draws.delete(VkMeshPipeline::delete);
         computes.delete(VkComputePipeline::delete);
     }
@@ -252,7 +286,7 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
         boolean overlay = !sources.isEmpty();
         List<Binding> bindings = DRAW_BINDINGS;
         if (overlay) {
-            bindings = with(DRAW_BINDINGS, new Binding(TerrainOverlayPipelines.RECEIVER_BINDING, SSBO, MESH));
+            bindings = withReceiver(DRAW_BINDINGS, TerrainOverlayPipelines.RECEIVER_BINDING, MESH);
             TerrainOverlayPipelines.vulkanLayouts(bindings, sources, MESH);
         }
         String fragment = overlay ? TerrainPipelines.assembleOverlay(cutout, key.linear(), sources, MESH_FRAGMENT)
@@ -274,12 +308,7 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
         OitMode mode = producer.mode();
         Consumer<Compilation> extra = mode == OitMode.DEPTH_RANGE
                 ? VkPrograms.LOCAL_READ.andThen(ctx -> ctx.define("_FLW_DEPTH_RANGE_LITE")) : VkPrograms.LOCAL_READ;
-        var bindings = List.of(
-                new Binding(2, SSBO, MESH), new Binding(3, SSBO, MESH), new Binding(4, SSBO, MESH),
-                new Binding(10, SAMPLER, FRAG), new Binding(14, INPUT, FRAG),
-                new Binding(16, UBO, MESH), new Binding(18, UBO, FRAG), new Binding(20, UBO, FRAG),
-                new Binding(21, UBO, MESH), new Binding(24, INPUT, FRAG), new Binding(25, INPUT, FRAG));
-        return pipeline(pullBindings(bindings, key.sources()), 0, null,
+        return pipeline(pullBindings(PRODUCER_BINDINGS, key.sources()), 0, null,
                 pullModule(mode == OitMode.DEPTH_RANGE, key.sources()),
                 fragmentModule("translucent_oit_" + mode.name,
                         RenderPassShaders.assembleChunkOitFragment(mode, key.linear(), extra, key.sources())),
@@ -287,14 +316,8 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
                 VkNativeOitPass.engineSubpasses(mode, false).getFirst());
     }
     #else
-    private VkMeshPipeline buildProducer(Producer producer, DrawKey key) {
-        OitMode mode = producer.mode();
-        boolean localRead = producer.localRead();
-        Consumer<Compilation> extra = mode == OitMode.DEPTH_RANGE ? ctx -> ctx.define("_FLW_DEPTH_RANGE_LITE")
-                : ShaderAssembly.NO_EXTRA;
-        if (localRead) extra = extra.andThen(VkPrograms.LOCAL_READ);
-        int oitRead = localRead ? VkDescriptorLayout.TYPE_INPUT_ATTACHMENT : SAMPLER;
-        var bindings = List.of(
+    private static List<Binding> producerBindings(int oitRead) {
+        return List.of(
                 new Binding(2, SSBO, MESH), new Binding(3, SSBO, MESH), new Binding(4, SSBO, MESH),
                 new Binding(10, SAMPLER, FRAG),
                 new Binding(14, oitRead, FRAG), new Binding(15, SAMPLER, FRAG),
@@ -302,10 +325,19 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
                 new Binding(21, UBO, MESH),
                 new Binding(24, oitRead, FRAG), new Binding(25, oitRead, FRAG), new Binding(26, oitRead, FRAG),
                 new Binding(27, oitRead, FRAG));
+    }
+
+    private VkMeshPipeline buildProducer(Producer producer, DrawKey key) {
+        OitMode mode = producer.mode();
+        boolean localRead = producer.localRead();
+        Consumer<Compilation> extra = mode == OitMode.DEPTH_RANGE ? ctx -> ctx.define("_FLW_DEPTH_RANGE_LITE")
+                : ShaderAssembly.NO_EXTRA;
+        if (localRead) extra = extra.andThen(VkPrograms.LOCAL_READ);
+        var bindings = localRead ? LOCAL_READ_BINDINGS : PRODUCER_BINDINGS;
         var targets = localRead
                 ? config(VkOitPipelines.FOLDED_FORMATS, VkOitPipelines.foldedBlends(mode), false)
                 .withLocalRead(VkOitPipelines.foldedLocations(mode), VkOitPipelines.FOLDED_INPUT_INDICES)
-                : config(producerFormats(mode), producerBlends(mode), false);
+                : producerConfig(mode);
         return pipeline(pullBindings(bindings, key.sources()), 0, null,
                 pullModule(mode == OitMode.DEPTH_RANGE, key.sources()),
                 fragmentModule("translucent_oit_" + mode.name,
@@ -315,11 +347,7 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     #endif
 
     private VkMeshPipeline buildInsert(Insert insert, DrawKey key) {
-        var bindings = new ArrayList<>(List.of(
-                new Binding(2, SSBO, MESH), new Binding(3, SSBO, MESH), new Binding(4, SSBO, MESH),
-                new Binding(10, SAMPLER, FRAG),
-                new Binding(16, UBO, MESH), new Binding(18, UBO, FRAG), new Binding(20, UBO, FRAG),
-                new Binding(21, UBO, MESH)));
+        var bindings = new ArrayList<>(INSERT_BINDINGS);
         VkOitPipelines.mlabBindings(bindings, insert.mode());
         return pipeline(pullBindings(bindings, key.sources()), 0, null, pullModule(false, key.sources()),
                 fragmentModule("translucent_mlab_" + insert.mode(), RenderPassShaders.assembleChunkMlabFragment(
@@ -329,25 +357,14 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
 
     private static List<Binding> pullBindings(List<Binding> base, List<Identifier> sources) {
         if (sources.isEmpty()) return base;
-        var result = with(base, new Binding(QUAD_RECEIVER_BINDING, SSBO, MESH));
+        var result = withReceiver(base, QUAD_RECEIVER_BINDING, MESH);
         TerrainOverlayPipelines.vulkanLayouts(result, sources, MESH);
         return result;
     }
 
     #if MC < 26.4
-    private static int[] producerFormats(OitMode mode) {
-        return switch (mode) {
-            case DEPTH_RANGE -> new int[]{VkOitPipelines.FMT_BOUNDS};
-            case GENERATE_COEFFICIENTS -> new int[]{FMT_RGBA16F, FMT_RGBA16F, FMT_RGBA16F, FMT_RGBA16F};
-            case EVALUATE -> new int[]{FMT_RGBA16F};
-            case OFF -> throw new IllegalArgumentException("OitMode.OFF is not a producer mode");
-        };
-    }
-
-    private static Blend[] producerBlends(OitMode mode) {
-        var blends = new Blend[producerFormats(mode).length];
-        Arrays.fill(blends, mode == OitMode.DEPTH_RANGE ? VkGraphicsPipeline.max() : VkGraphicsPipeline.additive());
-        return blends;
+    private VkGraphicsPipeline.Config producerConfig(OitMode mode) {
+        return config(VkOitPipelines.producerFormats(mode), VkOitPipelines.producerBlends(mode), false);
     }
     #endif
 
@@ -399,7 +416,7 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
         return switch (compute) {
             case EMIT -> compute(EMIT_BINDINGS, module("terrain/vk/translucent/command_builder",
                     "terrain/vk/translucent/command_builder.comp", Shaderc.shaderc_compute_shader,
-                    ShaderAssembly.NO_EXTRA));
+                    ctx -> ctx.define("_FLW_SECTION_VISIBILITY")));
             case GATHER -> compute(GATHER_BINDINGS, module("terrain/vk/translucent/gather",
                     "terrain/vk/translucent/gather.comp", Shaderc.shaderc_compute_shader, ShaderAssembly.NO_EXTRA));
             case GATHER_RECEIVERS -> compute(GATHER_RECEIVER_BINDINGS, module("terrain/vk/translucent/gather_receivers",
@@ -459,6 +476,13 @@ final class VkMeshPipelines implements VkMeshTerrainPrograms {
     }
 
     private record Opaque(boolean cutout, int colorFormat) implements Program {
+    }
+
+    private record OpaqueDraw(DrawKey key, VkMeshPipeline pipeline) {
+        boolean matches(int colorFormat, boolean linear, boolean spherical, List<Identifier> sources) {
+            return ((Opaque) key.program()).colorFormat() == colorFormat && key.linear() == linear
+                    && key.spherical() == spherical && (key.sources() == sources || key.sources().equals(sources));
+        }
     }
 
     #if MC >= 26.4

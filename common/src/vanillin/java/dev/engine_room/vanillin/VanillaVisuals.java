@@ -7,15 +7,23 @@ import dev.engine_room.flywheel.api.material.Material;
 import dev.engine_room.flywheel.api.material.Transparency;
 import dev.engine_room.flywheel.api.material.WriteMask;
 import dev.engine_room.flywheel.compat.lib.PoseStackOps;
+import dev.engine_room.flywheel.impl.BackendManagerImpl;
+import dev.engine_room.flywheel.impl.far.FarVisuals;
 import dev.engine_room.flywheel.lib.material.CutoutShaders;
 import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.lib.model.PackIdentity;
+import dev.engine_room.flywheel.lib.util.RendererReloadCache;
 import dev.engine_room.vanillin.compose.*;
 import dev.engine_room.vanillin.config.BlockEntityVisualizerBuilder;
 import dev.engine_room.vanillin.config.Configurator;
 import dev.engine_room.vanillin.config.EntityVisualizerBuilder;
 import dev.engine_room.vanillin.elements.ShadowElement;
 import dev.engine_room.vanillin.visuals.*;
+#if FABRIC
+import net.fabricmc.loader.api.FabricLoader;
+#else
+import net.neoforged.fml.loading.FMLEnvironment;
+#endif
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.EntityModel;
 import net.minecraft.client.model.animal.armadillo.AdultArmadilloModel;
@@ -151,7 +159,8 @@ public class VanillaVisuals {
     // Stable visuals are enabled by default always.
     public static final boolean STABLE = true;
     // Experimental visuals are enabled by default in dev.
-    public static final boolean EXPERIMENTAL = VanillinXplat.INSTANCE.isDevelopmentEnvironment();
+    public static final boolean EXPERIMENTAL = #if FABRIC FabricLoader.getInstance().isDevelopmentEnvironment()
+            #else !FMLEnvironment.isProduction() #endif;
     private static final Identifier STRAY_CLOTHES = Identifier.withDefaultNamespace(
             "textures/entity/skeleton/stray_overlay.png");
     private static final Identifier SLIME_TEXTURE = Identifier.withDefaultNamespace("textures/entity/slime/slime.png");
@@ -662,7 +671,15 @@ public class VanillaVisuals {
             .rotateX((float) Math.toRadians(180.0))
             .translate(-0.5F, -0.518F, -0.5F);
 
+    private static void warmModels() {
+        FallingBlockVisual.warmModel();
+        FarVisuals.warmTerrainRows(Blocks.CHEST.defaultBlockState(), ContainerFarVisuals.CHEST);
+        FarVisuals.warmTerrainRows(Blocks.SHULKER_BOX.defaultBlockState(), ContainerFarVisuals.SHULKER_BOX);
+    }
+
     public static void init() {
+        BackendManagerImpl.registerModelWarmup(VanillaVisuals::warmModels);
+
         builder(BlockEntityTypes.BELL)
                 .factory(BellVisual::new)
                 .apply(STABLE);
@@ -1334,43 +1351,44 @@ public class VanillaVisuals {
     }
 
     private static Function<LivingEntityRenderState, Identifier> villagerType(String path, String dir) {
+        var textures = villagerTextures(path, dir);
         return s -> {
             VillagerData d = ((VillagerDataHolderRenderState) s).getVillagerData();
-            return d == null ? null : d.type().unwrapKey().map(k -> villagerTex(path, dir, k.identifier()))
-                                       .orElse(null);
+            if (d == null) return null;
+            var key = d.type().unwrapKey().orElse(null);
+            return key == null ? null : textures.get(key.identifier());
         };
     }
 
     private static Function<LivingEntityRenderState, Identifier> villagerProfession(String path) {
+        var textures = villagerTextures(path, "profession");
         return s -> {
             VillagerData d = ((VillagerDataHolderRenderState) s).getVillagerData();
             if (d == null || d.profession().is(VillagerProfession.NONE)) {
                 return null;
             }
-            return d.profession().unwrapKey().map(k -> villagerTex(path, "profession", k.identifier())).orElse(null);
+            var key = d.profession().unwrapKey().orElse(null);
+            return key == null ? null : textures.get(key.identifier());
         };
     }
 
     private static Function<LivingEntityRenderState, Identifier> villagerLevel(String path) {
+        String prefix = "textures/entity/" + path + "/profession_level/";
+        var levels = List.of("stone", "iron", "gold", "emerald", "diamond").stream()
+                .map(name -> Identifier.withDefaultNamespace(prefix + name + ".png")).toList();
         return s -> {
             VillagerData d = ((VillagerDataHolderRenderState) s).getVillagerData();
             if (d == null || d.profession().is(VillagerProfession.NONE) || d.profession()
                                                                             .is(VillagerProfession.NITWIT)) {
                 return null;
             }
-            String name = switch (Math.clamp(d.level(), 1, 5)) {
-                case 1 -> "stone";
-                case 2 -> "iron";
-                case 3 -> "gold";
-                case 4 -> "emerald";
-                default -> "diamond";
-            };
-            return villagerTex(path, "profession_level", Identifier.withDefaultNamespace(name));
+            return levels.get(Math.clamp(d.level(), 1, levels.size()) - 1);
         };
     }
 
-    private static Identifier villagerTex(String path, String type, Identifier key) {
-        return key.withPath(p -> "textures/entity/" + path + "/" + type + "/" + p + ".png");
+    private static RendererReloadCache<Identifier, Identifier> villagerTextures(String path, String type) {
+        String prefix = "textures/entity/" + path + "/" + type + "/";
+        return new RendererReloadCache<>(key -> key.withPath(prefix + key.getPath() + ".png"));
     }
 
     private static VillagerMetadataSection.Hat villagerHat(Identifier texture) {
@@ -1390,22 +1408,22 @@ public class VanillaVisuals {
     }
 
     private static Predicate<LivingEntityRenderState> villagerTypeHatVisible(String path) {
+        var professions = villagerTextures(path, "profession");
+        var types = villagerTextures(path, "type");
         return s -> {
             VillagerData d = ((VillagerDataHolderRenderState) s).getVillagerData();
             if (d == null) {
                 return true;
             }
-            VillagerMetadataSection.Hat professionHat = d.profession().unwrapKey()
-                                                         .map(k -> villagerHat(
-                                                                 villagerTex(path, "profession", k.identifier())))
-                                                         .orElse(VillagerMetadataSection.Hat.NONE);
+            var profession = d.profession().unwrapKey().orElse(null);
+            if (profession == null) return true;
+            var professionHat = villagerHat(professions.get(profession.identifier()));
             if (professionHat == VillagerMetadataSection.Hat.NONE) {
                 return true;
             }
-            VillagerMetadataSection.Hat typeHat = d.type().unwrapKey()
-                                                   .map(k -> villagerHat(villagerTex(path, "type", k.identifier())))
-                                                   .orElse(VillagerMetadataSection.Hat.NONE);
-            return professionHat == VillagerMetadataSection.Hat.PARTIAL && typeHat != VillagerMetadataSection.Hat.FULL;
+            if (professionHat != VillagerMetadataSection.Hat.PARTIAL) return false;
+            var type = d.type().unwrapKey().orElse(null);
+            return type == null || villagerHat(types.get(type.identifier())) != VillagerMetadataSection.Hat.FULL;
         };
     }
 

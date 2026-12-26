@@ -6,6 +6,7 @@ import dev.engine_room.flywheel.backend.engine.embed.EmbeddedEnvironment;
 import dev.engine_room.flywheel.lib.model.FaceOccluder;
 import dev.engine_room.flywheel.lib.model.MeshFaces;
 import dev.engine_room.flywheel.lib.model.SimpleModel;
+import dev.engine_room.flywheel.lib.queues.MpscUnboundedXaddArrayQueue;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -21,6 +22,7 @@ import org.joml.Matrix4fc;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.LongConsumer;
 
 // Queue-driven: never walk every tracked instance per frame.
 final class FaceCulling {
@@ -28,7 +30,8 @@ final class FaceCulling {
     private final DrawManager<?> manager;
     private final LevelAccessor level;
     private final boolean enabled;
-    private final ConcurrentLinkedQueue<Tracked<?>> queue = new ConcurrentLinkedQueue<>();
+    // Visual workers publish changes. Only the render thread drains them, after the frame plan joins.
+    private final MpscUnboundedXaddArrayQueue<Tracked<?>> queue = new MpscUnboundedXaddArrayQueue<>(1024);
     private final ConcurrentLinkedQueue<Long> dirtyChunks = new ConcurrentLinkedQueue<>();
     private final LongOpenHashSet invalidatedChunks = new LongOpenHashSet();
     private final IdentityHashMap<Instance, Tracked<?>> instances = new IdentityHashMap<>();
@@ -47,7 +50,9 @@ final class FaceCulling {
     private final Set<AbstractInstancer<?>> moved = Collections.newSetFromMap(new IdentityHashMap<>());
     @SuppressWarnings("unchecked")
     private final List<Tracked<?>>[] wheel = new List[WHEEL_MASK + 1];
-    private Tracked<?> collecting;
+    // The render thread visits one entry at a time, both when dropping its old watches and testing new faces.
+    private final LongConsumer removeWatch = this::removeWatch;
+    private Tracked<?> currentEntry;
     private long frame;
 
     FaceCulling(DrawManager<?> manager, LevelAccessor level) {
@@ -90,7 +95,13 @@ final class FaceCulling {
             if (!invalidatedChunks.add(key)) continue;
             coverage.remove(key);
             var affected = watchers.get(key);
-            if (affected != null) for (var entry : affected) entry.changed();
+            if (affected != null) {
+                for (var entry : affected) {
+                    // The entry may stay on the delay wheel beyond this flush.
+                    entry.resultValid = false;
+                    entry.changed();
+                }
+            }
         }
         this.view.set(view);
         for (var embedding : embeddings.values()) {
@@ -138,32 +149,43 @@ final class FaceCulling {
         }
         if (!entry.registered) register(entry);
         if (!handle.isVisible()) return;
-        unwatch(entry);
-        hidden.clear();
         entry.key.type().transform().write(handle.slabPtr(), view, pose);
         if (entry.key.environment() instanceof EmbeddedEnvironment embedded) pose.mulLocal(embedded.pose());
-        if (pose.isAffine() && pose.isFinite()) {
-            collecting = entry;
+        if (entry.resultValid && entry.originX == origin.getX() && entry.originY == origin.getY()
+                && entry.originZ == origin.getZ() && entry.lastPose.properties() == pose.properties()
+                && entry.lastPose.equals(pose)) return;
+
+        unwatch(entry);
+        hidden.clear();
+        entry.resultValid = pose.isAffine() && pose.isFinite();
+        if (entry.resultValid) {
+            entry.lastPose.set(pose);
+            entry.originX = origin.getX();
+            entry.originY = origin.getY();
+            entry.originZ = origin.getZ();
+            currentEntry = entry;
             int offset = 0;
             for (int i = 0; i < entry.geometry.faces.length; i++) {
                 var faces = entry.geometry.faces[i];
                 if (faces != null) {
                     var material = entry.key.model().meshes().get(i).material();
-                    faces.hidden(pose, origin.getX(), origin.getY(), origin.getZ(),
-                            material.backfaceCulling() ? oneSided : twoSided, meshHidden);
-                    for (int bit = meshHidden.nextSetBit(0); bit >= 0; bit = meshHidden.nextSetBit(bit + 1))
-                        hidden.set(offset + bit);
+                    faces.hidden(pose, entry.originX, entry.originY, entry.originZ,
+                            material.backfaceCulling() ? oneSided : twoSided, offset == 0 ? hidden : meshHidden);
+                    if (offset != 0) {
+                        for (int bit = meshHidden.nextSetBit(0); bit >= 0; bit = meshHidden.nextSetBit(bit + 1)) {
+                            hidden.set(offset + bit);
+                        }
+                    }
                     offset += faces.triangleCount();
                 }
             }
-            collecting = null;
+            currentEntry = null;
         }
         if (hidden.isEmpty()) {
             releaseVariant(entry);
         } else if (entry.variant == null || !entry.variant.hidden.equals(hidden)) {
             releaseVariant(entry);
-            entry.variant = entry.geometry.variants.computeIfAbsent((BitSet) hidden.clone(),
-                    bits -> new Variant(bits, entry.geometry.view(bits)));
+            entry.variant = entry.geometry.variant(hidden);
             entry.variant.users++;
         }
         var target = entry.variant == null ? entry.key.model() : entry.variant.model;
@@ -172,6 +194,7 @@ final class FaceCulling {
 
     private void register(Tracked<?> entry) {
         entry.registered = true;
+        entry.resultValid = false;
         var previous = instances.put(entry.instance, entry);
         if (previous != null) release(previous);
         entry.geometry = geometry.computeIfAbsent(entry.key.model(), Geometry::new);
@@ -192,8 +215,9 @@ final class FaceCulling {
         if (level.isOutsideBuildHeight(y)) return false;
         long cell = BlockPos.asLong(x, y, z);
         long chunk = ChunkPos.pack(x >> 4, z >> 4);
-        if (collecting.chunks.add(chunk))
-            watchers.computeIfAbsent(chunk, _ -> Collections.newSetFromMap(new IdentityHashMap<>())).add(collecting);
+        if (currentEntry.chunks == null) currentEntry.chunks = new LongOpenHashSet(4);
+        if (currentEntry.chunks.add(chunk))
+            watchers.computeIfAbsent(chunk, _ -> Collections.newSetFromMap(new IdentityHashMap<>())).add(currentEntry);
         var cells = coverage.computeIfAbsent(chunk, _ -> new Long2IntOpenHashMap());
         int mask = cells.get(cell);
         int known = 1 << facing.ordinal(), covered = known << 6;
@@ -211,15 +235,20 @@ final class FaceCulling {
     }
 
     private void unwatch(Tracked<?> entry) {
-        for (long chunk : entry.chunks) {
-            var entries = watchers.get(chunk);
-            entries.remove(entry);
-            if (entries.isEmpty()) {
-                watchers.remove(chunk);
-                coverage.remove(chunk);
-            }
-        }
+        if (entry.chunks == null || entry.chunks.isEmpty()) return;
+        currentEntry = entry;
+        entry.chunks.forEach(removeWatch);
+        currentEntry = null;
         entry.chunks.clear();
+    }
+
+    private void removeWatch(long chunk) {
+        var entries = watchers.get(chunk);
+        entries.remove(currentEntry);
+        if (entries.isEmpty()) {
+            watchers.remove(chunk);
+            coverage.remove(chunk);
+        }
     }
 
     private void releaseVariant(Tracked<?> entry) {
@@ -251,7 +280,7 @@ final class FaceCulling {
         }
         for (var entry : instances.values()) {
             entry.registered = false;
-            entry.chunks.clear();
+            entry.chunks = null;
             entry.variant = null;
         }
         dirtyChunks.clear();
@@ -267,7 +296,10 @@ final class FaceCulling {
         final InstanceHandleImpl<?> handle;
         final I instance;
         final InstancerKey<I> key;
-        final LongOpenHashSet chunks = new LongOpenHashSet();
+        final Matrix4f lastPose = new Matrix4f();
+        int originX, originY, originZ;
+        boolean resultValid;
+        LongOpenHashSet chunks;
         volatile boolean queued, dirty;
         boolean registered, deferred;
         int delay;
@@ -286,10 +318,12 @@ final class FaceCulling {
 
         // Any thread; a lost race only enqueues twice.
         void changed() {
-            dirty = true;
+            if (!dirty) {
+                dirty = true;
+            }
             if (!queued) {
                 queued = true;
-                owner.queue.add(this);
+                owner.queue.offer(this);
             }
         }
     }
@@ -318,6 +352,16 @@ final class FaceCulling {
                 var mesh = model.meshes().get(i);
                 if (eligible(mesh)) faces[i] = MeshFaces.of(mesh.mesh());
             }
+        }
+
+        Variant variant(BitSet hidden) {
+            var variant = variants.get(hidden);
+            if (variant == null) {
+                var bits = (BitSet) hidden.clone();
+                variant = new Variant(bits, view(bits));
+                variants.put(bits, variant);
+            }
+            return variant;
         }
 
         Model view(BitSet hidden) {

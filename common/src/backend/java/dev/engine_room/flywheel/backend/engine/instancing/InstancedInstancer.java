@@ -61,6 +61,15 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
         super(key, recreate);
     }
 
+    @Override
+    public void resetMotionHistory() {
+        freshFrom = 0;
+        remapped = false;
+        moved.clear();
+        // The next upload takes every surviving slot from the new origin, even after compaction.
+        movesTracked = false;
+    }
+
     @Nullable
     public GpuBuffer instanceTexels() {
         return instanceTexels;
@@ -123,7 +132,7 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
         }
 
         // The previous upload holds the previous frame's instances; indices below freshFrom hold occupants it had.
-        int kept = Math.min(Math.min(uploadedCount, count), freshFrom);
+        int kept = keptInstances(count);
         if (keepHistory) {
             prepareHistory(count);
             if (!remapped) {
@@ -225,7 +234,8 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
     private void uploadMoved(int count, int kept) {
         if (!movesTracked) {
             moved.set(0, kept);
-        } else if (moved.length() > kept) {
+        }
+        if (moved.length() > kept) {
             moved.clear(kept, moved.length());
         }
         uploadMoved(moved, count);
@@ -233,9 +243,16 @@ public class InstancedInstancer<I extends Instance> extends BaseInstancer<I> {
         movesTracked = true;
     }
 
+    /**
+     * Before {@link #finishInstanceUpload}: the instances below it were in the previous upload.
+     */
+    protected final int keptInstances(int count) {
+        return Math.min(Math.min(uploadedCount, count), freshFrom);
+    }
+
     /** Gather only changed occupants before a producer overwrites its current instance buffer. */
     protected final void gatherMovedHistory(int count) {
-        int kept = Math.min(Math.min(uploadedCount, count), freshFrom);
+        int kept = keptInstances(count);
         for (int i = changed.nextSetBit(0); i >= 0 && i < kept; i = changed.nextSetBit(i + 1)) {
             moved.set(i);
         }

@@ -8,6 +8,7 @@ _FLW_LAYER_STORAGE
 _FLW_LAYER_LIGHT
 
 void main() {
-    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(screenSize)))) return;
+    if (!flw_oitActive || flw_count == 0u || flw_overflow != 0u
+            || any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(screenSize)))) return;
     _FLW_LAYER_SORT
 }

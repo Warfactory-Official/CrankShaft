@@ -18,7 +18,6 @@ import java.util.function.Consumer;
  * layer, emitting into a transparency window. {@code device}: the device's extras, applied before the producer's own.
  */
 public final class FarLayerProducerShaders {
-    private static final OitMode[] WAVELET = {OitMode.DEPTH_RANGE, OitMode.GENERATE_COEFFICIENTS, OitMode.EVALUATE};
     private static final RawSource KEEP = new RawSource("far native acceptance", """
             uniform sampler2D _flw_farRawOpaque;
             uniform vec3 _flw_farRawCamera;
@@ -215,7 +214,7 @@ public final class FarLayerProducerShaders {
      */
     public record Output(@Nullable OitInsertMode insert, boolean emission) {
         public int stages() {
-            return insert == null && !emission ? WAVELET.length : 1;
+            return insert == null && !emission ? OitMode.PRODUCERS.length : 1;
         }
 
         /**
@@ -227,7 +226,7 @@ public final class FarLayerProducerShaders {
 
         void appendProducer(Compilation fragment, int stage, boolean externalFirstOutput) {
             if (emission) RawOitShaders.appendEmission(fragment, insert, externalFirstOutput);
-            else RawOitShaders.appendProducer(fragment, insert == null ? WAVELET[stage] : null, insert,
+            else RawOitShaders.appendProducer(fragment, insert == null ? OitMode.PRODUCERS[stage] : null, insert,
                     externalFirstOutput);
         }
     }

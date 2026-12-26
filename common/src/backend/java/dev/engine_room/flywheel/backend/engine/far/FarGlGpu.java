@@ -68,6 +68,7 @@ import java.util.function.IntFunction;
  * pipelines from the indirect engine, drawn through {@link FarGlDraw} inside a host's pass-free window.
  */
 final class FarGlGpu implements FarGpu {
+    private static final float[] CLEAR_ZERO = {0, 0, 0, 0};
     private static final int UBO_INSTANCE_DRAW = 11;
     private static final int UBO_EMBED_DRAW = 12;
     private static final int DRAW_BYTES = 48;
@@ -208,12 +209,12 @@ final class FarGlGpu implements FarGpu {
 
     @Override
     public Scope hostScope() {
-        return FarGlState.capture()::close;
+        return FarGlState.capture();
     }
 
     @Override
     public Scope publicationScope() {
-        return FarComputeState.captureLayerPublication()::close;
+        return FarComputeState.captureLayerPublication();
     }
 
     @Override
@@ -444,8 +445,8 @@ final class FarGlGpu implements FarGpu {
             GlStateOps._disableScissorTest();
             GlStateOps._colorMask(0, 15);
             GlStateOps._depthMask(true);
-            GL45C.glClearNamedFramebufferfv(rawFramebuffer, GL11C.GL_COLOR, 0, new float[]{0, 0, 0, 0});
-            GL45C.glClearNamedFramebufferfv(rawFramebuffer, GL11C.GL_DEPTH, 0, new float[]{0});
+            GL45C.glClearNamedFramebufferfv(rawFramebuffer, GL11C.GL_COLOR, 0, CLEAR_ZERO);
+            GL45C.glClearNamedFramebufferfv(rawFramebuffer, GL11C.GL_DEPTH, 0, CLEAR_ZERO);
         }
 
         @Override
@@ -502,7 +503,7 @@ final class FarGlGpu implements FarGpu {
                 GL30C.GL_CLIP_DISTANCE0 + 2, GL30C.GL_CLIP_DISTANCE0 + 3, GL32C.GL_DEPTH_CLAMP};
         private final GlScratch scratch;
         private final RenderPass pass;
-        private final boolean[] enabled = new boolean[CAPABILITIES.length];
+        private final int enabled;
         private @Nullable RenderPipeline lastPipeline;
         private @Nullable Identifier lastTexture;
         private @Nullable GpuSampler lastSampler;
@@ -524,10 +525,12 @@ final class FarGlGpu implements FarGpu {
             pass.setUniform("Sampler1", mc.gameRenderer.overlayTexture().getTextureView(), lightOverlaySampler);
             pass.setUniform("Sampler2", mc.gameRenderer.lightmap(), lightOverlaySampler);
             pass.setUniform("_FlwRenderOrigin", inputs.renderOrigin());
+            int mask = 0;
             for (int i = 0; i < CAPABILITIES.length; i++) {
-                enabled[i] = GL11C.glIsEnabled(CAPABILITIES[i]);
+                if (GL11C.glIsEnabled(CAPABILITIES[i])) mask |= 1 << i;
                 GL11C.glEnable(CAPABILITIES[i]);
             }
+            enabled = mask;
         }
 
         @Override
@@ -567,7 +570,7 @@ final class FarGlGpu implements FarGpu {
         @Override
         public void close() {
             for (int i = 0; i < CAPABILITIES.length; i++) {
-                if (!enabled[i]) {
+                if ((enabled & (1 << i)) == 0) {
                     GL11C.glDisable(CAPABILITIES[i]);
                 }
             }

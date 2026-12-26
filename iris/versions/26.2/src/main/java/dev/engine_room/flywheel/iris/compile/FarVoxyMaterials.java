@@ -16,7 +16,6 @@ import io.github.douira.glsl_transformer.ast.transform.SingleASTTransformer;
 import io.github.douira.glsl_transformer.ast.traversal.ASTBaseVisitor;
 
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -45,8 +44,8 @@ final class FarVoxyMaterials {
         var tree = parser.parseSeparateTranslationUnit("#version 460 core\n" + source);
         var root = tree.getRoot();
         var reachable = FarVoxyNormals.reachable(root);
-        var materialSamplers = Stream.of(layout.getRoot(), root)
-                                     .flatMap(declarations -> declarations.nodeIndex.getStream(DeclarationMember.class))
+        var declarations = layout.getRoot().nodeIndex.getStream(DeclarationMember.class);
+        var materialSamplers = Stream.concat(declarations, root.nodeIndex.getStream(DeclarationMember.class))
                                      .filter(member -> !member.hasAncestor(FunctionDefinition.class))
                                      .filter(member -> CHANNELS.containsKey(member.getName().getName()))
                                      .filter(member -> ASTPrinter.printSimple(
@@ -81,34 +80,36 @@ final class FarVoxyMaterials {
             var library = new Compilation();
             library.version(GlslVersion.V460);
             library.appendComponent(new RawSource("far material tangent basis", BASIS));
-            var declarations = parser.parseTranslationUnit(root, library.assembledSource());
+            var basisDeclarations = parser.parseTranslationUnit(root, library.assembledSource());
             tree.injectNodes(ASTInjectionPoint.BEFORE_FUNCTIONS,
-                    declarations.getChildren().stream().map(node -> node.cloneInto(root)).toList());
-            declarations.detachAndDelete();
+                    basisDeclarations.getChildren().stream().map(node -> node.cloneInto(root)).toList());
+            basisDeclarations.detachAndDelete();
         }
         return new Result(tree.getChildren().stream().map(ASTPrinter::printSimple).collect(Collectors.joining("\n")),
                 sampled);
     }
 
     private static String viewMatrix(ASTNode node) {
-        String[] matrix = {null};
-        new ASTBaseVisitor<Void>() {
+        var visitor = new ASTBaseVisitor<Void>() {
+            String matrix;
+
             @Override
             public Void visitReferenceExpression(ReferenceExpression reference) {
                 String name = reference.getIdentifier().getName();
-                if (Set.of("vxModelView", "gbufferModelView").contains(name)) matrix[0] = name;
+                if (name.equals("vxModelView") || name.equals("gbufferModelView")) matrix = name;
                 return null;
             }
 
             @Override
             public Void visitFunctionCallExpression(FunctionCallExpression call) {
                 if (call.getFunctionName() != null && call.getFunctionName().getName().equals("player_view")) {
-                    matrix[0] = "vxModelView";
+                    matrix = "vxModelView";
                 }
                 return super.visitFunctionCallExpression(call);
             }
-        }.visit(node);
-        return matrix[0];
+        };
+        visitor.visit(node);
+        return visitor.matrix;
     }
 
     record Result(String source, boolean usesMaterialMaps) {

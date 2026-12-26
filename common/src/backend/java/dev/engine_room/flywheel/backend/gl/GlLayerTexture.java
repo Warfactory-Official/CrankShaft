@@ -10,7 +10,7 @@ import com.mojang.renderpearl.frontend.FrontendGpuDevice;
 
 public final class GlLayerTexture extends GlTexture {
     private GlLayerTexture(int viewId, String label, GpuFormat format, int width, int height) {
-        // GpuDevice.backend is access-widened (NeoForge accesstransformer.cfg / Fabric accesswidener).
+        // Both loaders expose GpuDevice.backend.
         #if MC >= 26.4
         GlDevice device = (GlDevice) ((FrontendGpuDevice) RenderSystem.getDevice()).backend;
         super(device, USAGE_RENDER_ATTACHMENT | USAGE_TEXTURE_BINDING | USAGE_COPY_DST, label, format, width, height,

@@ -1,8 +1,7 @@
 package dev.engine_room.flywheel.backend.engine;
 
 import dev.engine_room.flywheel.api.material.Material;
-import it.unimi.dsi.fastutil.objects.Object2IntMap;
-import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
 import net.minecraft.resources.Identifier;
 
 import java.util.ArrayList;
@@ -21,9 +20,10 @@ public final class BindlessSlots {
      */
     public static final int MAX_SLOTS = 65536;
     public static final int FIRST_MATERIAL_SLOT = 16;
-    // Slot 0 is reserved (a draw command's packedTexIndices of 0 = "no slot"), so slots.getInt's 0 default
-    // doubles as the not-yet-allocated marker.
-    private static final Object2IntMap<Key> slots = new Object2IntOpenHashMap<>();
+    // A slot is 16 bits in the draw command. Keep the four blur/mipmap combinations together,
+    // with a separate word for textures that supply their own sampler. Zero means unassigned.
+    private static final Object2LongOpenHashMap<Identifier> materialSamplers = new Object2LongOpenHashMap<>();
+    private static final Object2LongOpenHashMap<Identifier> textureSamplers = new Object2LongOpenHashMap<>();
     private static final List<Key> keys = new ArrayList<>();
 
     private BindlessSlots() {
@@ -33,17 +33,23 @@ public final class BindlessSlots {
      * The permanent slot for {@code material}'s texture + filter pair; allocates on first sight.
      */
     public static int slot(Material material) {
-        Key key = new Key(material.texture(), material.blur(), material.mipmap(), material.useTextureSampler());
-        int s = slots.getInt(key);
-        if (s == 0) {
-            s = keys.size() + FIRST_MATERIAL_SLOT;
-            if (s >= MAX_SLOTS) {
-                throw new IllegalStateException("Bindless texture slot registry exhausted (" + MAX_SLOTS + " slots)");
-            }
-            slots.put(key, s);
-            keys.add(key);
+        var texture = material.texture();
+        boolean blur = material.blur();
+        boolean mipmap = material.mipmap();
+        boolean useTextureSampler = material.useTextureSampler();
+        var slots = useTextureSampler ? textureSamplers : materialSamplers;
+        int shift = (blur ? 16 : 0) | (mipmap ? 32 : 0);
+        long word = slots.getLong(texture);
+        int slot = (int) (word >>> shift) & 0xFFFF;
+        if (slot != 0) return slot;
+
+        slot = keys.size() + FIRST_MATERIAL_SLOT;
+        if (slot >= MAX_SLOTS) {
+            throw new IllegalStateException("Bindless texture slot registry exhausted (" + MAX_SLOTS + " slots)");
         }
-        return s;
+        slots.put(texture, word | (long) slot << shift);
+        keys.add(new Key(texture, blur, mipmap, useTextureSampler));
+        return slot;
     }
 
     public static int count() {

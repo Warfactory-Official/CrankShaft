@@ -3,7 +3,8 @@
   "name": "MakeUp UltraFast",
   "testedVersions": [
     "MakeUp UltraFast 9.5e",
-    "MakeUp UltraFast 9.5f"
+    "MakeUp UltraFast 9.5f",
+    "MakeUp UltraFast 9.6b"
   ],
   "matches": [
     {
@@ -33,7 +34,8 @@
     ],
     "paths": [],
     "fingerprints": [
-      "767a0e162f3da9705ab2e198ac978a9f5fbf17190bf7806986912284f59c4a0b"
+      "767a0e162f3da9705ab2e198ac978a9f5fbf17190bf7806986912284f59c4a0b",
+      "602408826c5c51119d92874a552a320f5a55fc210e4de309c91d5f0b56244683"
     ]
   }
 }

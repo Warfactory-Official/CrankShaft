@@ -5,7 +5,6 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
-import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
@@ -21,7 +20,6 @@ import dev.engine_room.flywheel.backend.engine.terrain.TerrainAtlasFilter;
 import dev.engine_room.flywheel.backend.engine.uniform.FrameUniforms;
 import dev.engine_room.flywheel.backend.vk.VkContext;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkBindlessTable;
-import dev.engine_room.flywheel.compat.backend.RenderPassOps;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.ProjectionMatrixBuffer;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
@@ -29,22 +27,28 @@ import net.minecraft.client.renderer.texture.TextureManager;
 import org.joml.Matrix4f;
 import org.jspecify.annotations.Nullable;
 
-import java.util.OptionalDouble;
 import java.util.function.Consumer;
 
 final class VkOitRenderer {
     private final VkIndirectDrawManager m;
     private final OitFramebuffer oitFramebuffer = new OitFramebuffer();
+    private final RenderTargetPass compositePass = new RenderTargetPass(() -> "flywheel:vk/oit/composite");
     private final VkWaveletOitChain waveletChain;
     private final VkOitProducers mainProducers = new VkOitProducers();
     private final VkOitProducers hostProducers = new VkOitProducers();
     private final ProjectionMatrixBuffer hostProjection = new ProjectionMatrixBuffer("flywheel:vk/oit/host");
+    final VkSortedLayer sortedLayer;
+    private final Runnable release = this::release;
     @Nullable
     private VkInsertOitChain insertChain;
+    // A host resolved in the wavelets since the main view did: the storage of both stays.
+    private boolean hostWavelets;
 
     VkOitRenderer(VkIndirectDrawManager manager) {
         this.m = manager;
+        sortedLayer = new VkSortedLayer(manager);
         VkHostOit.register(this);
+        OitConfig.registerStorage(release);
         this.waveletChain = new VkWaveletOitChain(manager, oitFramebuffer);
     }
 
@@ -77,7 +81,7 @@ final class VkOitRenderer {
                            @Nullable SodiumTerrainOitReplay terrain, @Nullable NativeOitReplay nativeReplay,
                            @Nullable Host host) {
         boolean instanceAdditive = host == null && !m.uberOitAdditiveMultiDraws.isEmpty();
-        boolean useOit = host == null && !m.uberOitMultiDraws.isEmpty() || instanceAdditive;
+        boolean useOit = host == null && m.hasTranslucentInstances();
         boolean hasBer = ber != null && !ber.isEmpty();
         boolean canInsert = terrain == null || terrain instanceof VkFoldedOitReplay;
         OitInsertMode requestedInsertMode = OitConfig.resolveInsertMode();
@@ -87,16 +91,36 @@ final class VkOitRenderer {
         }
         OitInsertMode insertMode = host != null ? host.mode() : nativeReplay != null || canInsert ? requestedInsertMode
                 : null;
+        boolean blocks = host == null && m.sortedBlocks.largest() != null;
+        boolean layers = #if MC < 26.3 fabulous != null #else false #endif;
+        sortedLayer.reset();
+        if (host == null && !blocks) sortedLayer.release();
+        // TODO: native producers keep the blocks in the wavelets.
+        if (blocks && requestedInsertMode == null && canInsert && nativeReplay == null
+                && blendsInABuffer((VkFoldedOitReplay) terrain, layers, instanceAdditive)) {
+            insertMode = OitInsertMode.ABUFFER;
+        }
         VkOitProducers producers = host != null ? hostProducers : mainProducers;
         if (host != null) hostProducers.host(host.target(), host.emission(), host.producer());
         boolean hasMain = host != null || mainProducers.select(insertMode);
-        boolean idle = !useOit && chunks == null && !hasBer && terrain == null && nativeReplay == null && !hasMain;
+        if (blocks && insertMode != null && insertMode == requestedInsertMode) {
+            sortedLayer.begin(insertMode, layers, instanceAdditive, nativeReplay != null || mainProducers.hasEmission());
+        }
+        boolean terrainOnly = !useOit && chunks == null && !hasBer && nativeReplay == null && !hasMain;
         #if MC < 26.3
         boolean hasFabulous = fabulous != null && fabulous.hasAny();
-        idle &= !hasFabulous;
+        terrainOnly &= !hasFabulous;
         #endif
-        if (idle) {
-            return false;
+        if (terrainOnly) {
+            if (terrain == null) {
+                // Nothing translucent is left for the A-buffer that stood in for the wavelets.
+                if (requestedInsertMode == null) deleteInsertChain();
+                return false;
+            }
+            // A mesh capture can own an empty frame. Keep Sodium suppressed without opening OIT passes.
+            if (terrain instanceof VkFoldedOitReplay captured && !captured.hasGeometry()) {
+                return true;
+            }
         }
 
         GpuBuffer vertexBuffer = m.meshPool.vertexBuffer();
@@ -146,21 +170,17 @@ final class VkOitRenderer {
             if (hasAdditive) {
                 oitFramebuffer.prepareEmission();
             }
-            if (insertChain != null) {
-                insertChain.delete();
-                insertChain = null;
-            }
+            if (host == null) deleteInsertChain();
+            else hostWavelets = true;
         } else {
-            oitFramebuffer.releaseChainTargets();
-            if (insertChain != null && insertChain.mode != insertMode) {
-                insertChain.delete();
-                insertChain = null;
-            }
+            if (!hostWavelets) oitFramebuffer.releaseChainTargets();
+            if (insertChain != null && insertChain.mode != insertMode) deleteInsertChain();
             if (insertChain == null) {
                 insertChain = switch (insertMode) {
                     case KBUFFER -> new VkKbufferOitChain(m, oitFramebuffer);
                     case MLAB -> new VkMlabOitChain(m, oitFramebuffer);
-                    case ABUFFER -> new VkAbufferOitChain(m, oitFramebuffer);
+                    case ABUFFER -> new VkAbufferOitChain(m, oitFramebuffer, requestedInsertMode == null
+                            ? VkAbufferOitChain.STAND_IN_DEPTH : GlInsertOitChain.ABUF_DEPTH);
                 };
             }
             #if MC < 26.3
@@ -169,8 +189,10 @@ final class VkOitRenderer {
             }
             #endif
         }
-        GpuBufferSlice dynamicTransforms = RenderSystem.getDynamicUniforms()
-                                                       .writeTransform(new Matrix4f(m.renderModelView));
+        if (host == null) hostWavelets = false;
+        GpuBufferSlice dynamicTransforms = host == null
+                ? m.renderPassUniforms.dynamicTransforms(m.renderModelView)
+                : RenderSystem.getDynamicUniforms().writeTransform(new Matrix4f(m.renderModelView));
 
         GpuSampler atlasSampler = TerrainAtlasFilter.sampler();
         GpuSampler loSampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
@@ -179,13 +201,9 @@ final class VkOitRenderer {
         GpuTextureView overlayView = mc.gameRenderer.overlayTexture().getTextureView();
         GpuTextureView lightmapView = mc.gameRenderer.lightmap();
 
-        long[] coefficientViews = new long[4];
         long depthBoundsVk = 0L;
         long accumulateVk = 0L;
         if (!insert) {
-            for (int i = 0; i < 4; i++) {
-                coefficientViews[i] = VkContext.imageView(oitFramebuffer.coefficientsView(i));
-            }
             depthBoundsVk = VkContext.imageView(oitFramebuffer.depthBoundsView());
             accumulateVk = VkContext.imageView(oitFramebuffer.accumulateView());
         }
@@ -199,7 +217,7 @@ final class VkOitRenderer {
                 VkContext.imageView(blueNoiseTexView),
                 VkContext.sampler(noiseSampler),
                 VkContext.sampler(oitSampler),
-                coefficientViews,
+                oitFramebuffer.vkCoefficientViews(),
                 accumulateVk);
         OitReplay replay = new OitReplay(#if MC < 26.3 fabulous, #endif dynamicTransforms, lightmapView, overlayView,
                 blueNoiseTexView,
@@ -210,20 +228,16 @@ final class VkOitRenderer {
         // A host's depth range starts below every view depth its far plane allows.
         float far = host != null ? Float.MAX_VALUE : FrameUniforms.getDepthFar();
 
-        m.warmTextures(mc.getTextureManager());
+        m.prepareTextures(mc.getTextureManager(), overlayView, lightmapView, loSampler);
         if (VkPrograms.bindlessTexturesEnabled()) {
-            VkBindlessTable.refresh(mc.getTextureManager());
-            VkBindlessTable.setReserved(VkBindlessTable.SLOT_OVERLAY, frame.overlayView(), frame.overlaySampler());
-            VkBindlessTable.setReserved(VkBindlessTable.SLOT_LIGHTMAP, frame.lightmapView(), frame.overlaySampler());
-            VkBindlessTable.setReserved(VkBindlessTable.SLOT_BLUE_NOISE, frame.blueNoiseView(),
-                    frame.blueNoiseSampler());
+            VkBindlessTable.setReserved(VkBindlessTable.SLOT_BLUE_NOISE, blueNoiseTexView, noiseSampler);
             // The main chain's reads; a host's raw windows bind their own.
             if (!insert && host == null) {
-                VkBindlessTable.setReserved(VkBindlessTable.SLOT_DEPTH_RANGE, frame.depthRangeView(),
-                        frame.oitSampler());
+                VkBindlessTable.setReserved(VkBindlessTable.SLOT_DEPTH_RANGE, oitFramebuffer.depthBoundsView(),
+                        oitSampler);
                 for (int i = 0; i < 4; i++) {
-                    VkBindlessTable.setReserved(VkBindlessTable.SLOT_COEFFICIENTS_BASE + i, frame.coefficientViews()[i],
-                            frame.oitSampler());
+                    VkBindlessTable.setReserved(VkBindlessTable.SLOT_COEFFICIENTS_BASE + i,
+                            oitFramebuffer.coefficientsView(i), oitSampler);
                 }
             }
         }
@@ -246,14 +260,14 @@ final class VkOitRenderer {
         if (hasFabulous) {
             LayerOitReplay.prepass(encoder, fabulous, oitFramebuffer);
         }
+        #else
+        if (useOit && ClassicSky.active()) {
+            if (insert) oitFramebuffer.prepareSize(width, height);
+            ClassicSky.prepare(encoder, oitFramebuffer);
+        }
         #endif
 
-        RenderPassDescriptor compositeDescriptor = RenderPassOps.builder(() -> "flywheel:vk/oit/composite")
-                                                                .withColorAttachment(colorView)
-                                                                .withDepthAttachment(depthView, OptionalDouble.empty())
-                                                                .withRenderArea(new RenderPass.RenderArea(0, 0,
-                                                                        width, height))
-                                                                .build();
+        var compositeDescriptor = compositePass.descriptor(colorView, depthView, width, height);
 
         ChainInputs inputs = new ChainInputs(encoder, frame, replay, vertexVk, indexVk, width, height, useOit,
                 colorView, depthView, far, compositeDescriptor, nativeReplay, nativeFrame, producers);
@@ -274,19 +288,46 @@ final class VkOitRenderer {
         return true;
     }
 
+    /**
+     * Whether the frame's sorted blocks blend among an A-buffer's samples where the wavelets would run: without them a
+     * pixel has few samples. Requests what is missing.
+     */
+    // TODO: other dense order-independent draws can overflow the stand-in's pool, where the wavelets lose nothing.
+    private boolean blendsInABuffer(@Nullable VkFoldedOitReplay terrain, boolean layers, boolean additive) {
+        OitInsertMode mode = OitInsertMode.ABUFFER;
+        if (!m.sortedBlocks.complete() || !OitConfig.supportsInsertMode(mode)) return false;
+        if (!mainProducers.select(mode) && MainOitHooks.has()) return false;
+        boolean ready = m.programs.oit().requestInserts(mode) & m.insertReady(mode);
+        if (terrain != null) ready &= terrain.requestMlab(mode);
+        ready &= sortedLayer.begin(mode, layers, additive, mainProducers.hasEmission());
+        if (!ready) sortedLayer.reset();
+        return ready;
+    }
+
     void delete() {
+        OitConfig.unregisterStorage(release);
         VkHostOit.unregister(this);
+        release();
+        mainProducers.delete();
+        hostProducers.delete();
+        hostProjection.close();
+    }
+
+    // The device destroys what frames in flight still use after them.
+    private void release() {
         #if MC >= 26.3
         VkNativeOitPass.releaseFramebuffers();
         #endif
         oitFramebuffer.delete();
-        mainProducers.delete();
-        hostProducers.delete();
-        hostProjection.close();
-        if (insertChain != null) {
-            insertChain.delete();
-            insertChain = null;
-        }
+        sortedLayer.release();
+        deleteInsertChain();
+    }
+
+    private void deleteInsertChain() {
+        if (insertChain == null) return;
+        insertChain.delete();
+        insertChain = null;
+        oitFramebuffer.releaseNearestDepth();
     }
 
     record OitFrame(GpuBufferSlice projection, GpuBufferSlice dynamicTransforms, GpuBufferSlice fog,

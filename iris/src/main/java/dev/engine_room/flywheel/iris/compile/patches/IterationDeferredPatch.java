@@ -31,6 +31,13 @@ final class IterationDeferredPatch {
     static final String NORMAL = "vec4(unpackUnorm2x16(flw_nodes[flw_farNode + 1u].z), unpackUnorm2x16(flw_nodes[flw_farNode + 1u].w))";
     private static final String WATER = "vec4(unpackUnorm2x16(flw_nodes[flw_farNode + 2u].x), unpackUnorm2x16(flw_nodes[flw_farNode + 2u].y))";
     static final String NODE_DEPTH = "uintBitsToFloat(flw_nodes[flw_farNode].y)";
+    // The demand pass runs before late lights are captured, and simple lights reuse the head for radiance.
+    static final String LIGHT_HEAD_TEST = """
+            bool flw_hasIterationLight(ivec2 pixel, uvec2 size) {
+                return flw_demandActive || (all(lessThan(uvec2(pixel), size))
+                        && flw_heads[uint(pixel.y) * size.x + uint(pixel.x)] != 0xffffffffu);
+            }
+            """;
     // LoD depth buffers hold the LoD projection; light lists compare in the main one, past its far plane outside
     // [0, 1].
     static final String LOD_BOUND_PROTOTYPE = "float flw_lodBound(float depth, float lod);";
@@ -66,8 +73,9 @@ final class IterationDeferredPatch {
             ShaderDeclarations.uniform(tree, root, parser, "vec2", "screenSize");
             ShaderDeclarations.uniform(tree, root, parser, "sampler2D", "pixelData2D");
             inject(tree, parser,
-                    DeferredOitProfile.independentNodeAccess(DeferredOitProfile.resource("iteration_layers.glsl"))
+                    DeferredOitProfile.independentNodes("iteration_layers.glsl")
                             + DeferredOitProfile.resource("iteration_materials.glsl")
+                            + LIGHT_HEAD_TEST
                             + DeferredOitProfile.resource("iteration_light_resolve.glsl"),
                     ASTInjectionPoint.BEFORE_DECLARATIONS);
             tree.parseAndInjectNodes(parser, ASTInjectionPoint.BEFORE_DECLARATIONS,
@@ -234,19 +242,22 @@ final class IterationDeferredPatch {
         // Light-only surfaces between the front surface and the nearest composed one.
         var exit = body.getLast();
         if (!(exit instanceof ReturnStatement)) throw unsupported("Iteration refraction exit");
-        String targetOpaque = unsigned ? "uintBitsToFloat(texelFetch(depthtexS, ivec2(flw_coord * screenSize), 0).x)"
-                : "texelFetch(depthtexS, ivec2(flw_coord * screenSize), 0).x";
+        String targetOpaque = unsigned ? "uintBitsToFloat(texelFetch(depthtexS, flw_pixel, 0).x)"
+                : "texelFetch(depthtexS, flw_pixel, 0).x";
         if (lodOpaque != null) {
             targetOpaque = "flw_lodBound(" + targetOpaque + ", texelFetch(" + lodOpaque.sampler()
-                    + ", ivec2(flw_coord * screenSize), 0).x)";
+                    + ", flw_pixel, 0).x)";
         }
         body.add(body.size() - 1, parser.parseStatement(root, """
                 {
                     vec2 flw_coord = refractCoord;
-                    float flw_back = flw_farDepth(ivec2(flw_coord * screenSize), %s, flw_farPlane, true, %s);
-                    color = mask.water + mask.stainedGlass > 0.5
-                            ? flw_resolveRefractedLight(color, flw_coord, flw_back, flw_farPlane)
-                            : flw_resolveLight(color, ivec2(flw_coord * screenSize), %s, flw_back, uvec2(screenSize));
+                    ivec2 flw_pixel = ivec2(flw_coord * screenSize);
+                    if (flw_oitActive && flw_overflow == 0u && flw_hasIterationLight(flw_pixel, uvec2(screenSize))) {
+                        float flw_back = flw_farDepth(flw_pixel, %s, flw_farPlane, true, %s);
+                        color = mask.water + mask.stainedGlass > 0.5
+                                ? flw_resolveRefractedLight(color, flw_coord, flw_back, flw_farPlane)
+                                : flw_resolveLight(color, flw_pixel, %s, flw_back, uvec2(screenSize));
+                    }
                 }
                 """.formatted(front, targetOpaque, front)));
     }

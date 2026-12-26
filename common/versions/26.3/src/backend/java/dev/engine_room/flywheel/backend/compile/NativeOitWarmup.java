@@ -22,7 +22,7 @@ public final class NativeOitWarmup {
     private static final List<Runnable> DECLARATIONS = new ArrayList<>();
     private static volatile boolean initialized;
     private static volatile boolean ready;
-    private static boolean customCloudsSupported;
+    static final boolean CUSTOM_CLOUDS = #if NEOFORGE true #else false #endif;
 
     private NativeOitWarmup() {
     }
@@ -32,17 +32,6 @@ public final class NativeOitWarmup {
      */
     public static void registerDeclarations(Runnable declarations) {
         DECLARATIONS.add(declarations);
-    }
-
-    /**
-     * Platform client initialization supplies this capability before resource-loading warmup.
-     */
-    public static void customCloudsSupported(boolean supported) {
-        customCloudsSupported = supported;
-    }
-
-    static boolean supportsCustomClouds() {
-        return customCloudsSupported;
     }
 
     public static boolean ready() {

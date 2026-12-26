@@ -18,6 +18,7 @@ final class FarLayers implements AutoCloseable {
     static final int SCRATCH_SIZE = 1024;
     static final int STATUS_BYTES = 96;
     static final int BAKE_HALO = FarAtlas.ALIGN;
+    private static final int[] EMPTY_COMPARISONS = new int[4];
     // Image and sampler units, as layer_sample.glsl and layer_copy.glsl declare them.
     private static final int[] PLANES = {FarAtlas.COLOR, FarAtlas.NORMAL, FarAtlas.LIGHT, FarAtlas.AUX,
             FarAtlas.MATERIAL, FarAtlas.SURFACE};
@@ -132,14 +133,14 @@ final class FarLayers implements AutoCloseable {
         bake.comparisonRequested = true;
         var candidates = cache.getOrDefault(key, List.of()).stream()
                               .filter(tile -> tile.sourceCount == bake.sourceCount && tile.ranks == bake.ranks
-                                      && tile.validMips == bake.validMips).limit(4).toList();
+                                      && tile.validMips == bake.validMips).limit(EMPTY_COMPARISONS.length).toList();
         if (candidates.isEmpty()) {
             bake.comparisonReady = true;
             return;
         }
         candidates.forEach(tile -> references.merge(tile, 1, Integer::sum));
         bake.compares.ensure(candidates.size() * 4L);
-        bake.compares.write(0, new int[candidates.size()], candidates.size());
+        bake.compares.write(0, EMPTY_COMPARISONS, candidates.size());
         bind();
         gpu.storage(13, bake.heads);
         gpu.storage(14, bake.nodes);
@@ -228,9 +229,9 @@ final class FarLayers implements AutoCloseable {
             gpu.barrier(FarGpu.BARRIER_IMAGE);
         }
         gpu.barrier(FarGpu.BARRIER_TEXTURE_FETCH | FarGpu.BARRIER_STORAGE);
-        descriptors.write((long) slot * 32, new int[]{rectBase, bake.ranks, bake.validMips,
+        descriptors.writeInts((long) slot * 32, rectBase, bake.ranks, bake.validMips,
                 Float.floatToRawIntBits(clipExtent[2]), surfaceBase, bake.sourceCount,
-                Float.floatToRawIntBits(clipExtent[0]), Float.floatToRawIntBits(clipExtent[1])}, 8);
+                Float.floatToRawIntBits(clipExtent[0]), Float.floatToRawIntBits(clipExtent[1]));
         var tile = new Tile(slot, rectBase, surfaceBase, bake.ranks, bake.sourceCount, bake.validMips,
                 List.copyOf(allocated), key, rectCount);
         cache.computeIfAbsent(key, _ -> new ArrayList<>()).add(tile);
@@ -349,9 +350,16 @@ final class FarLayers implements AutoCloseable {
         @Override
         public void close() {
             closed = true;
-            for (var buffer : List.of(heads, nodes, status, source, corners, indices, jobs, commands, drawMeta,
-                    compares))
-                buffer.delete();
+            heads.delete();
+            nodes.delete();
+            status.delete();
+            source.delete();
+            corners.delete();
+            indices.delete();
+            jobs.delete();
+            commands.delete();
+            drawMeta.delete();
+            compares.delete();
         }
     }
 

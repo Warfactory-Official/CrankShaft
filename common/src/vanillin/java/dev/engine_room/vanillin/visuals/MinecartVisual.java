@@ -5,14 +5,12 @@ import dev.engine_room.flywheel.api.visual.DynamicVisual;
 import dev.engine_room.flywheel.api.visual.TickableVisual;
 import dev.engine_room.flywheel.api.visualization.VisualizationContext;
 import dev.engine_room.flywheel.impl.compat.EntityFeatureCompat;
-import dev.engine_room.flywheel.lib.instance.FlatLit;
 import dev.engine_room.flywheel.lib.instance.InstanceTypes;
 import dev.engine_room.flywheel.lib.instance.TransformedInstance;
 import dev.engine_room.flywheel.lib.material.SimpleMaterial;
 import dev.engine_room.flywheel.lib.model.Models;
 import dev.engine_room.flywheel.lib.model.part.InstanceTree;
 import dev.engine_room.flywheel.lib.model.part.ModelTrees;
-import dev.engine_room.flywheel.lib.visual.AbstractEntityVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleDynamicVisual;
 import dev.engine_room.flywheel.lib.visual.SimpleTickableVisual;
 import net.minecraft.client.model.geom.ModelLayerLocation;
@@ -32,7 +30,7 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.Objects;
 
-public class MinecartVisual<T extends AbstractMinecart> extends AbstractEntityVisual<T> implements SimpleTickableVisual, SimpleDynamicVisual {
+public class MinecartVisual<T extends AbstractMinecart> extends VanillinEntityVisual<T> implements SimpleTickableVisual, SimpleDynamicVisual {
     private static final Identifier TEXTURE = Identifier.withDefaultNamespace("textures/entity/minecart/minecart.png");
     private static final Material MATERIAL = SimpleMaterial.builder()
                                                            .texture(TEXTURE)
@@ -93,11 +91,21 @@ public class MinecartVisual<T extends AbstractMinecart> extends AbstractEntityVi
 
     @Override
     public void beginFrame(DynamicVisual.Context context) {
-        if (!isVisible(context.frustum())) {
+        if (!shouldUpdate(context.frustum())) {
             return;
         }
 
         updateInstances(context.partialTick());
+    }
+
+    @Override
+    protected void setCameraVisible(boolean visible) {
+        if (!visible) {
+            instances.visible(false);
+            if (contents != null) {
+                contents.setVisible(false);
+            }
+        }
     }
 
     private void updateInstances(float partialTick) {
@@ -184,8 +192,8 @@ public class MinecartVisual<T extends AbstractMinecart> extends AbstractEntityVi
             stack.scale(0.75F, 0.75F, 0.75F);
             stack.translate(-0.5F, (float) (displayOffset - 8) / 16, 0.5F);
             stack.rotateY(90 * Mth.DEG_TO_RAD);
-            updateContents(contents, stack, partialTick);
             contents.setVisible(true);
+            updateContents(contents, stack, partialTick);
             stack.popMatrix();
         }
 
@@ -204,11 +212,11 @@ public class MinecartVisual<T extends AbstractMinecart> extends AbstractEntityVi
 
     public void updateLight(float partialTick) {
         int packedLight = computePackedLight(partialTick);
-        instances.traverse(instance -> {
-            instance.light(packedLight)
-                    .setChanged();
-        });
-        FlatLit.relight(LightCoordsUtil.max(packedLight, Models.displayBlockLight(blockState)), contents);
+        instances.traverse(packedLight, (instance, light) -> instance.light(light).setChanged());
+        if (contents != null) {
+            int displayLight = LightCoordsUtil.max(packedLight, Models.displayBlockLight(blockState));
+            contents.light(displayLight).setChanged();
+        }
     }
 
     @Override

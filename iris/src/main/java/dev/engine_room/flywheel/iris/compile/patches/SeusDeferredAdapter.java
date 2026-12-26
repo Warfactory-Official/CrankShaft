@@ -22,9 +22,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
-import java.util.stream.IntStream;
 
 final class SeusDeferredAdapter implements DeferredOitAdapter {
+    private static final String[] COMPUTE_PASSES = {"composite", "composite_a", "composite_b"};
+    private static final int[] MATERIAL_STAGES = {0, 4};
+    private static final int[] EXTENDED_MATERIAL_STAGES = {0, 1, 4};
     private static final DeferredPoolSpec POOL = new DeferredPoolSpec(1, 2, 6, 16, 1 << 16, 1 << 18, 16);
     private static final DeferredPoolSpec FIXED_POOL = new DeferredPoolSpec(1, 2, 6, 16, 1 << 16, 1 << 18, 16,
             true);
@@ -80,7 +82,7 @@ final class SeusDeferredAdapter implements DeferredOitAdapter {
             added.add(clear);
             // Placeholders for the sort, generated once the pack's depth convention is known, and for
             // SeusRearReflection, generated from the first composite.
-            for (String program : List.of("composite", "composite_a", "composite_b")) {
+            for (String program : COMPUTE_PASSES) {
                 AbsolutePackPath pass = AbsolutePackPath.fromAbsolutePath(dir + program + ".csh");
                 if (present.contains(pass.getPathString()))
                     throw new UnsupportedOperationException("SEUS deferred compute program is occupied: " + pass);
@@ -146,8 +148,9 @@ final class SeusDeferredAdapter implements DeferredOitAdapter {
                 boundary = i;
         if (boundary < 0 || !stage(composite, 4))
             throw new UnsupportedOperationException("SEUS deferred resolve stages changed");
-        var stages = new ArrayList<SeusDeferredPatch.Stage>();
-        for (int i : IntStream.concat(IntStream.rangeClosed(0, boundary), IntStream.of(4)).toArray()) {
+        var indices = boundary == 0 ? MATERIAL_STAGES : EXTENDED_MATERIAL_STAGES;
+        var stages = new ArrayList<SeusDeferredPatch.Stage>(indices.length);
+        for (int i : indices) {
             if (!stage(composite, i))
                 throw new UnsupportedOperationException("Unsupported SEUS material stage composite" + i);
             stages.add(new SeusDeferredPatch.Stage(i, composite[i].getFragmentSource().orElseThrow(),

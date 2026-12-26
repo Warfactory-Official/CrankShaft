@@ -50,8 +50,9 @@ abstract class VkOitChain {
         this.framebuffer = framebuffer;
     }
 
-    /** Engine instances: mesh-pool index and vertex buffers. */
-    static void bindInstances(VkCommandBuffer cmd, long vertexVk, long indexVk) {
+    /** Mesh producers fetch the pool by device address. Only indexed producers need these bindings. */
+    final void bindInstances(VkCommandBuffer cmd, long vertexVk, long indexVk) {
+        if (m.wantsMeshletBounds()) return;
         VK12.vkCmdBindIndexBuffer(cmd, indexVk, 0L, VK12.VK_INDEX_TYPE_UINT32);
         bindVertexBuffer(cmd, vertexVk);
     }

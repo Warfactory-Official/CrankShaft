@@ -32,6 +32,7 @@ import java.util.regex.Pattern;
 import static dev.engine_room.flywheel.iris.compile.patches.DeferredSources.*;
 
 final class SeusDeferredPatch {
+    private static final String[] GBUFFER_DECODERS = {"GetGBufferData", "GetGBufferDataTransparent"};
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
     private static final Set<String> CAMERA_FOG = Set.of("LandAtmosphericScattering", "UnderwaterFog", "UnderLavaFog");
     // Captured records: material and attribute targets of the packed transparent G-buffer.
@@ -159,13 +160,11 @@ final class SeusDeferredPatch {
      */
     static String sort(boolean particles, String donor, boolean reversed) {
         String source = sort(particles);
-        boolean[] lod = {false};
-        transform(donor, (_, root, _) -> lod[0] = root.identifierIndex.has("GetViewPositionLod"));
-        if (!lod[0]) return source;
+        var donorRoot = GuestShaders.versionedTransformer().parseSeparateTranslationUnit(donor).getRoot();
+        if (!donorRoot.identifierIndex.has("GetViewPositionLod")) return source;
         String imported = transform(source, (tree, root, parser) -> PackFunctions.copy(tree, root, parser, donor,
                 List.of("GetViewPosition", "GetViewPositionLod", "getLodDepthWater", "getLodDepthSolid"),
-                Map.of(), null, true, (_, _) -> {
-                }));
+                Map.of(), null, true, (_, _) -> null));
         return DeferredLodDepth.seus(imported, reversed);
     }
 
@@ -173,15 +172,9 @@ final class SeusDeferredPatch {
      * The pass whose packed-HDR branch reads the background at its own texel and at a refraction target.
      */
     static boolean boundary(String source) {
-        boolean[] found = {false};
-        var parser = GuestShaders.versionedTransformer();
-        parser.setTransformation((_, root) -> {
-            var main = function(root, "main");
-            var hdr = hdrBranch(main, root, "");
-            found[0] = hdr != null && samplerReads(hdr, root, "colortex1").size() == 2;
-        });
-        parser.transform(source);
-        return found[0];
+        var root = GuestShaders.versionedTransformer().parseSeparateTranslationUnit(source).getRoot();
+        var hdr = hdrBranch(function(root, "main"), root, "");
+        return hdr != null && samplerReads(hdr, root, "colortex1").size() == 2;
     }
 
     /**
@@ -237,7 +230,7 @@ final class SeusDeferredPatch {
      * Copies of the body's G-buffer decodes, prefixed {@code _flw_rear}, reading the record of {@code flw_farNode}.
      */
     private static void decodes(TranslationUnit tree, Root root, ASTParser parser, Body body) {
-        for (String decode : List.of("GetGBufferData", "GetGBufferDataTransparent")) {
+        for (String decode : GBUFFER_DECODERS) {
             String name = body.namespace() + decode;
             String rear = "_flw_rear" + name;
             if (calls(body.statement(), root, name).isEmpty() || root.nodeIndex.getStream(FunctionDefinition.class)
@@ -449,18 +442,16 @@ final class SeusDeferredPatch {
      * Imports a chained pass under its own namespace; returns a detached copy of its packed-HDR body.
      */
     private static Body donor(TranslationUnit tree, Root root, ASTParser parser, Stage stage, boolean reversed) {
-        Body[] body = {null};
         String namespace = "_flw_c" + stage.pass() + '_';
-        PackFunctions.copy(tree, root, parser, DeferredLodDepth.seus(stage.source(), reversed), List.of(), Map.of(),
-                namespace, false,
+        return PackFunctions.copy(tree, root, parser, DeferredLodDepth.seus(stage.source(), reversed), List.of(),
+                Map.of(), namespace, false,
                 (library, importer) -> {
                     var main = function(library.getRoot(), "main");
                     var split = hdrBranch(main, library.getRoot(), namespace);
                     var branch = split == null ? main.getBody() : split;
                     importer.dependencies(branch);
-                    body[0] = new Body((Statement) branch.cloneInto(root), namespace, split != null);
+                    return new Body((Statement) branch.cloneInto(root), namespace, split != null);
                 });
-        return body[0];
     }
 
     /**
@@ -471,7 +462,7 @@ final class SeusDeferredPatch {
         for (var identifier : root.identifierIndex.getStream("texcoord").toList())
             if (identifier.hasAncestor(scope))
                 identifier.setName(body.screen() ? "flw_screenTexcoord" : "flw_gbufferTexcoord");
-        for (String decode : List.of("GetGBufferData", "GetGBufferDataTransparent")) {
+        for (String decode : GBUFFER_DECODERS) {
             String name = body.namespace() + decode;
             for (var call : calls(scope, root, name)) {
                 String arguments = call.getParameters().stream().map(ASTPrinter::printSimple)

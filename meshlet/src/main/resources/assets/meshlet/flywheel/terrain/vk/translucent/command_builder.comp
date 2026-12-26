@@ -5,14 +5,10 @@
 
 #include "meshlet:terrain/vk/translucent/section_data.glsl"
 
-layout(local_size_x = 32) in;
+layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 7, std430) writeonly buffer CompactSections {
     uint compactSections[];
-};
-
-layout(set = 0, binding = 8, std430) writeonly buffer MeshCommands {
-    uint cmdWords[];
 };
 
 layout(set = 0, binding = 14, std430) readonly buffer LiveMask {
@@ -90,30 +86,21 @@ void main() {
     }
     barrier();
 
-    uint regionId = regionInput[slot].z;
-    if (regionId != 0xFFFFFFFFu) {
-        for (uint k = 0u; k < 8u; k++) {
-            uint s = gl_LocalInvocationIndex * 8u + k;
-            bool live = (liveMask[slot * 8u + (s >> 5u)] & (1u << (s & 31u))) != 0u;
-            if (live && decodeSection(regionId, s).totalVerts > 0u
-                    && sectionVisible(sectionChunkOrigin(regionInput[slot], s))) {
+    uint base = slot * COMPACT_STRIDE;
+    uvec4 region = regionInput[slot];
+    if (region.z != 0xFFFFFFFFu) {
+        // The live mask already intersects the resident nonempty sections with Sodium's current storage.
+        for (uint s = gl_LocalInvocationIndex; s < REGION_SIZE; s += gl_WorkGroupSize.x) {
+            uint word = liveMask[slot * 8u + (s >> 5u)];
+            if ((word & (1u << (s & 31u))) != 0u && sectionVisible(sectionChunkOrigin(region, s))) {
                 uint i = atomicAdd(visibleCount, 1u);
-                compactSections[slot * REGION_SIZE + i] = s;
+                compactSections[base + 1u + i] = s;
             }
         }
     }
     barrier();
 
     if (gl_LocalInvocationIndex == 0u) {
-        uint vc = visibleCount;
-        uint base = slot * 8u;
-        cmdWords[base + 0u] = vc;
-        cmdWords[base + 1u] = 1u;
-        cmdWords[base + 2u] = 1u;
-        cmdWords[base + 3u] = slot << 8u;
-        cmdWords[base + 4u] = vc;
-        cmdWords[base + 5u] = 0u;
-        cmdWords[base + 6u] = 0u;
-        cmdWords[base + 7u] = 0u;
+        compactSections[base] = visibleCount;
     }
 }

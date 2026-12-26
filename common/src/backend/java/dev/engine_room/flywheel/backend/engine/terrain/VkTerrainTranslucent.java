@@ -92,6 +92,11 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
         return lastModelViewValid && (batch.count > 0 || VkTerrainDrawManager.translucentMeshDrawStrategy != null);
     }
 
+    @Override
+    public boolean hasGeometry() {
+        return VkTerrainDrawManager.translucentMeshDrawStrategy == null ? batch.count > 0 : regionBatch.count > 0;
+    }
+
     void capture(ChunkRenderMatrices matrices, RenderSectionManager manager) {
         if (VkTerrainDrawManager.translucentMeshDrawStrategy != null) {
             collectRegions(matrices, manager);
@@ -126,8 +131,8 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
             if (geo == null || geo.isClosed()) {
                 continue;
             }
-            if (regionBatch.count < VkTerrainDrawManager.MAX_VISIBLE_REGIONS && m.registry.translucentMaxIndexCount(
-                    regionId) > 0) {
+            if (regionBatch.count < VkTerrainDrawManager.MAX_VISIBLE_REGIONS
+                    && m.registry.translucentIndexCountSum(regionId) > 0) {
                 int idx = regionBatch.count;
                 regionBatch.regionIds[idx] = regionId;
                 regionBatch.originChunkX[idx] = region.getChunkX();
@@ -143,19 +148,30 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
 
     void fillLiveMask(long ptr) {
         int words = TerrainDrawDispatcher.REGION_SIZE / Integer.SIZE;
-        MemoryUtil.memSet(ptr, 0, (long) regionBatch.count * words * Integer.BYTES);
         for (int i = 0; i < regionBatch.count; i++) {
             SectionRenderDataStorage storage = regionBatch.storages[i];
+            long slotBase = ptr + (long) i * words * Integer.BYTES;
             if (storage == null) {
+                MemoryUtil.memSet(slotBase, 0, (long) words * Integer.BYTES);
                 continue;
             }
-            long slotBase = ptr + (long) i * words * Integer.BYTES;
-            for (int s = 0; s < TerrainDrawDispatcher.REGION_SIZE; s++) {
-                if (TerrainSectionMath.sumVertexCount(storage.getDataPointer(s)) == 0) {
-                    continue;
+            // A retained region can still have resident bits for sections Sodium has unloaded.
+            // Intersect candidates with current storage before publishing each word to the GPU.
+            int regionId = regionBatch.regionIds[i];
+            for (int word = 0; word < words; word++) {
+                int candidates = m.registry.translucentPresentWord(regionId, word);
+                int live = candidates;
+                while (candidates != 0) {
+                    int bit = Integer.numberOfTrailingZeros(candidates);
+                    int section = word * Integer.SIZE + bit;
+                    // Sodium's setVertexData sets one slice bit per nonempty facing.
+                    // Both vertex removal paths clear that mask, including index-retaining removals.
+                    if (SectionRenderDataUnsafe.getSliceMask(storage.getDataPointer(section)) == 0) {
+                        live &= ~(1 << bit);
+                    }
+                    candidates &= candidates - 1;
                 }
-                long wordPtr = slotBase + (long) (s >> 5) * Integer.BYTES;
-                MemoryUtil.memPutInt(wordPtr, MemoryUtil.memGetInt(wordPtr) | (1 << (s & 31)));
+                MemoryUtil.memPutInt(slotBase + (long) word * Integer.BYTES, live);
             }
         }
     }
@@ -313,6 +329,13 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
     }
     #endif
 
+    #if MC < 26.4
+    @Override
+    public boolean requestMlab(OitInsertMode mode) {
+        return VkPrograms.get().terrain().requestTranslucentMlab(false, mode);
+    }
+    #endif
+
     @Override
     public void replayMlab(VkCommandBuffer cmd, OitInsertMode oitMode, VkMlabBuffers mlab, GpuTextureView lightmapView,
                            GpuSampler clampLinear) {
@@ -435,12 +458,6 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
         long blueNoiseVk = nonDepthRange ? ((VulkanGpuTextureView) blueNoiseView).vkImageView() : 0L;
         long oitSamplerVk = ((VulkanGpuSampler) oitSampler).vkSampler();
         long noiseSamplerVk = ((VulkanGpuSampler) noiseSampler).vkSampler();
-        long[] coeffViews = new long[4];
-        if (mode == OitMode.EVALUATE) {
-            for (int i = 0; i < 4; i++) {
-                coeffViews[i] = ((VulkanGpuTextureView) framebuffer.coefficientsView(i)).vkImageView();
-            }
-        }
         #endif
 
         PhaseSet b = buffers();
@@ -471,7 +488,8 @@ final class VkTerrainTranslucent implements SodiumTerrainOitReplay, VkFoldedOitR
             m.writer.sampler(15, blueNoiseVk, noiseSamplerVk);
         }
         if (mode == OitMode.EVALUATE) {
-            for (int c = 0; c < 4; c++) {
+            long[] coeffViews = framebuffer.vkCoefficientViews();
+            for (int c = 0; c < coeffViews.length; c++) {
                 if (folded) {
                     m.writer.inputAttachment(24 + c, coeffViews[c]);
                 } else {

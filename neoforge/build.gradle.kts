@@ -1,7 +1,7 @@
 plugins {
     id("multiloader-platform")
 
-    id("net.neoforged.moddev") version ("2.0.150")
+    id("net.neoforged.moddev") version ("2.0.151")
     `maven-publish`
 }
 
@@ -17,13 +17,9 @@ val sourcesJar = tasks.register<Jar>("sourcesJar") {
     archiveClassifier = "sources"
     manifest.attributes("Source-Dialect" to "Tenon")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
-    for (set in listOf("main", "api", "lib", "backend")) {
-        from(project(siblingProjectPath("common")).sourceSets[set].allJava)
-        from(sourceSets[set].allJava)
-    }
+    for (set in listOf("main", "api", "lib", "backend")) from(sourceSets[set].allJava)
 }
 tenon.sourcesJar(sourcesJar, sourceSets["main"])
-tenon.accessorMixins(tasks.named<Jar>("jar"), sourceSets["main"])
 
 publishing {
     publications {
@@ -43,49 +39,26 @@ base {
 
 evaluationDependsOn(siblingProjectPath("vanillinNeoForge"))
 
-val commonMainJava: Configuration = configurations.create("commonMainJava") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-}
-val commonApiJava: Configuration = configurations.create("commonApiJava") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-}
-val commonLibJava: Configuration = configurations.create("commonLibJava") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-}
-val commonBackendJava: Configuration = configurations.create("commonBackendJava") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-}
 val commonModResources: Configuration = configurations.create("commonModResources") {
+    isCanBeResolved = true
+    isCanBeConsumed = false
+}
+val commonBackendResources: Configuration = configurations.create("commonBackendResources") {
     isCanBeResolved = true
     isCanBeConsumed = false
 }
 
 dependencies {
-    commonMainJava(project(path = siblingProjectPath("common"), configuration = "commonMainJava"))
-    commonApiJava(project(path = siblingProjectPath("common"), configuration = "commonApiJava"))
-    commonLibJava(project(path = siblingProjectPath("common"), configuration = "commonLibJava"))
-    commonBackendJava(project(path = siblingProjectPath("common"), configuration = "commonBackendJava"))
-
     commonModResources(project(path = siblingProjectPath("common"), configuration = "commonMainResources"))
     commonModResources(project(path = siblingProjectPath("common"), configuration = "commonApiResources"))
     commonModResources(project(path = siblingProjectPath("common"), configuration = "commonLibResources"))
-    commonModResources(project(path = siblingProjectPath("common"), configuration = "commonBackendResources"))
+    // Tenon lowers a source set's accessor bindings in its own mixin configs.
+    commonBackendResources(project(path = siblingProjectPath("common"), configuration = "commonBackendResources"))
 
     compileOnly("net.caffeinemc:sodium-neoforge-api:${sodiumVersion}")
     // Shared class metadata contains Fabric's CLASS-retained Environment annotation.
     compileOnly("net.fabricmc:fabric-loader:${fabricLoaderVersion}") { isTransitive = false }
     compileOnly(sodiumNeoforgeImplementation)
-    // Shared accessor generation resolves the optional Voxy water target against its pinned class layout.
-    compileOnly("maven.modrinth:voxy:$voxyCompileVersion") { isTransitive = false }
-    compileOnly("maven.modrinth:lambdynamiclights:$lambDynLightsVersion") { isTransitive = false }
-    compileOnly("maven.modrinth:polytone:$polytoneNeoforgeCompileVersion") { isTransitive = false }
-    compileOnly(nestedModLibraries("maven.modrinth:polytone:$polytoneNeoforgeCompileVersion", "codecui"))
-    compileOnly(nestedModLibraries("maven.modrinth:lambdynamiclights:$lambDynLightsVersion",
-        "lambdynamiclights-api", "spruceui", "yumi-mc-foundation"))
 
     jarJar(project(siblingProjectPath("vanillinNeoForge")))
 
@@ -101,10 +74,11 @@ dependencies {
     }
 }
 
+sharedCompileDependencies(polytoneNeoforgeCompileVersion)
+
 sourceSets {
-    create("api")
-    create("lib")
-    create("backend")
+    val main = getByName("main")
+    listOf(main, create("api"), create("lib"), create("backend")).forEach(::compileShared)
 }
 
 neoForge {
@@ -125,10 +99,13 @@ neoForge {
                 programArguments.addAll("--graphicsBackend", "vulkan")
             }
             // Iris custom passes replace native shader bindings; NeoForge's IDE validation still checks the
-            // placeholder pipeline. The 26.3 frontend renamed the dev-only validation switch.
+            // placeholder pipeline. The switch follows the name of the Minecraft rendering library.
             if (iris) {
-                val validationProperty =
-                    if (minecraftVersion == "26.2") "disableGlValidation" else "disableBlaze3DValidation"
+                val validationProperty = when (minecraftVersion) {
+                    "26.2" -> "disableGlValidation"
+                    "26.3" -> "disableBlaze3DValidation"
+                    else -> "disableRenderPearlValidation"
+                }
                 jvmArguments.add("-Dneoforge.$validationProperty=true")
             }
         }
@@ -140,12 +117,9 @@ neoForge {
             sourceSet(sourceSets["api"])
             sourceSet(sourceSets["lib"])
             sourceSet(sourceSets["backend"])
-            sourceSet(project(siblingProjectPath("common")).sourceSets["api"])
-            sourceSet(project(siblingProjectPath("common")).sourceSets["lib"])
         }
         create("vanillate") {
             sourceSet(project(siblingProjectPath("vanillinNeoForge")).sourceSets["main"])
-            sourceSet(project(siblingProjectPath("common")).sourceSets["vanillin"])
         }
     }
 }
@@ -160,44 +134,30 @@ dependencies {
 }
 
 sourceSets {
-    val common = files(commonMainJava, commonApiJava, commonLibJava, commonBackendJava)
     val api = getByName("api")
     val lib = getByName("lib")
     val backend = getByName("backend")
     val main = getByName("main")
 
-    api.compileClasspath += common
-    api.runtimeClasspath += common
+    api.compileClasspath += main.compileClasspath
 
-    lib.compileClasspath += common + api.output
-    lib.runtimeClasspath += common + api.output
+    lib.compileClasspath += main.compileClasspath + api.output
+    lib.runtimeClasspath += api.output
 
-    backend.compileClasspath += common + api.output + lib.output
-    backend.runtimeClasspath += common + api.output + lib.output
+    backend.compileClasspath += main.compileClasspath + api.output + lib.output
+    backend.runtimeClasspath += api.output + lib.output
 
-    main.compileClasspath += common + api.output + lib.output + backend.output
-    main.runtimeClasspath += files(commonApiJava, commonLibJava) + api.output + lib.output + backend.output
+    main.compileClasspath += api.output + lib.output + backend.output
+    main.runtimeClasspath += api.output + lib.output + backend.output
 }
 
-tenon.sourceSet(sourceSets["main"]) {
-    access.mixinInputs.from(commonMainJava, commonBackendJava)
-}
+tenon.accessorMixins(tasks.named<Jar>("jar"), sourceSets["main"], sourceSets["backend"])
 
-// Vanillate compiles against NeoForgeConfigWriter. Classes, not the jar: the jar nests Vanillate's.
-val neoforgeMainJava: Configuration = configurations.create("neoforgeMainJava") {
-    isCanBeResolved = false
-    isCanBeConsumed = true
-}
-artifacts.add(neoforgeMainJava.name, tasks.compileJava.flatMap { it.destinationDirectory }) {
-    builtBy(tasks.compileJava)
-}
+// Vanillate compiles against the classes, not the jar: the jar nests Vanillate's.
+exportEngineClasses()
 
 tasks {
     jar {
-        from(commonMainJava)
-        from(commonApiJava)
-        from(commonLibJava)
-        from(commonBackendJava)
         from(sourceSets["api"].output)
         from(sourceSets["lib"].output)
         from(sourceSets["backend"].output)
@@ -207,5 +167,9 @@ tasks {
 
     processResources {
         from(commonModResources)
+    }
+
+    named<ProcessResources>("processBackendResources") {
+        from(commonBackendResources)
     }
 }

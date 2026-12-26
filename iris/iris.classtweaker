@@ -1,0 +1,7 @@
+classTweaker v1 official
+
+accessible method com/mojang/blaze3d/opengl/GlProgram <init> (ILjava/lang/String;)V
+accessible field com/mojang/blaze3d/opengl/GlProgram uniformsByName Ljava/util/Map;
+accessible class com/mojang/blaze3d/opengl/GlDevice
+accessible class com/mojang/blaze3d/opengl/GlRenderPass
+accessible class com/mojang/blaze3d/opengl/GlRenderPass$TextureViewAndSampler

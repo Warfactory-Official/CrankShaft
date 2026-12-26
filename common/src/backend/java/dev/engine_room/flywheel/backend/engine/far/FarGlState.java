@@ -28,8 +28,8 @@ import java.util.stream.IntStream;
  * before that work on the render thread; close before the host resumes. The borrowed vertex array is rebound
  * after our draws without changing its element buffer.
  */
-public final class FarGlState implements AutoCloseable {
-    private static final TextureBindings[] NO_EXTRA_TEXTURES = {};
+public final class FarGlState implements FarGpu.Scope {
+    private static final int CLIP_DISTANCES = 4;
     private static final int[] TEXTURE_UNITS = IntStream.concat(IntStream.of(0, 1, 2),
             IntStream.range(10, Math.min(24,
                     GL11C.glGetInteger(GL20C.GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS)))).toArray();
@@ -42,23 +42,26 @@ public final class FarGlState implements AutoCloseable {
                                                            .filter(index -> index < GlCompat.MAX_SHADER_STORAGE_BUFFER_BINDINGS)
                                                            .toArray();
     private static final int TARGETS = 8;
-    private static final int IMAGE_FIELDS = 6;
+    static final int IMAGE_FIELDS = 6;
     private static final int BLEND_FIELDS = 6;
     private static final boolean INDIRECT_PARAMETERS = GlCompat.CAPABILITIES.OpenGL46
             || GlCompat.CAPABILITIES.GL_ARB_indirect_parameters;
+    private static final FarGlState DEFAULT = new FarGlState(TEXTURE_UNITS, TEXTURE_UNITS, new TextureBindings[0]);
 
-    private final int program = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
-    private final int vertexArray = GL11C.glGetInteger(GL30C.GL_VERTEX_ARRAY_BINDING);
-    private final int drawFramebuffer = GL11C.glGetInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING);
-    private final int readFramebuffer = GL11C.glGetInteger(GL30C.GL_READ_FRAMEBUFFER_BINDING);
-    private final int activeTexture = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
-    private final int arrayBuffer = GL11C.glGetInteger(GL15C.GL_ARRAY_BUFFER_BINDING);
-    private final int indirect = GL11C.glGetInteger(GL40C.GL_DRAW_INDIRECT_BUFFER_BINDING);
-    private final int dispatchIndirect = GL11C.glGetInteger(GL43C.GL_DISPATCH_INDIRECT_BUFFER_BINDING);
-    private final int parameterBuffer = INDIRECT_PARAMETERS
-            ? GL11C.glGetInteger(ARBIndirectParameters.GL_PARAMETER_BUFFER_BINDING_ARB) : 0;
-    private final int uniform = GL11C.glGetInteger(GL31C.GL_UNIFORM_BUFFER_BINDING);
-    private final int storage = GL11C.glGetInteger(GL43C.GL_SHADER_STORAGE_BUFFER_BINDING);
+    private boolean active;
+    private FarGlState nested;
+
+    private int program;
+    private int vertexArray;
+    private int drawFramebuffer;
+    private int readFramebuffer;
+    private int activeTexture;
+    private int arrayBuffer;
+    private int indirect;
+    private int dispatchIndirect;
+    private int parameterBuffer;
+    private int uniform;
+    private int storage;
     private final int[] viewport = new int[4];
     private final int[] scissorBox = new int[4];
     private final int[] polygonMode = new int[2];
@@ -77,29 +80,36 @@ public final class FarGlState implements AutoCloseable {
     private final int[] arrayTextures;
     private final int[] samplers;
     private final int[] images = new int[8 * IMAGE_FIELDS];
-    private final boolean depth = GL11C.glIsEnabled(GL11C.GL_DEPTH_TEST);
-    private final boolean depthMask = GL11C.glGetBoolean(GL11C.GL_DEPTH_WRITEMASK);
-    private final int depthFunc = GL11C.glGetInteger(GL11C.GL_DEPTH_FUNC);
-    private final boolean stencil = GL11C.glIsEnabled(GL11C.GL_STENCIL_TEST);
-    private final StencilFace stencilFront = StencilFace.read(false);
-    private final StencilFace stencilBack = StencilFace.read(true);
-    private final boolean depthClamp = GL11C.glIsEnabled(GL32C.GL_DEPTH_CLAMP);
-    private final boolean[] clipDistance = new boolean[4];
-    private final int frontFace = GL11C.glGetInteger(GL11C.GL_FRONT_FACE);
-    private final boolean cull = GL11C.glIsEnabled(GL11C.GL_CULL_FACE);
-    private final boolean scissor = GL11C.glIsEnabled(GL11C.GL_SCISSOR_TEST);
-    private final boolean polygonOffset = GL11C.glIsEnabled(GL11C.GL_POLYGON_OFFSET_FILL);
-    private final float polygonFactor = GL11C.glGetFloat(GL11C.GL_POLYGON_OFFSET_FACTOR);
-    private final float polygonUnits = GL11C.glGetFloat(GL11C.GL_POLYGON_OFFSET_UNITS);
-    private final boolean[] blendEnabled = new boolean[TARGETS];
+    private boolean depth;
+    private boolean depthMask;
+    private int depthFunc;
+    private boolean stencil;
+    private final StencilFace stencilFront = new StencilFace();
+    private final StencilFace stencilBack = new StencilFace();
+    private boolean depthClamp;
+    private int clipDistances;
+    private int frontFace;
+    private boolean cull;
+    private boolean scissor;
+    private boolean polygonOffset;
+    private float polygonFactor;
+    private float polygonUnits;
+    private int blendEnabled;
     private final int[] blendState = new int[TARGETS * BLEND_FIELDS];
-    private final int[] colorMasks = new int[TARGETS];
+    private int colorMasks;
 
-    private FarGlState(int[] textureUnits, int[] arrayTextureUnits, TextureBindings[] extraTextureBindings) {
+    /**
+     * Retains a host's fixed texture layout across draws. The supplied unit lists must stay unchanged.
+     * Samplers cover the union of the 2D, array and additional texture units.
+     */
+    public FarGlState(int[] textureUnits, int[] arrayTextureUnits, TextureBindings[] extraTextureBindings) {
         this.textureUnits = textureUnits;
         this.arrayTextureUnits = arrayTextureUnits;
         this.extraTextureBindings = extraTextureBindings;
         extraTextures = new int[extraTextureBindings.length][];
+        for (int i = 0; i < extraTextureBindings.length; i++) {
+            extraTextures[i] = new int[extraTextureBindings[i].units().length];
+        }
         if (textureUnits == arrayTextureUnits && extraTextureBindings.length == 0) {
             samplerUnits = textureUnits;
         } else {
@@ -110,6 +120,48 @@ public final class FarGlState implements AutoCloseable {
         textures = new int[textureUnits.length];
         arrayTextures = new int[arrayTextureUnits.length];
         samplers = new int[samplerUnits.length];
+    }
+
+    /** Borrows the default texture layout on the render thread, until the returned scope closes. */
+    public static FarGlState capture() {
+        return DEFAULT.borrow();
+    }
+
+    /**
+     * Saves the current host state on the render thread. Nested passes need their own snapshot until they
+     * return to the outer pass. Each layout keeps one snapshot per depth reached.
+     */
+    public FarGlState borrow() {
+        if (active) {
+            if (nested == null) nested = new FarGlState(textureUnits, arrayTextureUnits, extraTextureBindings);
+            return nested.borrow();
+        }
+        active = true;
+        program = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
+        vertexArray = GL11C.glGetInteger(GL30C.GL_VERTEX_ARRAY_BINDING);
+        drawFramebuffer = GL11C.glGetInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING);
+        readFramebuffer = GL11C.glGetInteger(GL30C.GL_READ_FRAMEBUFFER_BINDING);
+        activeTexture = GL11C.glGetInteger(GL13C.GL_ACTIVE_TEXTURE);
+        arrayBuffer = GL11C.glGetInteger(GL15C.GL_ARRAY_BUFFER_BINDING);
+        indirect = GL11C.glGetInteger(GL40C.GL_DRAW_INDIRECT_BUFFER_BINDING);
+        dispatchIndirect = GL11C.glGetInteger(GL43C.GL_DISPATCH_INDIRECT_BUFFER_BINDING);
+        parameterBuffer = INDIRECT_PARAMETERS
+                ? GL11C.glGetInteger(ARBIndirectParameters.GL_PARAMETER_BUFFER_BINDING_ARB) : 0;
+        uniform = GL11C.glGetInteger(GL31C.GL_UNIFORM_BUFFER_BINDING);
+        storage = GL11C.glGetInteger(GL43C.GL_SHADER_STORAGE_BUFFER_BINDING);
+        depth = GL11C.glIsEnabled(GL11C.GL_DEPTH_TEST);
+        depthMask = GL11C.glGetBoolean(GL11C.GL_DEPTH_WRITEMASK);
+        depthFunc = GL11C.glGetInteger(GL11C.GL_DEPTH_FUNC);
+        stencil = GL11C.glIsEnabled(GL11C.GL_STENCIL_TEST);
+        stencilFront.read(false);
+        stencilBack.read(true);
+        depthClamp = GL11C.glIsEnabled(GL32C.GL_DEPTH_CLAMP);
+        frontFace = GL11C.glGetInteger(GL11C.GL_FRONT_FACE);
+        cull = GL11C.glIsEnabled(GL11C.GL_CULL_FACE);
+        scissor = GL11C.glIsEnabled(GL11C.GL_SCISSOR_TEST);
+        polygonOffset = GL11C.glIsEnabled(GL11C.GL_POLYGON_OFFSET_FILL);
+        polygonFactor = GL11C.glGetFloat(GL11C.GL_POLYGON_OFFSET_FACTOR);
+        polygonUnits = GL11C.glGetFloat(GL11C.GL_POLYGON_OFFSET_UNITS);
         GL11C.glGetIntegerv(GL11C.GL_VIEWPORT, viewport);
         // Iris skips a _viewport equal to its last one (MixinGlStateManager_FramebufferBinding), which a host's raw
         // glViewport leaves stale; passing the live viewport through it reconciles the cache before our own calls.
@@ -140,8 +192,7 @@ public final class FarGlState implements AutoCloseable {
         }
         for (int i = 0; i < extraTextureBindings.length; i++) {
             var bindings = extraTextureBindings[i];
-            var saved = new int[bindings.units().length];
-            extraTextures[i] = saved;
+            var saved = extraTextures[i];
             for (int j = 0; j < saved.length; j++) {
                 GlStateOps._activeTexture(GL13C.GL_TEXTURE0 + bindings.units()[j]);
                 saved[j] = GL11C.glGetInteger(bindings.bindingQuery());
@@ -151,22 +202,23 @@ public final class FarGlState implements AutoCloseable {
             samplers[i] = GL30C.glGetIntegeri(GL33C.GL_SAMPLER_BINDING, samplerUnits[i]);
         }
         GlStateOps._activeTexture(activeTexture);
-        for (int i = 0; i < clipDistance.length; i++) clipDistance[i] = GL11C.glIsEnabled(GL30C.GL_CLIP_DISTANCE0 + i);
-
-        for (int image = 0; image < 8; image++) {
-            int at = image * IMAGE_FIELDS;
-            images[at] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_NAME, image);
-            images[at + 1] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_LEVEL, image);
-            images[at + 2] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_LAYERED, image);
-            images[at + 3] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_LAYER, image);
-            images[at + 4] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_ACCESS, image);
-            images[at + 5] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_FORMAT, image);
+        clipDistances = 0;
+        for (int i = 0; i < CLIP_DISTANCES; i++) {
+            if (GL11C.glIsEnabled(GL30C.GL_CLIP_DISTANCE0 + i)) clipDistances |= 1 << i;
         }
+
+        captureImages(images);
+        blendEnabled = 0;
+        colorMasks = 0;
         try (var stack = MemoryStack.stackPush()) {
             var mask = stack.malloc(4);
             for (int target = 0; target < TARGETS; target++) {
                 int at = target * BLEND_FIELDS;
-                blendEnabled[target] = GL30C.glIsEnabledi(GL11C.GL_BLEND, target);
+                boolean enabled = GL30C.glIsEnabledi(GL11C.GL_BLEND, target);
+                if (enabled) blendEnabled |= 1 << target;
+                #if MC >= 26.3
+                GlStateManager.BLEND_ENABLE[target] = enabled;
+                #endif
                 blendState[at] = GL30C.glGetIntegeri(GL14C.GL_BLEND_SRC_RGB, target);
                 blendState[at + 1] = GL30C.glGetIntegeri(GL14C.GL_BLEND_DST_RGB, target);
                 blendState[at + 2] = GL30C.glGetIntegeri(GL14C.GL_BLEND_SRC_ALPHA, target);
@@ -174,9 +226,9 @@ public final class FarGlState implements AutoCloseable {
                 blendState[at + 4] = GL30C.glGetIntegeri(GL20C.GL_BLEND_EQUATION_RGB, target);
                 blendState[at + 5] = GL30C.glGetIntegeri(GL20C.GL_BLEND_EQUATION_ALPHA, target);
                 GL30C.glGetBooleani_v(GL11C.GL_COLOR_WRITEMASK, target, mask);
-                colorMasks[target] = (mask.get(0) != 0 ? 1 : 0) | (mask.get(1) != 0 ? 2 : 0)
-                        | (mask.get(2) != 0 ? 4 : 0) | (mask.get(3) != 0 ? 8 : 0);
-                GlStateOps.colorMask()[target] = colorMasks[target];
+                int channels = mask.get(0) | mask.get(1) << 1 | mask.get(2) << 2 | mask.get(3) << 3;
+                colorMasks |= channels << (target * 4);
+                GlStateOps.colorMask()[target] = channels;
             }
         }
         GlStateOps.readFbo(readFramebuffer);
@@ -189,41 +241,20 @@ public final class FarGlState implements AutoCloseable {
         GlStateManager.POLY_OFFSET.fill.enabled = polygonOffset;
         GlStateManager.POLY_OFFSET.factor = polygonFactor;
         GlStateManager.POLY_OFFSET.units = polygonUnits;
-        #if MC >= 26.3
-        System.arraycopy(blendEnabled, 0, GlStateManager.BLEND_ENABLE, 0, TARGETS);
-        #else
-        GlStateManager.BLEND[0].mode.enabled = blendEnabled[0];
+        #if MC < 26.3
+        GlStateManager.BLEND[0].mode.enabled = (blendEnabled & 1) != 0;
         #endif
         synchronizeBlendCache();
         GlStateManager._glUseProgram(program);
         GlStateManager._glBindVertexArray(vertexArray);
-    }
-
-    public static FarGlState capture() {
-        return capture(TEXTURE_UNITS, TEXTURE_UNITS);
-    }
-
-    /**
-     * Borrows only the listed 2D and array texture bindings, with samplers on their union, for one complete host
-     * graph. Lists replace the default texture set and remain unchanged until close. All other borrowed state uses
-     * the usual contract. Each texture bind inside the graph must affect only its declared target.
-     */
-    public static FarGlState capture(int[] textureUnits, int[] arrayTextureUnits) {
-        return capture(textureUnits, arrayTextureUnits, NO_EXTRA_TEXTURES);
+        return this;
     }
 
     /**
      * A distinct additional texture target and its binding query, on units selected by a host's linked samplers.
-     * The target must differ from the explicit 2D/array targets. Keep the unit list unchanged until scope close.
+     * The target must differ from the explicit 2D/array targets and its unit list remains fixed for this layout.
      */
     public record TextureBindings(int target, int bindingQuery, int[] units) {
-    }
-
-    /**
-     * Borrows additional declared texture targets, with samplers on the union of every supplied unit list.
-     */
-    public static FarGlState capture(int[] textureUnits, int[] arrayTextureUnits, TextureBindings... extraTextures) {
-        return new FarGlState(textureUnits, arrayTextureUnits, extraTextures);
     }
 
     @Override
@@ -278,11 +309,7 @@ public final class FarGlState implements AutoCloseable {
             GL33C.glBindSampler(samplerUnits[i], samplers[i]);
         }
         GlStateOps._activeTexture(activeTexture);
-        for (int image = 0; image < 8; image++) {
-            int at = image * IMAGE_FIELDS;
-            GL42C.glBindImageTexture(image, images[at], images[at + 1], images[at + 2] != 0, images[at + 3],
-                    images[at + 4], images[at + 5]);
-        }
+        restoreImages(images);
         depth(depth);
         GlStateOps._depthFunc(depthFunc);
         GlStateOps._depthMask(depthMask);
@@ -292,8 +319,8 @@ public final class FarGlState implements AutoCloseable {
         stencilBack.restore(GL11C.GL_BACK);
         if (depthClamp) GL11C.glEnable(GL32C.GL_DEPTH_CLAMP);
         else GL11C.glDisable(GL32C.GL_DEPTH_CLAMP);
-        for (int i = 0; i < clipDistance.length; i++) {
-            if (clipDistance[i]) GL11C.glEnable(GL30C.GL_CLIP_DISTANCE0 + i);
+        for (int i = 0; i < CLIP_DISTANCES; i++) {
+            if ((clipDistances & (1 << i)) != 0) GL11C.glEnable(GL30C.GL_CLIP_DISTANCE0 + i);
             else GL11C.glDisable(GL30C.GL_CLIP_DISTANCE0 + i);
         }
         GL11C.glFrontFace(frontFace);
@@ -304,13 +331,34 @@ public final class FarGlState implements AutoCloseable {
         GlStateManager._polygonMode(GL11C.GL_FRONT_AND_BACK, polygonMode[0]);
         restoreBlend();
         for (int target = 0; target < TARGETS; target++) {
-            GlStateOps._colorMask(target, colorMasks[target]);
+            GlStateOps._colorMask(target, (colorMasks >>> (target * 4)) & 15);
         }
         GlStateTracker.invalidateEncoderProgramCache();
+        active = false;
     }
 
-    private static void captureBuffers(int binding, int start, int size, int[] bindings, int[] buffers, long[] starts,
-                                       long[] sizes) {
+    static void captureImages(int[] images) {
+        for (int image = 0; image < images.length / IMAGE_FIELDS; image++) {
+            int at = image * IMAGE_FIELDS;
+            images[at] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_NAME, image);
+            images[at + 1] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_LEVEL, image);
+            images[at + 2] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_LAYERED, image);
+            images[at + 3] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_LAYER, image);
+            images[at + 4] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_ACCESS, image);
+            images[at + 5] = GL30C.glGetIntegeri(GL42C.GL_IMAGE_BINDING_FORMAT, image);
+        }
+    }
+
+    static void restoreImages(int[] images) {
+        for (int image = 0; image < images.length / IMAGE_FIELDS; image++) {
+            int at = image * IMAGE_FIELDS;
+            GL42C.glBindImageTexture(image, images[at], images[at + 1], images[at + 2] != 0, images[at + 3],
+                    images[at + 4], images[at + 5]);
+        }
+    }
+
+    static void captureBuffers(int binding, int start, int size, int[] bindings, int[] buffers, long[] starts,
+                               long[] sizes) {
         for (int index = 0; index < buffers.length; index++) {
             buffers[index] = GL30C.glGetIntegeri(binding, bindings[index]);
             starts[index] = GL32C.glGetInteger64i(start, bindings[index]);
@@ -318,24 +366,30 @@ public final class FarGlState implements AutoCloseable {
         }
     }
 
-    private static void restoreBuffers(int target, int[] bindings, int[] buffers, long[] starts, long[] sizes) {
+    static void restoreBuffers(int target, int[] bindings, int[] buffers, long[] starts, long[] sizes) {
         for (int index = 0; index < buffers.length; index++) {
             if (sizes[index] == 0) GL30C.glBindBufferBase(target, bindings[index], buffers[index]);
             else GL30C.glBindBufferRange(target, bindings[index], buffers[index], starts[index], sizes[index]);
         }
     }
 
-    private record StencilFace(int function, int reference, int valueMask, int writeMask, int fail,
-                               int depthFail, int pass) {
-        static StencilFace read(boolean back) {
-            return new StencilFace(GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_FUNC : GL11C.GL_STENCIL_FUNC),
-                    GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_REF : GL11C.GL_STENCIL_REF),
-                    GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_VALUE_MASK : GL11C.GL_STENCIL_VALUE_MASK),
-                    GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_WRITEMASK : GL11C.GL_STENCIL_WRITEMASK),
-                    GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_FAIL : GL11C.GL_STENCIL_FAIL),
-                    GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_PASS_DEPTH_FAIL : GL11C.GL_STENCIL_PASS_DEPTH_FAIL),
-                    GL11C.glGetInteger(
-                            back ? GL20C.GL_STENCIL_BACK_PASS_DEPTH_PASS : GL11C.GL_STENCIL_PASS_DEPTH_PASS));
+    private static final class StencilFace {
+        private int function;
+        private int reference;
+        private int valueMask;
+        private int writeMask;
+        private int fail;
+        private int depthFail;
+        private int pass;
+
+        void read(boolean back) {
+            function = GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_FUNC : GL11C.GL_STENCIL_FUNC);
+            reference = GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_REF : GL11C.GL_STENCIL_REF);
+            valueMask = GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_VALUE_MASK : GL11C.GL_STENCIL_VALUE_MASK);
+            writeMask = GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_WRITEMASK : GL11C.GL_STENCIL_WRITEMASK);
+            fail = GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_FAIL : GL11C.GL_STENCIL_FAIL);
+            depthFail = GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_PASS_DEPTH_FAIL : GL11C.GL_STENCIL_PASS_DEPTH_FAIL);
+            pass = GL11C.glGetInteger(back ? GL20C.GL_STENCIL_BACK_PASS_DEPTH_PASS : GL11C.GL_STENCIL_PASS_DEPTH_PASS);
         }
 
         void restore(int face) {
@@ -361,11 +415,11 @@ public final class FarGlState implements AutoCloseable {
         GlStateOps._blendEquationSeparate(blendState[4], blendState[5]);
         #if MC >= 26.3
         for (int target = 0; target < TARGETS; target++) {
-            if (blendEnabled[target]) GlStateOps._enableBlend(target);
+            if ((blendEnabled & (1 << target)) != 0) GlStateOps._enableBlend(target);
             else GlStateOps._disableBlend(target);
         }
         #else
-        if (blendEnabled[0]) GlStateOps._enableBlend(0);
+        if ((blendEnabled & 1) != 0) GlStateOps._enableBlend(0);
         else GlStateOps._disableBlend(0);
         #endif
         for (int target = 1; target < TARGETS; target++) {
@@ -374,7 +428,7 @@ public final class FarGlState implements AutoCloseable {
                     blendState[at + 3]);
             ARBDrawBuffersBlend.glBlendEquationSeparateiARB(target, blendState[at + 4], blendState[at + 5]);
             #if MC < 26.3
-            if (blendEnabled[target]) GL30C.glEnablei(GL11C.GL_BLEND, target);
+            if ((blendEnabled & (1 << target)) != 0) GL30C.glEnablei(GL11C.GL_BLEND, target);
             else GL30C.glDisablei(GL11C.GL_BLEND, target);
             #endif
         }

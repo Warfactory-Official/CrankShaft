@@ -63,9 +63,6 @@ import java.util.SortedSet;
 @Mod(value = Flywheel.MOD_ID, dist = Dist.CLIENT)
 public final class FlywheelNeoForge {
     public FlywheelNeoForge(IEventBus modEventBus, ModContainer modContainer) {
-        #if MC >= 26.3 && MC < 26.4
-        FlwImplXplatImpl.registerNativeVulkanFactories();
-        #endif
         NeoForgeFlwConfig.INSTANCE.registerSpecs(modContainer);
         modEventBus.addListener((ModConfigEvent.Loading _) -> NeoForgeFlwConfig.INSTANCE.syncOitToRuntime());
         // FML dispatches Reloading under the config lock its file watcher holds from reading to publishing the file; a

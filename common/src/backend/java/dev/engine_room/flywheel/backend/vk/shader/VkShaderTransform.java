@@ -3,6 +3,7 @@ package dev.engine_room.flywheel.backend.vk.shader;
 import dev.engine_room.flywheel.backend.compile.NativeShaderPreprocessor;
 
 import dev.engine_room.flywheel.backend.compile.TerrainOverlayPipelines;
+import dev.engine_room.flywheel.backend.compile.component.ComputeSources;
 import dev.engine_room.flywheel.backend.vk.VkCaps;
 import dev.engine_room.flywheel.backend.vk.descriptor.VkDescriptorLayout;
 import org.lwjgl.util.shaderc.Shaderc;
@@ -19,6 +20,16 @@ import java.util.regex.Pattern;
  * resource, and explicit interface locations.
  */
 public final class VkShaderTransform {
+    /**
+     * The frame uniforms. The engine's own compute has the options, player and level blocks at the next three, a user's
+     * compute program its arguments at {@link #COMPUTE_ARGS_UBO}.
+     */
+    public static final int FRAME_UBO = 16;
+    public static final int COMPUTE_ARGS_UBO = 17;
+    /**
+     * The first of a sorted block's textures, in {@code sorted.glsl}'s order.
+     */
+    public static final int SORTED_TEXTURE = 44;
     private static final Map<String, Integer> UBO_BINDINGS = Map.ofEntries(
             Map.entry("Projection", 16),
             Map.entry("DynamicTransforms", 17),
@@ -32,11 +43,12 @@ public final class VkShaderTransform {
             #if MC >= 26.3
             Map.entry("TerrainUniform", 42),
             #endif
-            Map.entry("_FlwFrameUniforms", 16),
+            Map.entry("_FlwFrameUniforms", FRAME_UBO),
+            Map.entry(ComputeSources.ARGS_BLOCK_NAME, COMPUTE_ARGS_UBO),
             Map.entry("_FlwLineFrameUniforms", 41),
-            Map.entry("_FlwOptionsUniforms", 17),
-            Map.entry("_FlwPlayerUniforms", 18),
-            Map.entry("_FlwLevelUniforms", 19),
+            Map.entry("_FlwOptionsUniforms", FRAME_UBO + 1),
+            Map.entry("_FlwPlayerUniforms", FRAME_UBO + 2),
+            Map.entry("_FlwLevelUniforms", FRAME_UBO + 3),
             Map.entry("_FlwMlabUniforms", 26));
     private static final Map<String, Integer> SAMPLER_BINDINGS = Map.ofEntries(
             Map.entry("Sampler0", 10),
@@ -64,7 +76,16 @@ public final class VkShaderTransform {
             Map.entry("_flw_layerDepth3", 37),
             Map.entry("_flw_emission", 38),
             Map.entry("_flw_mlabNearest", 39),
-            Map.entry("_flw_instanceBounds", 43));
+            Map.entry("_flw_instanceBounds", 43),
+            Map.entry("_flw_sortedColor", SORTED_TEXTURE),
+            Map.entry("_flw_sortedNearest", SORTED_TEXTURE + 1),
+            Map.entry("_flw_sortedSamples0", SORTED_TEXTURE + 2),
+            Map.entry("_flw_sortedSamples1", SORTED_TEXTURE + 3),
+            Map.entry("_flw_sortedLayers", SORTED_TEXTURE + 4),
+            Map.entry("_flw_sortedRange", SORTED_TEXTURE + 5),
+            Map.entry("_flw_sortedAdditive0", SORTED_TEXTURE + 6),
+            Map.entry("_flw_sortedAdditive1", SORTED_TEXTURE + 7),
+            Map.entry("_flw_sortedTiles", SORTED_TEXTURE + 8));
     private static final Map<String, Integer> VERTEX_INPUT_LOCATIONS = Map.of(
             "Position", 0, "Color", 1, "UV0", 2, "UV1", 3, "UV2", 4, "Normal", 5,
             "ChunkPosition", 6, "ChunkVisibility", 7);
@@ -117,6 +138,12 @@ public final class VkShaderTransform {
             Map.entry("lightMapColor", 3),
             Map.entry("overlayColor", 6),
             Map.entry("fragColor", 0));
+    private static final Map<String, String> BUILT_INS = Map.of(
+            "gl_InstanceID", "(gl_InstanceIndex - gl_BaseInstance)",
+            "gl_BaseInstanceARB", "gl_BaseInstance",
+            "gl_DrawIDARB", "gl_DrawID",
+            "gl_VertexID", "gl_VertexIndex");
+    private static final Pattern BUILT_IN = Pattern.compile("\\b(?:" + String.join("|", BUILT_INS.keySet()) + ")\\b");
     // GL_KHR_shader_subgroup_* and GL_ARB_fragment_shader_interlock are excluded from the drop: glslang gates their built-ins behind the extension directive even under Vulkan targets (they are NOT core at 460).
     private static final Pattern EXTENSION_LINE = Pattern.compile(
             "(?m)^\\s*#extension\\s+GL_(?!KHR_shader_subgroup|ARB_fragment_shader_interlock)(ARB|NV|KHR)_\\w+\\s*:.*$");
@@ -205,50 +232,39 @@ public final class VkShaderTransform {
     }
 
     private static String toVulkan(String glsl, Stage stage, boolean far, Map<String, Integer> nativeBindings) {
-        #if MC >= 26.3
-        String out = NativeShaderPreprocessor.preprocessKind(glsl, "flywheel:vulkan/" + stage.name().toLowerCase(),
-                switch (stage) {
-                    case VERTEX -> Shaderc.shaderc_vertex_shader;
-                    case FRAGMENT -> Shaderc.shaderc_fragment_shader;
-                    case COMPUTE -> Shaderc.shaderc_compute_shader;
-                }, Map.of());
-        #else
-        String out = VERSION_LINE.matcher(glsl).replaceFirst("#version 460");
-        out = EXTENSION_LINE.matcher(out).replaceAll("");
-        out = NativeShaderPreprocessor.preprocessKind(out, "flywheel:vulkan/" + stage.name().toLowerCase(),
-                switch (stage) {
-                    case VERTEX -> Shaderc.shaderc_vertex_shader;
-                    case FRAGMENT -> Shaderc.shaderc_fragment_shader;
-                    case COMPUTE -> Shaderc.shaderc_compute_shader;
-                }, Map.of());
+        #if MC < 26.3
+        var input = new Rewrite(glsl);
+        input.directives();
+        glsl = input.source.toString();
         #endif
+        var out = new Rewrite(NativeShaderPreprocessor.preprocessKind(glsl, "flywheel:vulkan/" + stage.name().toLowerCase(),
+                switch (stage) {
+                    case VERTEX -> Shaderc.shaderc_vertex_shader;
+                    case FRAGMENT -> Shaderc.shaderc_fragment_shader;
+                    case COMPUTE -> Shaderc.shaderc_compute_shader;
+                }, Map.of()));
+        out.directives();
 
-        out = VERSION_LINE.matcher(out).replaceFirst("#version 460");
-        out = EXTENSION_LINE.matcher(out).replaceAll("");
-
-        // Order matters: rewrite gl_InstanceID before the ARB renames so it captures the pre-rename token.
-        out = replaceToken(out, "gl_InstanceID", "(gl_InstanceIndex - gl_BaseInstance)");
-        out = replaceToken(out, "gl_BaseInstanceARB", "gl_BaseInstance");
-        out = replaceToken(out, "gl_DrawIDARB", "gl_DrawID");
-        out = replaceToken(out, "gl_VertexID", "gl_VertexIndex");
+        // Match only the original tokens. None of the replacement expressions need another rewrite.
+        out.replaceAll(BUILT_IN, match -> BUILT_INS.get(match.group()));
 
         if (far) {
-            out = decorateBlocks(out, FAR_SSBO, match -> {
-                int binding = Integer.parseInt(match.group(1));
+            out.replaceAll(FAR_SSBO, match -> {
+                int binding = out.binding(match);
                 return binding < FAR_SSBO_LOW ? null
                         : "layout(std430, binding = " + (binding + FAR_SSBO_OFFSET) + ")";
             });
-            out = decorateBlocks(out, FAR_IMAGE, match -> {
+            out.replaceAll(FAR_IMAGE, match -> {
                 String format = match.group(2);
                 if (format.equals("rg16") && !VkCaps.STORAGE_IMAGE_EXTENDED_FORMATS_NEGOTIATED) format = "rg32f";
-                return "layout(set = 0, binding = " + (Integer.parseInt(match.group(1)) + FAR_IMAGE_BASE) + ", "
+                return "layout(set = 0, binding = " + (out.binding(match) + FAR_IMAGE_BASE) + ", "
                         + format + ")";
             });
         }
 
-        out = SSBO_LAYOUT.matcher(out).replaceAll("layout(set = 0, std430,");
+        out.replaceAll(SSBO_LAYOUT, _ -> "layout(set = 0, std430,");
 
-        out = decorateBlocks(out, UBO_BLOCK, match -> {
+        out.replaceAll(UBO_BLOCK, match -> {
             var name = match.group(1);
             Integer b = far && name.equals("_FlwFar") ? Integer.valueOf(FAR_UBO) : UBO_BINDINGS.get(name);
             if (b == null) b = TerrainOverlayPipelines.fixedBinding(name);
@@ -256,7 +272,7 @@ public final class VkShaderTransform {
             return b == null ? null : "layout(std140, set = 0, binding = " + b + ") uniform " + name + " {";
         });
 
-        out = decorateBlocks(out, SAMPLER_DECL, match -> {
+        out.replaceAll(SAMPLER_DECL, match -> {
             var type = match.group(1);
             var name = match.group(2);
             Integer unit = far ? FAR_SAMPLER_UNITS.get(name) : null;
@@ -266,15 +282,11 @@ public final class VkShaderTransform {
             return b == null ? null : "layout(set = 0, binding = " + b + ") uniform " + type + " " + name + ";";
         });
 
-        out = IMAGE_LAYOUT.matcher(out).replaceAll("layout(set = 0, binding = $1, r32f");
+        out.replaceAll(IMAGE_LAYOUT, match -> "layout(set = 0, binding = " + match.group(1) + ", r32f");
 
-        if (stage == Stage.COMPUTE) {
-            out = foldPushConstants(out);
-        }
-
-        out = decorateInterface(out, stage);
-
-        return out;
+        if (stage == Stage.COMPUTE) out.foldPushConstants();
+        out.decorateInterface(stage);
+        return out.source.toString();
     }
 
     /**
@@ -291,87 +303,113 @@ public final class VkShaderTransform {
     }
 
     /**
-     * Bytes of the push-constant block {@link #foldPushConstants} gathered from a compute stage.
+     * Bytes of the push-constant block {@link Rewrite#foldPushConstants} gathered from a compute stage.
      */
     public static int pushConstantBytes(String vulkanGlsl) {
         Matcher m = PUSH_MEMBER.matcher(vulkanGlsl);
-        return m.find() ? (int) m.group(1).chars().filter(c -> c == ';').count() * Integer.BYTES : 0;
+        if (!m.find()) return 0;
+        int bytes = 0;
+        for (int i = m.start(1); i < m.end(1); i++) {
+            if (vulkanGlsl.charAt(i) == ';') bytes += Integer.BYTES;
+        }
+        return bytes;
     }
 
     private static void declare(Map<Integer, Integer> bindings, String glsl, Pattern pattern, int type) {
         Matcher m = pattern.matcher(glsl);
         while (m.find()) {
-            Integer previous = bindings.put(Integer.parseInt(m.group(1)), type);
+            Integer previous = bindings.put(Integer.parseInt(glsl, m.start(1), m.end(1), 10), type);
             if (previous != null && previous != type) {
                 throw new IllegalStateException("Binding " + m.group(1) + " declared with two descriptor types");
             }
         }
     }
 
-    private static String replaceToken(String src, String token, String replacement) {
-        return src.replaceAll("\\b" + Pattern.quote(token) + "\\b", Matcher.quoteReplacement(replacement));
-    }
+    /**
+     * One stage's ordered passes. A matcher always reads the previous pass while edits go into a second
+     * buffer. Unchanged passes copy nothing, and only the final result becomes a String.
+     */
+    private static final class Rewrite {
+        private CharSequence source;
+        private StringBuilder target;
+        private int copied;
 
-    // Collect bare scalar uniforms into one push_constant block placed after #version; member order = source order, matching the host's vkCmdPushConstants offsets.
-    private static String foldPushConstants(String src) {
-        Matcher m = BARE_UNIFORM.matcher(src);
-        StringBuilder members = new StringBuilder();
-        boolean any = false;
-        while (m.find()) {
-            members.append("    ").append(m.group(1)).append(' ').append(m.group(2)).append(";\n");
-            any = true;
+        Rewrite(String source) {
+            this.source = source;
         }
-        if (!any) {
-            return src;
-        }
-        String stripped = BARE_UNIFORM.matcher(src).replaceAll("");
-        String block = "layout(push_constant) uniform _FlwDownsamplePush {\n" + members + "};\n";
-        Matcher v = VERSION_DIRECTIVE.matcher(stripped);
-        if (v.find()) {
-            return stripped.substring(0, v.end()) + block + stripped.substring(v.end());
-        }
-        return block + stripped;
-    }
 
-    private static String decorateBlocks(String src, Pattern pattern, Decorator decorator) {
-        Matcher m = pattern.matcher(src);
-        StringBuilder sb = new StringBuilder();
-        while (m.find()) {
-            String replacement = decorator.decorate(m);
-            m.appendReplacement(sb,
-                    replacement == null ? Matcher.quoteReplacement(m.group()) : Matcher.quoteReplacement(replacement));
+        // All patterns consume at least one character. A zero cursor means this pass has made no edits.
+        private StringBuilder replace(int start, int end) {
+            if (target == null) target = new StringBuilder(source.length() + 512);
+            target.append(source, copied, start);
+            copied = end;
+            return target;
         }
-        m.appendTail(sb);
-        return sb.toString();
-    }
 
-    private static String decorateInterface(String src, Stage stage) {
-        Matcher m = INTERFACE_VAR.matcher(src);
-        StringBuilder sb = new StringBuilder();
-        while (m.find()) {
-            String indent = m.group(1);
-            String flat = m.group(2) == null ? "" : m.group(2);
-            String dir = m.group(3);
-            String type = m.group(4);
-            String name = m.group(5);
+        private void finishPass() {
+            if (copied == 0) return;
+            target.append(source, copied, source.length());
+            var previous = source;
+            source = target;
+            target = previous instanceof StringBuilder buffer ? buffer : null;
+            if (target != null) target.setLength(0);
+            copied = 0;
+        }
 
-            Integer location = locationFor(stage, dir, name);
-            if (location == null) {
-                m.appendReplacement(sb, Matcher.quoteReplacement(m.group()));
-                continue;
+        private int binding(Matcher match) {
+            return Integer.parseInt(source, match.start(1), match.end(1), 10);
+        }
+
+        private void replaceAll(Pattern pattern, Decorator decorator) {
+            Matcher match = pattern.matcher(source);
+            while (match.find()) {
+                String replacement = decorator.decorate(match);
+                if (replacement != null) replace(match.start(), match.end()).append(replacement);
             }
-            String decorated = indent + "layout(location = " + location + ") " + flat + dir + " " + type + " " + name + ";";
-            m.appendReplacement(sb, Matcher.quoteReplacement(decorated));
+            finishPass();
         }
-        m.appendTail(sb);
-        return sb.toString();
-    }
 
-    private static Integer locationFor(Stage stage, String dir, String name) {
-        if (stage == Stage.VERTEX && dir.equals("in")) {
-            return VERTEX_INPUT_LOCATIONS.get(name);
+        private void directives() {
+            Matcher version = VERSION_LINE.matcher(source);
+            if (version.find() && !version.group().equals("#version 460")) {
+                replace(version.start(), version.end()).append("#version 460");
+                finishPass();
+            }
+            replaceAll(EXTENSION_LINE, _ -> "");
         }
-        return VARYING_LOCATIONS.get(name);
+
+        // Member order must match the host's vkCmdPushConstants offsets.
+        private void foldPushConstants() {
+            Matcher uniform = BARE_UNIFORM.matcher(source);
+            if (!uniform.find()) return;
+            var block = new StringBuilder("layout(push_constant) uniform _FlwDownsamplePush {\n");
+            do {
+                block.append("    ").append(source, uniform.start(1), uniform.end(1)).append(' ')
+                     .append(source, uniform.start(2), uniform.end(2)).append(";\n");
+                replace(uniform.start(), uniform.end());
+            } while (uniform.find());
+            block.append("};\n");
+            var stripped = target;
+            finishPass();
+            Matcher version = VERSION_DIRECTIVE.matcher(stripped);
+            stripped.insert(version.find() ? version.end() : 0, block);
+        }
+
+        private void decorateInterface(Stage stage) {
+            Matcher match = INTERFACE_VAR.matcher(source);
+            while (match.find()) {
+                String name = match.group(5);
+                boolean vertexInput = stage == Stage.VERTEX && source.charAt(match.start(3)) == 'i';
+                Integer location = (vertexInput ? VERTEX_INPUT_LOCATIONS : VARYING_LOCATIONS).get(name);
+                if (location == null) continue;
+
+                // Preserve the indent and optional flat qualifier, normalizing separators after in/out.
+                replace(match.end(1), match.end()).append("layout(location = ").append(location.intValue()).append(") ")
+                        .append(source, match.end(1), match.end(3)).append(' ')
+                        .append(source, match.start(4), match.end(4)).append(' ').append(name).append(';');
+            }
+            finishPass();
+        }
     }
 
     public enum Stage {

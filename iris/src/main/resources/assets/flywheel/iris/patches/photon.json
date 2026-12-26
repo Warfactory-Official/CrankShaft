@@ -2,7 +2,8 @@
   "schema": 2,
   "name": "Photon",
   "testedVersions": [
-    "photon v1.3b"
+    "photon v1.3b",
+    "photon v1.4"
   ],
   "matches": [
     {
@@ -26,11 +27,13 @@
   "properties": "oit.gbuffers = true\noit.gbuffers.colortex13 = 0\noit.gbuffers.colortex3 = frontmost\nblend.clrwl_gbuffers_additive = ONE ONE ZERO ONE\n",
   "forwardOit": {
     "programs": [
-      "gbuffers_water"
+      "gbuffers_water",
+      "clrwl_gbuffers_translucent"
     ],
     "paths": [],
     "fingerprints": [
-      "ed7dcb1e51aba50f553d918f72759ca3dd33b6aa45873c68ee0a43d92a1eb8bb"
+      "ed7dcb1e51aba50f553d918f72759ca3dd33b6aa45873c68ee0a43d92a1eb8bb",
+      "8ec1c4993feb61cbee64525f2b836eab1ead752fee0dc9fbe93811ab4e8b50c5"
     ]
   },
   "programs": [

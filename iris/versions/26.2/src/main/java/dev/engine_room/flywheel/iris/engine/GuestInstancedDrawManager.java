@@ -56,6 +56,20 @@ public class GuestInstancedDrawManager extends InstancedDrawManager implements G
     private boolean passEntities = true;
     private boolean passBlockEntities = true;
     private boolean shadowPass;
+    // Resolve the current draw kind and shadow state when the selector runs, not when the manager is built.
+    private final PipelineSelector[] fullWavelet = group(oitPass(OitPass.DEPTH_RANGE),
+            oitPass(OitPass.COEFFICIENTS), oitPass(OitPass.EVALUATE));
+    private final PipelineSelector[] frontmost = group(oitPass(OitPass.DEPTH_RANGE), oitPass(OitPass.EVALUATE));
+    private final PipelineSelector[] particleHandoff = group(
+            (material, type, embedded) -> GuestPipelines.instancing(PackRole.PARTICLES_FLATTEN, material, type, embedded),
+            (material, type, embedded) -> GuestPipelines.instancing(PackRole.PARTICLES_HANDOFF, material, type, embedded));
+    private final PipelineSelector depthFill = selectCovered(new PipelineSelector[]{
+            (material, type, embedded) -> GuestPipelines.instancingDepthFill(
+                    role(GuestDrawManager.emissive(material) ? PackRole.ADDITIVE : PackRole.TRANSLUCENT),
+                    material, type, embedded),
+            (material, type, embedded) -> GuestDrawManager.emissive(material)
+                    ? additivePipeline(material, type, embedded) : translucentPipeline(material, type, embedded)
+    }, 0);
 
     public GuestInstancedDrawManager(InstancingPrograms programs) {
         super(programs);
@@ -189,27 +203,32 @@ public class GuestInstancedDrawManager extends InstancedDrawManager implements G
             }
         }
         // Depth only where the colour pass draws.
-        submitPass("flywheel:iris/depth_fill", depthFillScratch, renderModelView, group(List.of(
-                        (material, type, embedded) -> GuestPipelines.instancingDepthFill(
-                                role(GuestDrawManager.emissive(material) ? PackRole.ADDITIVE : PackRole.TRANSLUCENT), material,
-                                type, embedded),
-                        (material, type, embedded) -> GuestDrawManager.emissive(material)
-                                ? additivePipeline(material, type, embedded) : translucentPipeline(material, type, embedded)),
-                0));
+        submitPass("flywheel:iris/depth_fill", depthFillScratch, renderModelView, depthFill);
         if (emissiveDepth) {
             FarLayerMainGuest.drawEmissive("flywheel:iris/far_layers_depth_fill",
                     FarLayerMainGuest.EmissivePass.DEPTH_FILL, renderModelView, frameOrigin, frameConstantAmbientLight);
         }
     }
 
-    /**
-     * Pass {@code drawn} of passes drawing the same draws in one frame: a draw waits for every pass's pipeline.
-     */
-    private static PipelineSelector group(List<PipelineSelector> passes, int drawn) {
+    private PipelineSelector oitPass(OitPass pass) {
+        return (material, type, embedded) -> GuestPipelines.instancingOit(
+                role(shadowPass ? PackRole.SHADOW : PackRole.TRANSLUCENT), pass, material, type, embedded);
+    }
+
+    private static PipelineSelector[] group(PipelineSelector... passes) {
+        var selectors = new PipelineSelector[passes.length];
+        for (int i = 0; i < passes.length; i++) {
+            selectors[i] = selectCovered(passes, i);
+        }
+        return selectors;
+    }
+
+    /** A draw waits for every pass's pipeline before using the one selected for this pass. */
+    private static PipelineSelector selectCovered(PipelineSelector[] passes, int drawn) {
         return (material, type, embedded) -> {
             RenderPipeline pipeline = null;
-            for (int i = 0; i < passes.size(); i++) {
-                RenderPipeline member = passes.get(i).pipeline(material, type, embedded);
+            for (int i = 0; i < passes.length; i++) {
+                RenderPipeline member = passes[i].pipeline(material, type, embedded);
                 if (member == null) return null;
                 if (i == drawn) pipeline = member;
             }
@@ -267,22 +286,17 @@ public class GuestInstancedDrawManager extends InstancedDrawManager implements G
         if (orderIndependentScratch.isEmpty() && !farLayers) {
             return;
         }
-        PackRole role = shadow ? PackRole.SHADOW : PackRole.TRANSLUCENT;
         boolean coefficients = GuestPipelines.prepareOit(pipeline, shadow);
-        List<PipelineSelector> oit = new ArrayList<>(3);
-        for (OitPass pass : coefficients ? OitPass.values() : new OitPass[]{OitPass.DEPTH_RANGE, OitPass.EVALUATE}) {
-            oit.add((material, type, embedded) -> GuestPipelines.instancingOit(role(role), pass, material, type,
-                    embedded));
-        }
-        submitPass(prefix + "oit_depth_range", orderIndependentScratch, modelView, group(oit, 0));
+        var oit = coefficients ? fullWavelet : frontmost;
+        submitPass(prefix + "oit_depth_range", orderIndependentScratch, modelView, oit[0]);
         if (farLayers) FarLayerMainGuest.draw(prefix + "far_layers_depth_range", OitPass.DEPTH_RANGE, modelView,
                 frameOrigin, frameConstantAmbientLight);
         if (coefficients) {
-            submitPass(prefix + "oit_coefficients", orderIndependentScratch, modelView, group(oit, 1));
+            submitPass(prefix + "oit_coefficients", orderIndependentScratch, modelView, oit[1]);
             if (farLayers) FarLayerMainGuest.draw(prefix + "far_layers_coefficients", OitPass.COEFFICIENTS,
                     modelView, frameOrigin, frameConstantAmbientLight);
         }
-        submitPass(prefix + "oit_evaluate", orderIndependentScratch, modelView, group(oit, oit.size() - 1));
+        submitPass(prefix + "oit_evaluate", orderIndependentScratch, modelView, oit[oit.length - 1]);
         if (farLayers) FarLayerMainGuest.draw(prefix + "far_layers_evaluate", OitPass.EVALUATE, modelView,
                 frameOrigin, frameConstantAmbientLight);
         GuestOitComposite.draw(prefix + "oit_composite", shadow);
@@ -291,13 +305,8 @@ public class GuestInstancedDrawManager extends InstancedDrawManager implements G
     private void submitParticleHandoff(IrisRenderingPipeline pipeline) {
         if (flattenScratch.isEmpty()) return;
         GuestPipelines.prepareFlatten(pipeline);
-        List<PipelineSelector> flatten = List.of(
-                (material, type, embedded) -> GuestPipelines.instancing(PackRole.PARTICLES_FLATTEN, material, type,
-                        embedded),
-                (material, type, embedded) -> GuestPipelines.instancing(PackRole.PARTICLES_HANDOFF, material, type,
-                        embedded));
-        submitPass("flywheel:iris/particle_flatten", flattenScratch, renderModelView, group(flatten, 0));
-        submitPass("flywheel:iris/particle_handoff", flattenScratch, renderModelView, group(flatten, 1));
+        submitPass("flywheel:iris/particle_flatten", flattenScratch, renderModelView, particleHandoff[0]);
+        submitPass("flywheel:iris/particle_handoff", flattenScratch, renderModelView, particleHandoff[1]);
         flattenScratch.clear();
     }
 

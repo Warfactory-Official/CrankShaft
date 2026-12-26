@@ -144,23 +144,29 @@ public final class NameTagComponent implements EntityComponent {
 
     @Override
     public void beginFrame(DynamicVisual.Context ctx) {
-        float partialTick = ctx.partialTick();
-        Component name = nameTag.get();
         // extractNameTags' gate: within 64 blocks && shouldShowName; no invisibility check (vanilla shows tags on invisible entities).
-        if (name == null || entity.distanceToSqr(ctx.camera()
-                                                    .position()) >= 4096.0 || !shouldShow.getAsBoolean()) {
-            clearInstances();
-            appliedLayout = null;
+        Component name = null;
+        if (entity.distanceToSqr(ctx.camera().position()) < 4096.0 && shouldShow.getAsBoolean()) {
+            name = nameTag.get();
+        }
+        if (name == null) {
+            if (appliedLayout != null) {
+                clearInstances();
+                appliedLayout = null;
+            }
             return;
         }
 
         boolean notSneaking = !entity.isDiscrete();
         int background = ARGB.color(Minecraft.getInstance().options.getBackgroundOpacity(0.25f), 0xFF000000);
-        LayoutKey key = new LayoutKey(name, notSneaking, background);
-        if (!key.equals(requestedKey)) {
+        LayoutKey previous = requestedKey;
+        if (previous == null || previous.notSneaking() != notSneaking || previous.background() != background
+                || !previous.name().equals(name)) {
+            LayoutKey key = new LayoutKey(name, notSneaking, background);
             requestedKey = key;
             Minecraft.getInstance().execute(() -> capturedLayout = captureLayout(key));
         }
+        LayoutKey key = requestedKey;
         CapturedLayout layout = capturedLayout;
         // Only emit a snapshot matching the LATEST request; a stale in-flight capture is skipped, not shown.
         if (layout != null && layout != appliedLayout && layout.key().equals(requestedKey)) {
@@ -172,21 +178,22 @@ public final class NameTagComponent implements EntityComponent {
             Minecraft.getInstance().execute(() -> capturedLayout = captureLayout(key));
         }
 
+        float partialTick = ctx.partialTick();
         Vec3 anchor = anchor(partialTick);
         int light = computePackedLight(partialTick);
         int emissiveLight = LightCoordsUtil.lightCoordsWithEmission(light, 2);
         float ax = (float) anchor.x;
         float ay = (float) anchor.y;
         float az = (float) anchor.z;
-        for (GlyphInstance glyph : instances) {
-            glyph.anchor(ax, ay, az)
-                 .light(light)
-                 .setChanged();
+        for (int i = 0; i < instances.size(); i++) {
+            instances.get(i).anchor(ax, ay, az)
+                     .light(light)
+                     .setChanged();
         }
-        for (GlyphInstance glyph : emissiveInstances) {
-            glyph.anchor(ax, ay, az)
-                 .light(emissiveLight)
-                 .setChanged();
+        for (int i = 0; i < emissiveInstances.size(); i++) {
+            emissiveInstances.get(i).anchor(ax, ay, az)
+                             .light(emissiveLight)
+                             .setChanged();
         }
     }
 
@@ -204,19 +211,13 @@ public final class NameTagComponent implements EntityComponent {
         int width = font.width(text);
         float half = width / 2.0f;
 
-        boolean[] obfuscated = {false};
-        text.accept((_, style, codepoint) -> {
-            if (style.isObfuscated() && codepoint != 32) {
-                obfuscated[0] = true;
-                return false;
-            }
-            return true;
-        });
+        boolean obfuscated = !text.accept((_, style, codepoint) -> !style.isObfuscated() || codepoint == 32);
 
         // visit() emits the background effect FIRST (iff its alpha != 0), then glyphs, then text effects.
-        boolean[] backgroundPending = {ARGB.alpha(key.background()) != 0};
         font.prepareText(text, -half, 0.0f, 0xFFFFFFFF, false, false, key.background())
             .visit(new Font.GlyphVisitor() {
+                private boolean backgroundPending = ARGB.alpha(key.background()) != 0;
+
                 @Override
                 public void acceptGlyph(TextRenderable.Styled glyph) {
                     captureGlyph(glyph, quads);
@@ -224,12 +225,12 @@ public final class NameTagComponent implements EntityComponent {
 
                 @Override
                 public void acceptEffect(TextRenderable effect) {
-                    boolean background = backgroundPending[0];
-                    backgroundPending[0] = false;
+                    boolean background = backgroundPending;
+                    backgroundPending = false;
                     captureEffect(effect, background, quads);
                 }
             });
-        return new CapturedLayout(key, List.copyOf(quads), obfuscated[0]);
+        return new CapturedLayout(key, List.copyOf(quads), obfuscated);
     }
 
     private void emitInstances(CapturedLayout layout) {
@@ -338,12 +339,12 @@ public final class NameTagComponent implements EntityComponent {
     }
 
     private void clearInstances() {
-        for (GlyphInstance glyph : instances) {
-            glyph.delete();
+        for (int i = 0; i < instances.size(); i++) {
+            instances.get(i).delete();
         }
         instances.clear();
-        for (GlyphInstance glyph : emissiveInstances) {
-            glyph.delete();
+        for (int i = 0; i < emissiveInstances.size(); i++) {
+            emissiveInstances.get(i).delete();
         }
         emissiveInstances.clear();
     }

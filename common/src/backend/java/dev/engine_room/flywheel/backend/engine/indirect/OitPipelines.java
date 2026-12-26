@@ -72,6 +72,9 @@ public final class OitPipelines {
     private static final Identifier COMPOSITE_FRAGMENT = ResourceUtil.rl("codegen/oit/composite_frag");
     private static final Identifier COMPOSITE_EMISSION_FRAGMENT =
             ResourceUtil.rl("codegen/oit/composite_emission_frag");
+    private static final Identifier SORTED_COMPOSITE_FRAGMENT = ResourceUtil.rl("codegen/oit/composite_sorted_frag");
+    private static final Identifier SORTED_COMPOSITE_EMISSION_FRAGMENT =
+            ResourceUtil.rl("codegen/oit/composite_sorted_emission_frag");
     private static final Identifier MLAB_NEAREST_DEPTH_FRAGMENT =
             ResourceUtil.rl("codegen/oit/mlab/nearest_depth_frag");
     private static final Identifier EMISSION_FRAGMENT = ResourceUtil.rl("codegen/oit/emission_frag");
@@ -92,12 +95,15 @@ public final class OitPipelines {
             "GL_ARB_shader_draw_parameters");
     private static final Identifier[] BER_VERTEX = new Identifier[BerFamily.VALUES.length];
     private static final Map<Identifier, BerFamily> BER_VERTEX_FAMILY = new HashMap<>();
-    private static final Identifier[][] BER_FRAGMENT = new Identifier[BerFamily.VALUES.length][OitMode.values().length];
     private static final Map<Identifier, BerKey> BER_FRAGMENT_KEY = new HashMap<>();
     private static final Map<Identifier, MlabUberKey> MLAB_UBER_KEY = new HashMap<>();
     private static final Map<Identifier, ChunkMlabKey> CHUNK_MLAB_KEY = new HashMap<>();
     private static final Map<Identifier, MlabResolveKey> MLAB_RESOLVE_KEY = new HashMap<>();
     private static final Map<Identifier, BerMlabKey> BER_MLAB_KEY = new HashMap<>();
+    #if MC >= 26.3
+    private static final Map<Identifier, OitInsertMode> SKY_MLAB_MODE = new HashMap<>();
+    private static final Map<OitInsertMode, RenderPipeline> SKY_MLAB_CACHE = new EnumMap<>(OitInsertMode.class);
+    #endif
     private static final Map<Identifier, InstancedMlabFragmentKey> INSTANCED_MLAB_FRAGMENT_KEY = new HashMap<>();
     private static final PipelineShaderSource SHADER_SOURCE = (id, type) -> switch (type) {
         case VERTEX -> {
@@ -117,8 +123,12 @@ public final class OitPipelines {
             }
             VertexAssembly va = VERTEX_ASSEMBLY.get(id);
             if (id.getPath().contains("/uber/")) {
+                boolean sorted = id.getPath().endsWith("__sorted");
                 yield RenderPassShaders.assembleUberIndirectVertex(va.material(), va.debug(),
-                        RenderPassShaders.maybeBindlessGl().andThen(embeddedExtra(va.embedded())));
+                        RenderPassShaders.maybeBindlessGl().andThen(embeddedExtra(va.embedded()))
+                                         .andThen(sorted ? ctx -> ctx.define("_FLW_SORTED_PRODUCER")
+                                                 : ShaderAssembly.NO_EXTRA), false,
+                        HeapSupport.GL_INDIRECT);
             }
             boolean indirect = id.getPath().contains("/indirect/");
             if (va.embedded()) {
@@ -133,6 +143,9 @@ public final class OitPipelines {
                     : RenderPassShaders.assembleInstancingVertex(va.type(), va.material(), va.debug());
         }
         case FRAGMENT -> {
+            if (id.equals(SORTED_COMPOSITE_FRAGMENT) || id.equals(SORTED_COMPOSITE_EMISSION_FRAGMENT)) {
+                yield RenderPassShaders.assembleSortedOitComposite(id.equals(SORTED_COMPOSITE_EMISSION_FRAGMENT));
+            }
             if (id.equals(COMPOSITE_FRAGMENT) || id.equals(COMPOSITE_EMISSION_FRAGMENT)) {
                 yield RenderPassShaders.assembleOitComposite(id.equals(COMPOSITE_EMISSION_FRAGMENT));
             }
@@ -150,16 +163,29 @@ public final class OitPipelines {
             }
             ChunkFragmentKey chunkKey = CHUNK_FRAGMENT_KEY.get(id);
             if (chunkKey != null) {
-                yield RenderPassShaders.assembleChunkOitFragment(chunkKey.mode(), chunkKey.linear());
+                yield RenderPassShaders.assembleChunkOitFragment(chunkKey.mode(), chunkKey.linear(),
+                        behindExtra(chunkKey.behind()));
             }
             BerKey berKey = BER_FRAGMENT_KEY.get(id);
             if (berKey != null) {
-                yield RenderPassShaders.assembleBerOitFragment(berKey.family(), berKey.mode());
+                yield RenderPassShaders.assembleBerOitFragment(berKey.family(), berKey.mode(),
+                        behindExtra(berKey.behind()));
             }
             MlabUberKey mlabUber = MLAB_UBER_KEY.get(id);
             if (mlabUber != null) {
                 Consumer<Compilation> extra = RenderPassShaders.maybeBindlessGl()
                                                                .andThen(embeddedExtra(mlabUber.embedded()));
+                if (mlabUber.mode() == null) {
+                    yield RenderPassShaders.assembleUberSortedWaveletFragment(mlabUber.sorted(), mlabUber.light(),
+                            mlabUber.material(), mlabUber.smoothness(), mlabUber.debug(), extra);
+                }
+                if (mlabUber.sorted() != 0) {
+                    yield mlabUber.emission()
+                            ? RenderPassShaders.assembleUberSortedEmissionFragment(mlabUber.mode(), mlabUber.light(),
+                            mlabUber.material(), mlabUber.smoothness(), mlabUber.debug(), extra)
+                            : RenderPassShaders.assembleUberSortedFragment(mlabUber.mode(), mlabUber.sorted(),
+                            mlabUber.light(), mlabUber.material(), mlabUber.smoothness(), mlabUber.debug(), extra);
+                }
                 yield mlabUber.emission()
                         ? RenderPassShaders.assembleUberMlabEmissionFragment(mlabUber.mode(), mlabUber.light(),
                         mlabUber.material(), mlabUber.smoothness(), mlabUber.debug(), extra)
@@ -172,8 +198,15 @@ public final class OitPipelines {
             }
             MlabResolveKey mlabResolve = MLAB_RESOLVE_KEY.get(id);
             if (mlabResolve != null) {
-                yield RenderPassShaders.assembleMlabResolve(mlabResolve.mode(), mlabResolve.emission());
+                yield RenderPassShaders.assembleMlabResolve(mlabResolve.mode(), mlabResolve.emission(),
+                        mlabResolve.sorted());
             }
+            #if MC >= 26.3
+            OitInsertMode sky = SKY_MLAB_MODE.get(id);
+            if (sky != null) {
+                yield RenderPassShaders.assembleSkyMlabFragment(sky);
+            }
+            #endif
             BerMlabKey berMlab = BER_MLAB_KEY.get(id);
             if (berMlab != null) {
                 yield RenderPassShaders.assembleBerMlabFragment(berMlab.family(), berMlab.mode());
@@ -186,7 +219,8 @@ public final class OitPipelines {
                         embeddedExtra(instancedMlab.embedded()));
             }
             ProducerFragmentKey pfk = PRODUCER_FRAGMENT_KEY.get(id);
-            Consumer<Compilation> emission = emissionExtra(pfk.emission()).andThen(embeddedExtra(pfk.embedded()));
+            Consumer<Compilation> emission = emissionExtra(pfk.emission()).andThen(embeddedExtra(pfk.embedded()))
+                                                                          .andThen(behindExtra(pfk.behind()));
             if (id.getPath().contains("/uber/")) {
                 yield RenderPassShaders.assembleUberOitFragment(pfk.mode(), pfk.light(), pfk.material(),
                         pfk.smoothness(), pfk.debug(), RenderPassShaders.maybeBindlessGl().andThen(emission));
@@ -205,6 +239,10 @@ public final class OitPipelines {
     private static final StatePipelines<UberProducersKey, ProducerState> UBER_PRODUCERS = new StatePipelines<>(
             OitPipelines::buildUberProducers,
             (_, pipeline) -> RenderPipelineCompiler.request(pipeline, SHADER_SOURCE, null));
+    private static final StatePipelines<UberProducersKey, ProducerState> UBER_BEHIND =
+            sortedProducers(OitMode.EVALUATE);
+    private static final StatePipelines<UberProducersKey, ProducerState> UBER_RANGE =
+            sortedProducers(OitMode.DEPTH_RANGE);
     private static final BlendFunction PREMULT_BLEND = new BlendFunction(BlendFactor.ONE,
             BlendFactor.ONE_MINUS_SRC_ALPHA, BlendFactor.ONE, BlendFactor.ONE_MINUS_SRC_ALPHA);
     static final ColorTargetState MLAB_NO_COLOR = PipelineOps.colorTarget(Optional.empty(), GpuFormat.RGBA8_UNORM,
@@ -215,8 +253,8 @@ public final class OitPipelines {
     #endif
     private static final StatePipelines<MlabUberKey, ProducerState> UBER_MLAB = new StatePipelines<>(
             (key, state, generation) -> new RenderPipeline[]{buildUberMlab(key, state, generation)},
-            (key, pipeline) -> RenderPipelineCompiler.request(pipeline, SHADER_SOURCE,
-                    ProgramAvailability.insert(key.mode())));
+            (key, pipeline) -> RenderPipelineCompiler.request(pipeline, SHADER_SOURCE, key.sorted() != 0
+                    ? ProgramAvailability.Feature.SORTED_BLOCKS : ProgramAvailability.insert(key.mode())));
     private static final StatePipelines<InstancedMlabKey, ProducerState> INSTANCED_MLAB = new StatePipelines<>(
             (key, state, _) -> new RenderPipeline[]{buildInstancedMlab(key, state)},
             (key, pipeline) -> RenderPipelineCompiler.request(pipeline, SHADER_SOURCE,
@@ -229,29 +267,87 @@ public final class OitPipelines {
             Identifier vertexId = ResourceUtil.rl("codegen/oit/ber" + family.suffix);
             BER_VERTEX[family.ordinal()] = vertexId;
             BER_VERTEX_FAMILY.put(vertexId, family);
-            for (OitMode mode : new OitMode[]{OitMode.DEPTH_RANGE, OitMode.GENERATE_COEFFICIENTS, OitMode.EVALUATE}) {
-                Identifier id = ResourceUtil.rl("codegen/oit/ber_frag" + family.suffix + mode.name);
-                BER_FRAGMENT[family.ordinal()][mode.ordinal()] = id;
-                BER_FRAGMENT_KEY.put(id, new BerKey(family, mode));
-            }
         }
     }
 
     #if MC < 26.4
     private static RenderPipeline compositePipeline;
+    private static final RenderPipeline[] SORTED_COMPOSITES = new RenderPipeline[2];
     private static RenderPipeline compositeEmissionPipeline;
     private static RenderPipeline emissionPipeline;
     private static RenderPipeline depthPipeline;
     private static RenderPipeline boundsMergePipeline;
     #endif
     private static RenderPipeline mlabNearestDepthPipeline;
+    private static boolean behindBlock;
 
     private OitPipelines() {
     }
 
-    private static Identifier chunkFragmentId(OitMode mode, boolean linear) {
-        Identifier id = ResourceUtil.rl("codegen/oit/chunk_frag" + mode.name + (linear ? "_linear" : ""));
-        CHUNK_FRAGMENT_KEY.putIfAbsent(id, new ChunkFragmentKey(mode, linear));
+    #if MC < 26.4
+    /**
+     * Render thread: from here the wavelets' evaluate producers are those that read the transmittance of a sorted
+     * block in front of them, until reset.
+     */
+    static void behindBlock(boolean behind) {
+        behindBlock = behind;
+    }
+
+    /**
+     * Whether what replays into the wavelets behind a sorted block is built; requests it.
+     */
+    public static boolean behindReady(boolean chunks, boolean sodium, boolean layers) {
+        behindBlock = true;
+        try {
+            var evaluate = new Wavelet(OitMode.EVALUATE);
+            boolean ready = true;
+            if (chunks) {
+                ready = chunkReady(ChunkVertex.VANILLA, evaluate);
+                #if MC >= 26.3
+                ready &= chunkReady(ChunkVertex.VANILLA_MULTIDRAW, evaluate);
+                #endif
+            }
+            if (sodium) {
+                ready &= chunkReady(ChunkVertex.SODIUM, evaluate);
+                if (GlCompat.SUPPORTS_TERRAIN) {
+                    ready &= chunkReady(ChunkVertex.SODIUM_SETTLED, evaluate)
+                            & chunkReady(ChunkVertex.SODIUM_FADING, evaluate);
+                }
+            }
+            for (BerFamily family : BerFamily.VALUES) {
+                ready &= ready(berPipeline(family, OitMode.EVALUATE), ProgramAvailability.Feature.SORTED_BLOCKS);
+            }
+            if (layers) ready &= FabulousOitPipelines.behindReady();
+            return ready;
+        } finally {
+            behindBlock = false;
+        }
+    }
+
+    private static boolean chunkReady(ChunkVertex vertex, ChunkStage stage) {
+        var base = chunkBase(vertex, stage);
+        var overlays = TerrainOverlayDraw.sources();
+        return overlays.isEmpty() ? ready(base, ProgramAvailability.Feature.SORTED_BLOCKS)
+                : TerrainOverlayPipelines.producerReady(base, chunkOverlaySource(base, overlays),
+                ProgramAvailability.Feature.SORTED_BLOCKS);
+    }
+    #endif
+
+    static boolean behind(OitMode mode) {
+        return behindBlock && mode == OitMode.EVALUATE;
+    }
+
+    static String modeName(OitMode mode, boolean behind) {
+        return behind ? mode.name + "_behind" : mode.name;
+    }
+
+    static Consumer<Compilation> behindExtra(boolean behind) {
+        return behind ? RenderPassShaders.BEHIND_BLOCK : ShaderAssembly.NO_EXTRA;
+    }
+
+    private static Identifier chunkFragmentId(OitMode mode, boolean linear, boolean behind) {
+        Identifier id = ResourceUtil.rl("codegen/oit/chunk_frag" + modeName(mode, behind) + (linear ? "_linear" : ""));
+        CHUNK_FRAGMENT_KEY.putIfAbsent(id, new ChunkFragmentKey(mode, linear, behind));
         return id;
     }
 
@@ -272,14 +368,13 @@ public final class OitPipelines {
         boolean debug = key.debug() != DebugMode.OFF;
         VERTEX_ASSEMBLY.putIfAbsent(vertexId(key.instanceType(), false, key.materialShaders(), key.embedded(), debug),
                 new VertexAssembly(key.instanceType(), key.materialShaders(), key.embedded(), debug));
-        RenderPipeline[] group = new RenderPipeline[OitMode.values().length];
-        for (OitMode mode : OitMode.values()) {
-            if (mode == OitMode.OFF) continue;
+        RenderPipeline[] group = new RenderPipeline[OitMode.COUNT];
+        for (OitMode mode : OitMode.PRODUCERS) {
             boolean emission = mode == OitMode.EVALUATE && key.additive();
             PRODUCER_FRAGMENT_KEY.putIfAbsent(producerFragmentId(mode, key.light(), false, key.materialShaders(),
                             key.smoothness(), key.cutout(), key.fog(), key.debug(), emission, key.embeddedFragment()),
                     new ProducerFragmentKey(mode, key.light(), false, key.materialShaders(), key.smoothness(),
-                            key.cutout(), key.fog(), key.debug(), emission, key.embeddedFragment()));
+                            key.cutout(), key.fog(), key.debug(), emission, key.embeddedFragment(), false));
             group[mode.ordinal()] = buildProducer(new ProducerKey(key.instanceType(), key.light(),
                     key.materialShaders(), key.smoothness(), key.cutout(), key.fog(), key.debug(), mode, false,
                     key.embedded(), key.embeddedFragment(), emission), state);
@@ -295,11 +390,26 @@ public final class OitPipelines {
      */
     public static @Nullable RenderPipeline uberProducer(Material material, OitMode mode, boolean embedded,
                                                         boolean prepare) {
+        return behind(mode) ? uberProducer(UBER_BEHIND, 0, material, embedded, prepare)
+                : uberProducer(UBER_PRODUCERS, mode.ordinal(), material, embedded, prepare);
+    }
+
+    /**
+     * The depth range producer of an additive material in front of or behind a sorted block, in every OIT mode; as
+     * {@link #uberProducer}.
+     */
+    static @Nullable RenderPipeline additiveRange(Material material, boolean embedded, boolean prepare) {
+        return uberProducer(UBER_RANGE, 0, material, embedded, prepare);
+    }
+
+    private static @Nullable RenderPipeline uberProducer(StatePipelines<UberProducersKey, ProducerState> producers,
+                                                         int slot, Material material, boolean embedded,
+                                                         boolean prepare) {
         UberProducersKey key = new UberProducersKey(material.light(), material.shaders(),
                 BackendConfig.INSTANCE.lightSmoothness(), FrameUniforms.debugMode(),
                 OitTransparency.additive(material), embedded);
-        var group = UBER_PRODUCERS.select(key, ProducerState.of(material), ProgramGeneration.current(), prepare);
-        return group == null ? null : group[mode.ordinal()];
+        var group = producers.select(key, ProducerState.of(material), ProgramGeneration.current(), prepare);
+        return group == null ? null : group[slot];
     }
 
     private static @Nullable RenderPipeline[] buildUberProducers(UberProducersKey key, ProducerState state,
@@ -307,18 +417,31 @@ public final class OitPipelines {
         boolean debug = key.debug() != DebugMode.OFF;
         VERTEX_ASSEMBLY.putIfAbsent(uberVertexId(key.materialShaders(), debug, key.embedded(), generation),
                 new VertexAssembly(null, key.materialShaders(), key.embedded(), debug));
-        RenderPipeline[] group = new RenderPipeline[OitMode.values().length];
-        for (OitMode mode : OitMode.values()) {
-            if (mode == OitMode.OFF) continue;
-            boolean emission = mode == OitMode.EVALUATE && key.additive();
-            PRODUCER_FRAGMENT_KEY.putIfAbsent(uberProducerFragmentId(mode, key.light(), key.materialShaders(),
-                            key.smoothness(), key.debug(), emission, key.embedded(), generation),
-                    new ProducerFragmentKey(mode, key.light(), true, key.materialShaders(), key.smoothness(), null,
-                            null, key.debug(), emission, key.embedded()));
-            group[mode.ordinal()] = buildUberProducer(new UberProducerKey(key.light(), key.materialShaders(),
-                    key.smoothness(), key.debug(), mode, emission, key.embedded()), state, generation);
-        }
+        RenderPipeline[] group = new RenderPipeline[OitMode.COUNT];
+        for (OitMode mode : OitMode.PRODUCERS) group[mode.ordinal()] = buildUber(key, state, generation, mode, false);
         return group;
+    }
+
+    // One mode's producer alone, for sorted blocks: the evaluate one draws behind them.
+    private static StatePipelines<UberProducersKey, ProducerState> sortedProducers(OitMode mode) {
+        return new StatePipelines<>((key, state, generation) -> {
+            boolean debug = key.debug() != DebugMode.OFF;
+            VERTEX_ASSEMBLY.putIfAbsent(uberVertexId(key.materialShaders(), debug, key.embedded(), generation),
+                    new VertexAssembly(null, key.materialShaders(), key.embedded(), debug));
+            return new RenderPipeline[]{buildUber(key, state, generation, mode, mode == OitMode.EVALUATE)};
+        }, (_, pipeline) -> RenderPipelineCompiler.request(pipeline, SHADER_SOURCE,
+                ProgramAvailability.Feature.SORTED_BLOCKS));
+    }
+
+    private static RenderPipeline buildUber(UberProducersKey key, ProducerState state, ProgramGeneration generation,
+                                            OitMode mode, boolean behind) {
+        boolean emission = mode == OitMode.EVALUATE && key.additive();
+        PRODUCER_FRAGMENT_KEY.putIfAbsent(uberProducerFragmentId(mode, key.light(), key.materialShaders(),
+                        key.smoothness(), key.debug(), emission, key.embedded(), behind, generation),
+                new ProducerFragmentKey(mode, key.light(), true, key.materialShaders(), key.smoothness(), null, null,
+                        key.debug(), emission, key.embedded(), behind));
+        return buildUberProducer(new UberProducerKey(key.light(), key.materialShaders(), key.smoothness(), key.debug(),
+                mode, emission, key.embedded(), behind), state, generation);
     }
 
     private static Consumer<Compilation> embeddedExtra(boolean embedded) {
@@ -338,12 +461,12 @@ public final class OitPipelines {
 
     private static Identifier uberProducerFragmentId(OitMode mode, LightShader light, MaterialShaders materialShaders,
                                                      LightSmoothness smoothness, DebugMode debug, boolean emission,
-                                                     boolean embedded, ProgramGeneration generation) {
+                                                     boolean embedded, boolean behind, ProgramGeneration generation) {
         return ResourceUtil.rl("codegen/oit/producer_frag/uber/" + (embedded ? "embedded/" : "") + "g"
                 + generation.cutouts() + "_" + generation.fogs()
                 + "__" + ResourceUtil.toDebugFileNameNoExtension(light.source())
                 + "__" + ResourceUtil.toDebugFileNameNoExtension(materialShaders.fragmentSource())
-                + "__" + smoothness.getSerializedName() + mode.name + (emission ? "_emission" : "")
+                + "__" + smoothness.getSerializedName() + modeName(mode, behind) + (emission ? "_emission" : "")
                 + (debug == DebugMode.OFF ? "" : "__debug_" + debug.getSerializedName()));
     }
 
@@ -358,7 +481,8 @@ public final class OitPipelines {
                                                                generation))
                                                        .withFragmentShader(uberProducerFragmentId(mode, key.light(),
                                                                key.materialShaders(), key.smoothness(), key.debug(),
-                                                               key.emission(), key.embedded(), generation))
+                                                               key.emission(), key.embedded(), key.behind(),
+                                                               generation))
                                                        .withVertexBinding(0, InternalVertex.VERTEX_FORMAT)
                                                        .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
                                                        .withDepthStencilState(state.depthStencil())
@@ -535,11 +659,11 @@ public final class OitPipelines {
         boolean sodium = vertex.sodium();
         String variant = sodium ? (TerrainVertexFormat.extended() ? "_ext" : "") + TerrainFog.suffix() : "";
         String stage = switch (key.stage()) {
-            case Wavelet(OitMode mode) -> vertex.path + mode.name;
+            case Wavelet(OitMode mode, boolean behind) -> vertex.path + modeName(mode, behind);
             case Insert(OitInsertMode mode) -> "mlab/" + vertex.path + "_" + mode.name().toLowerCase(Locale.ROOT);
         };
         Identifier fragment = switch (key.stage()) {
-            case Wavelet(OitMode mode) -> chunkFragmentId(mode, key.linear());
+            case Wavelet(OitMode mode, boolean behind) -> chunkFragmentId(mode, key.linear(), behind);
             case Insert(OitInsertMode mode) -> chunkMlabFragmentId(mode, key.linear());
         };
         Identifier vertexShader = CHUNK_VERTEX;
@@ -567,7 +691,7 @@ public final class OitPipelines {
         if (sodium) builder.withBindGroupLayout(BindGroupLayouts.CHUNK_SECTION);
         else withChunkSectionLayout(builder, vertex == ChunkVertex.VANILLA_MULTIDRAW);
         switch (key.stage()) {
-            case Wavelet(OitMode mode) -> {
+            case Wavelet(OitMode mode, _) -> {
                 BindGroupLayout oitSamplers = chunkOitSamplers(mode);
                 if (oitSamplers != null) {
                     builder.withBindGroupLayout(oitSamplers);
@@ -595,7 +719,7 @@ public final class OitPipelines {
                     var wavelet = CHUNK_FRAGMENT_KEY.get(id);
                     if (wavelet != null)
                         yield RenderPassShaders.assembleChunkOitFragment(wavelet.mode(), wavelet.linear(),
-                                ShaderAssembly.NO_EXTRA, overlays);
+                                behindExtra(wavelet.behind()), overlays);
                     var insert = CHUNK_MLAB_KEY.get(id);
                     yield RenderPassShaders.assembleChunkMlabFragment(insert.mode(), insert.linear(),
                             ShaderAssembly.NO_EXTRA, overlays);
@@ -659,10 +783,20 @@ public final class OitPipelines {
         return withOitReadSamplers(BindGroupLayout.builder(), mode).build();
     }
 
+    private static Identifier berFragmentId(BerKey key) {
+        Identifier id = ResourceUtil.rl("codegen/oit/ber_frag" + key.family().suffix + modeName(key.mode(), key.behind()));
+        BER_FRAGMENT_KEY.putIfAbsent(id, key);
+        return id;
+    }
+
     public static RenderPipeline berProducer(BerFamily family, OitMode mode) {
-        RenderPipeline pipeline = BER_CACHE.computeIfAbsent(new BerKey(family, mode), OitPipelines::buildBerProducer);
+        RenderPipeline pipeline = berPipeline(family, mode);
         RenderPipelineCompiler.precompile(pipeline, SHADER_SOURCE);
         return pipeline;
+    }
+
+    private static RenderPipeline berPipeline(BerFamily family, OitMode mode) {
+        return BER_CACHE.computeIfAbsent(new BerKey(family, mode, behind(mode)), OitPipelines::buildBerProducer);
     }
 
     private static RenderPipeline buildBerProducer(BerKey key) {
@@ -670,10 +804,10 @@ public final class OitPipelines {
         OitMode mode = key.mode();
         RenderPipeline.Builder builder = RenderPipeline.builder(RenderPipelines.MATRICES_FOG_LIGHT_DIR_SNIPPET)
                                                        .withLocation(ResourceUtil.rl(
-                                                               "pipeline/oit/ber" + family.suffix + mode.name))
+                                                               "pipeline/oit/ber" + family.suffix
+                                                                       + modeName(mode, key.behind())))
                                                        .withVertexShader(BER_VERTEX[family.ordinal()])
-                                                       .withFragmentShader(
-                                                               BER_FRAGMENT[family.ordinal()][mode.ordinal()])
+                                                       .withFragmentShader(berFragmentId(key))
                                                        .withVertexBinding(0, family.format)
                                                        .withPrimitiveTopology(PrimitiveTopology.QUADS)
                                                        .withDepthStencilState(OIT_PRODUCER_DEPTH_STATE)
@@ -794,7 +928,26 @@ public final class OitPipelines {
     }
 
     #if MC < 26.4
+    /**
+     * {@link #composite} with a sorted block.
+     */
+    static RenderPipeline sortedComposite(boolean emission) {
+        RenderPipeline pipeline = sortedCompositePipeline(emission);
+        RenderPipelineCompiler.precompile(pipeline, SHADER_SOURCE);
+        return pipeline;
+    }
+
+    private static RenderPipeline sortedCompositePipeline(boolean emission) {
+        int variant = emission ? 1 : 0;
+        if (SORTED_COMPOSITES[variant] == null) SORTED_COMPOSITES[variant] = buildComposite(emission, true);
+        return SORTED_COMPOSITES[variant];
+    }
+
     private static RenderPipeline buildComposite(boolean emission) {
+        return buildComposite(emission, false);
+    }
+
+    private static RenderPipeline buildComposite(boolean emission, boolean sorted) {
         BindGroupLayout.Builder samplers = BindGroupLayout.builder()
                                                           .withImageSampler("_flw_accumulate")
                                                           .withImageSampler("_flw_depthRange");
@@ -802,16 +955,19 @@ public final class OitPipelines {
             samplers.withImageSampler("_flw_emission");
         }
         return RenderPipeline.builder(RenderPipelines.MATRICES_FOG_LIGHT_DIR_SNIPPET)
-                             .withLocation(ResourceUtil.rl(emission ? "pipeline/oit/composite_emission"
-                                     : "pipeline/oit/composite"))
+                             .withLocation(ResourceUtil.rl((emission ? "pipeline/oit/composite_emission"
+                                     : "pipeline/oit/composite") + (sorted ? "_sorted" : "")))
                              .withVertexShader(FULLSCREEN_VERTEX)
-                             .withFragmentShader(emission ? COMPOSITE_EMISSION_FRAGMENT : COMPOSITE_FRAGMENT)
+                             .withFragmentShader(sorted ? emission ? SORTED_COMPOSITE_EMISSION_FRAGMENT
+                                     : SORTED_COMPOSITE_FRAGMENT : emission ? COMPOSITE_EMISSION_FRAGMENT
+                                     : COMPOSITE_FRAGMENT)
                              .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
                              .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false, 0.0f, 0.0f))
                              .withCull(false)
                              .withBindGroupLayout(withCoefficientSamplers(samplers).build())
                              .withColorTargetState(0,
-                                     PipelineOps.colorTarget(Optional.of(emission ? PREMULT_BLEND : COMPOSITE_BLEND),
+                                     PipelineOps.colorTarget(Optional.of(emission || sorted ? PREMULT_BLEND
+                                                     : COMPOSITE_BLEND),
                                              GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_ALL))
                              .build();
     }
@@ -836,15 +992,20 @@ public final class OitPipelines {
 
     #endif
 
-    private static Identifier uberMlabFragmentId(OitInsertMode mode, LightShader light, MaterialShaders m,
+    private static String modeName(@Nullable OitInsertMode mode) {
+        return mode == null ? "wavelet" : mode.name().toLowerCase(Locale.ROOT);
+    }
+
+    private static Identifier uberMlabFragmentId(@Nullable OitInsertMode mode, LightShader light, MaterialShaders m,
                                                  LightSmoothness s, DebugMode debug, boolean emission,
-                                                 boolean embedded, ProgramGeneration generation) {
+                                                 boolean embedded, int sorted, ProgramGeneration generation) {
         Identifier id = ResourceUtil.rl(
-                "codegen/oit/mlab/uber_frag/" + (embedded ? "embedded/" : "") + "g"
+                "codegen/oit/mlab/uber_frag/" + (sorted == 0 ? "" : "sorted" + sorted + "/")
+                        + (embedded ? "embedded/" : "") + "g"
                         + generation.cutouts() + "_" + generation.fogs()
                         + "__" + ResourceUtil.toDebugFileNameNoExtension(light.source())
                         + "__" + ResourceUtil.toDebugFileNameNoExtension(m.fragmentSource())
-                        + "__" + s.getSerializedName() + "_" + mode.name().toLowerCase(Locale.ROOT)
+                        + "__" + s.getSerializedName() + "_" + modeName(mode)
                         + (emission ? "_emission" : "")
                         + (debug == DebugMode.OFF ? "" : "__debug_" + debug.getSerializedName()));
         return id;
@@ -859,7 +1020,7 @@ public final class OitPipelines {
 
     private static Identifier mlabResolveFragmentId(MlabResolveKey key) {
         Identifier id = ResourceUtil.rl("codegen/oit/mlab/resolve_frag_" + key.mode().name().toLowerCase(Locale.ROOT)
-                + (key.emission() ? "_emission" : ""));
+                + (key.sorted() == 0 ? "" : "_sorted" + key.sorted()) + (key.emission() ? "_emission" : ""));
         MLAB_RESOLVE_KEY.putIfAbsent(id, key);
         return id;
     }
@@ -870,30 +1031,41 @@ public final class OitPipelines {
      */
     public static @Nullable RenderPipeline uberMlab(Material material, OitInsertMode mode, boolean embedded,
                                                     boolean prepare) {
+        return uberMlab(material, mode, embedded, 0, prepare);
+    }
+
+    /**
+     * {@code sorted}: 0, or {@link SortedLayer}'s flags for the producer of a block, or {@link SortedLayer#ACTIVE} for
+     * an additive one behind it. {@code mode}: null for a block among wavelet producers.
+     */
+    static @Nullable RenderPipeline uberMlab(Material material, @Nullable OitInsertMode mode, boolean embedded,
+                                             int sorted, boolean prepare) {
         MlabUberKey key = new MlabUberKey(mode, material.light(), material.shaders(),
-                BackendConfig.INSTANCE.lightSmoothness(), FrameUniforms.debugMode(),
-                OitTransparency.additive(material), embedded);
+                BackendConfig.INSTANCE.lightSmoothness(), FrameUniforms.debugMode(), OitTransparency.additive(material),
+                embedded, sorted);
         var group = UBER_MLAB.select(key, ProducerState.of(material), ProgramGeneration.current(), prepare);
         return group == null ? null : group[0];
     }
 
     private static RenderPipeline buildUberMlab(MlabUberKey key, ProducerState state, ProgramGeneration generation) {
         boolean debug = key.debug() != DebugMode.OFF;
+        boolean block = key.sorted() != 0 && !key.emission();
         Identifier vertex = uberVertexId(key.material(), debug, key.embedded(), generation);
+        if (block) vertex = vertex.withSuffix("__sorted");
         Identifier fragment = uberMlabFragmentId(key.mode(), key.light(), key.material(), key.smoothness(),
-                key.debug(), key.emission(), key.embedded(), generation);
+                key.debug(), key.emission(), key.embedded(), key.sorted(), generation);
         VERTEX_ASSEMBLY.putIfAbsent(vertex, new VertexAssembly(null, key.material(), key.embedded(), debug));
         MLAB_UBER_KEY.put(fragment, key);
         RenderPipeline.Builder builder = RenderPipeline.builder(RenderPipelines.MATRICES_FOG_LIGHT_DIR_SNIPPET)
                                                        .withLocation(ResourceUtil.rl(
-                                                               "pipeline/oit/mlab/uber_" + key.mode().name()
-                                                                                              .toLowerCase(Locale.ROOT)
+                                                               "pipeline/oit/mlab/uber_" + modeName(key.mode())
                                                                        + "_" + ResourceUtil.toDebugFileNameNoExtension(
                                                                        key.light().source())
                                                                        + "_" + ResourceUtil.toDebugFileNameNoExtension(
                                                                        key.material().fragmentSource())
                                                                        + "_" + key.smoothness().getSerializedName()
                                                                        + (key.emission() ? "_emission" : "")
+                                                                       + (key.sorted() == 0 ? "" : "_sorted" + key.sorted())
                                                                        + (key.embedded() ? "_embedded" : "")
                                                                        + (key.debug() == DebugMode.OFF ? "" : "_debug_" + key.debug()
                                                                                                                              .getSerializedName())
@@ -904,14 +1076,40 @@ public final class OitPipelines {
                                                        .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
                                                        .withDepthStencilState(state.depthStencil())
                                                        .withCull(state.cull())
-                                                       .withBindGroupLayout(uberMlabBindGroup(key.emission()))
-                                                       .withColorTargetState(0, key.emission()
+                                                       .withBindGroupLayout(key.mode() == null
+                                                               ? sortedWaveletBindGroup() : uberMlabBindGroup(
+                                                               key.emission() || (key.sorted() & SortedLayer.LAYERS) != 0));
+        if (block) {
+            // GlSortedLayer sets each target's own blend.
+            int[] targets = SortedLayer.targets(key.sorted());
+            for (int i = 0; i < targets.length; i++) {
+                builder.withColorTargetState(i, PipelineOps.colorTarget(Optional.of(PREMULT_BLEND),
+                        SortedLayer.format(targets[i]), ColorTargetState.WRITE_ALL));
+            }
+            return builder.build();
+        }
+        builder.withColorTargetState(0, key.emission()
                                                                ? PipelineOps.colorTarget(
                                                                Optional.of(BlendFunction.ADDITIVE),
                                                                OitFramebuffer.ACCUMULATE_FORMAT,
                                                                ColorTargetState.WRITE_ALL)
                                                                : MLAB_NO_COLOR);
         return builder.build();
+    }
+
+    private static BindGroupLayout sortedWaveletBindGroup() {
+        #if MC >= 26.4
+        // 26.4: depth bins replace the wavelets.
+        throw new UnsupportedOperationException();
+        #else
+        BindGroupLayout.Builder b = BindGroupLayout.builder();
+        if (!GlCompat.SUPPORTS_BINDLESS_TEXTURES) {
+            b.withImageSampler("Sampler0");
+        }
+        b.withImageSampler("Sampler1").withImageSampler("Sampler2").withImageSampler("_flw_depthRange")
+         .withUniform("_FlwRenderOrigin", UniformType.UNIFORM_BUFFER);
+        return withCoefficientSamplers(b).build();
+        #endif
     }
 
     /**
@@ -1007,10 +1205,42 @@ public final class OitPipelines {
      * resolve write.
      */
     public static RenderPipeline mlabResolve(OitInsertMode mode, boolean emission) {
-        RenderPipeline pipeline = MLAB_RESOLVE_CACHE.computeIfAbsent(new MlabResolveKey(mode, emission),
-                OitPipelines::buildMlabResolve);
+        return mlabResolve(mode, emission, 0);
+    }
+
+    /**
+     * {@code sorted}: {@link SortedLayer}'s flags, 0 without a sorted block.
+     */
+    static RenderPipeline mlabResolve(OitInsertMode mode, boolean emission, int sorted) {
+        RenderPipeline pipeline = mlabResolvePipeline(mode, emission, sorted);
         RenderPipelineCompiler.precompile(pipeline, SHADER_SOURCE);
         return pipeline;
+    }
+
+    private static RenderPipeline mlabResolvePipeline(OitInsertMode mode, boolean emission, int sorted) {
+        return MLAB_RESOLVE_CACHE.computeIfAbsent(new MlabResolveKey(mode, emission, sorted),
+                OitPipelines::buildMlabResolve);
+    }
+
+    /**
+     * Whether what resolves a frame with a sorted block is built, with emission and without; requests it.
+     * {@code mode}: null for the wavelets' composite.
+     */
+    static boolean sortedResolvesReady(@Nullable OitInsertMode mode, int sorted) {
+        var owner = ProgramAvailability.Feature.SORTED_BLOCKS;
+        #if MC < 26.4
+        if (mode == null) {
+            return ready(sortedCompositePipeline(false), owner) & ready(sortedCompositePipeline(true), owner)
+                    & ready(nearestDepthPipeline(), owner);
+        }
+        #endif
+        return ready(mlabResolvePipeline(mode, false, sorted), owner)
+                & ready(mlabResolvePipeline(mode, true, sorted), owner);
+    }
+
+    private static boolean ready(RenderPipeline pipeline, ProgramAvailability.Feature owner) {
+        RenderPipelineCompiler.request(pipeline, SHADER_SOURCE, owner);
+        return RenderPipelineCompiler.ready(pipeline);
     }
 
     #if MC < 26.4
@@ -1060,6 +1290,12 @@ public final class OitPipelines {
     #endif
 
     public static RenderPipeline mlabNearestDepth() {
+        RenderPipeline pipeline = nearestDepthPipeline();
+        RenderPipelineCompiler.precompile(pipeline, SHADER_SOURCE);
+        return pipeline;
+    }
+
+    private static RenderPipeline nearestDepthPipeline() {
         if (mlabNearestDepthPipeline == null) {
             mlabNearestDepthPipeline = RenderPipeline.builder(RenderPipelines.MATRICES_FOG_LIGHT_DIR_SNIPPET)
                                                      .withLocation(ResourceUtil.rl("pipeline/oit/mlab/nearest_depth"))
@@ -1076,7 +1312,6 @@ public final class OitPipelines {
                                                              GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_NONE))
                                                      .build();
         }
-        RenderPipelineCompiler.precompile(mlabNearestDepthPipeline, SHADER_SOURCE);
         return mlabNearestDepthPipeline;
     }
 
@@ -1093,6 +1328,7 @@ public final class OitPipelines {
                                                                "pipeline/oit/mlab/resolve_" + key.mode().name()
                                                                                                  .toLowerCase(
                                                                                                          Locale.ROOT)
+                                                                       + (key.sorted() == 0 ? "" : "_sorted" + key.sorted())
                                                                        + (key.emission() ? "_emission" : "")))
                                                        .withVertexShader(FULLSCREEN_VERTEX)
                                                        .withFragmentShader(mlabResolveFragmentId(key))
@@ -1114,6 +1350,34 @@ public final class OitPipelines {
                                                                        ColorTargetState.WRITE_ALL));
         return builder.build();
     }
+
+    #if MC >= 26.3
+    public static RenderPipeline skyMlab(OitInsertMode mode) {
+        var pipeline = SKY_MLAB_CACHE.computeIfAbsent(mode, OitPipelines::buildSkyMlab);
+        RenderPipelineCompiler.precompile(pipeline, SHADER_SOURCE);
+        return pipeline;
+    }
+
+    private static RenderPipeline buildSkyMlab(OitInsertMode mode) {
+        String suffix = mode.name().toLowerCase(Locale.ROOT);
+        var fragment = ResourceUtil.rl("codegen/oit/mlab/sky_frag_" + suffix);
+        SKY_MLAB_MODE.put(fragment, mode);
+        // The layer was depth-tested against opaque terrain. The fullscreen triangle has no scene depth.
+        return RenderPipeline.builder(RenderPipelines.MATRICES_FOG_LIGHT_DIR_SNIPPET)
+                .withLocation(ResourceUtil.rl("pipeline/oit/mlab/sky_" + suffix))
+                .withVertexShader(FULLSCREEN_VERTEX)
+                .withFragmentShader(fragment)
+                .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+                .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false, 0.0f, 0.0f))
+                .withCull(false)
+                .withBindGroupLayout(BindGroupLayout.builder()
+                        .withImageSampler("_flw_layerColor")
+                        .withImageSampler("_flw_layerDepth")
+                        .build())
+                .withColorTargetState(0, MLAB_NO_COLOR)
+                .build();
+    }
+    #endif
 
     private static Identifier berMlabFragmentId(BerMlabKey key) {
         Identifier id = ResourceUtil.rl(
@@ -1156,24 +1420,35 @@ public final class OitPipelines {
 
     private record ProducerFragmentKey(OitMode mode, LightShader light, boolean indirect, MaterialShaders material,
                                        LightSmoothness smoothness, CutoutShader cutout, FogShader fog,
-                                       DebugMode debug, boolean emission, boolean embedded) {
+                                       DebugMode debug, boolean emission, boolean embedded, boolean behind) {
     }
 
     private record VertexAssembly(InstanceType<?> type, MaterialShaders material, boolean embedded, boolean debug) {
     }
 
-    private record ChunkFragmentKey(OitMode mode, boolean linear) {
+    private record ChunkFragmentKey(OitMode mode, boolean linear, boolean behind) {
     }
 
-    private record BerKey(BerFamily family, OitMode mode) {
+    private record BerKey(BerFamily family, OitMode mode, boolean behind) {
     }
 
     /**
      * The depth and cull state of an OIT producer, whose blend its pass owns.
      */
     private record ProducerState(DepthTest depthTest, boolean cull, boolean polygonOffset) {
+        private static final ProducerState[] STATES = new ProducerState[DepthTest.values().length * 4];
+
         static ProducerState of(Material material) {
-            return new ProducerState(material.depthTest(), material.backfaceCulling(), material.polygonOffset());
+            var depthTest = material.depthTest();
+            boolean cull = material.backfaceCulling();
+            boolean polygonOffset = material.polygonOffset();
+            int index = depthTest.ordinal() * 4 + (cull ? 2 : 0) + (polygonOffset ? 1 : 0);
+            var state = STATES[index];
+            if (state == null) {
+                state = new ProducerState(depthTest, cull, polygonOffset);
+                STATES[index] = state;
+            }
+            return state;
         }
 
         DepthStencilState depthStencil() {
@@ -1197,19 +1472,21 @@ public final class OitPipelines {
     }
 
     private record UberProducerKey(LightShader light, MaterialShaders materialShaders, LightSmoothness smoothness,
-                                   DebugMode debug, OitMode mode, boolean emission, boolean embedded) {
+                                   DebugMode debug, OitMode mode, boolean emission, boolean embedded,
+                                   boolean behind) {
         String cacheName() {
             return "uber_" + ResourceUtil.toDebugFileNameNoExtension(light.source())
                     + "_" + ResourceUtil.toDebugFileNameNoExtension(materialShaders.vertexSource())
                     + "_" + ResourceUtil.toDebugFileNameNoExtension(materialShaders.fragmentSource())
-                    + "_" + smoothness.getSerializedName() + mode.name + (emission ? "_emission" : "")
+                    + "_" + smoothness.getSerializedName() + modeName(mode, behind) + (emission ? "_emission" : "")
                     + (embedded ? "_embedded" : "")
                     + (debug == DebugMode.OFF ? "" : "_debug_" + debug.getSerializedName());
         }
     }
 
-    private record MlabUberKey(OitInsertMode mode, LightShader light, MaterialShaders material,
-                               LightSmoothness smoothness, DebugMode debug, boolean emission, boolean embedded) {
+    private record MlabUberKey(@Nullable OitInsertMode mode, LightShader light, MaterialShaders material,
+                               LightSmoothness smoothness, DebugMode debug, boolean emission, boolean embedded,
+                               int sorted) {
     }
 
     private record ChunkMlabKey(OitInsertMode mode, boolean linear) {
@@ -1239,7 +1516,10 @@ public final class OitPipelines {
     private sealed interface ChunkStage permits Wavelet, Insert {
     }
 
-    private record Wavelet(OitMode mode) implements ChunkStage {
+    private record Wavelet(OitMode mode, boolean behind) implements ChunkStage {
+        Wavelet(OitMode mode) {
+            this(mode, OitPipelines.behind(mode));
+        }
     }
 
     private record Insert(OitInsertMode mode) implements ChunkStage {
@@ -1250,7 +1530,7 @@ public final class OitPipelines {
                             boolean spherical) {
     }
 
-    private record MlabResolveKey(OitInsertMode mode, boolean emission) {
+    private record MlabResolveKey(OitInsertMode mode, boolean emission, int sorted) {
     }
 
     private record BerMlabKey(BerFamily family, OitInsertMode mode) {
